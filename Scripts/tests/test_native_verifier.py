@@ -20,6 +20,21 @@ SPEC.loader.exec_module(v)
 
 
 class NativeVerifierTests(unittest.TestCase):
+    def test_shared_schemes_disable_automatic_screen_capture(self):
+        import xml.etree.ElementTree as ET
+        schemes = SCRIPT.parent.parent / "MyRAM.xcodeproj/xcshareddata/xcschemes"
+        for name in ("MyRAM", "MyRAMMac"):
+            with self.subTest(scheme=name):
+                action = ET.parse(schemes / (name + ".xcscheme")).getroot().find("TestAction")
+                self.assertIsNotNone(action)
+                self.assertEqual(action.get("systemAttachmentLifetime"), "keepNever")
+                self.assertIsNone(action.find("TestPlans"))
+
+    def test_launch_smoke_does_not_request_screenshot(self):
+        source = (SCRIPT.parent.parent / "MyRAMUITests/MyRAMUITestsLaunchTests.swift").read_text()
+        self.assertNotRegex(source, r"\bscreenshot\s*\(")
+        self.assertIn("XCTAssertEqual(app.state, .runningForeground)", source)
+
     def test_physical_cli_requires_explicit_unambiguous_native_mode(self):
         self.assertEqual(v.parse_args(["physical"]).suite, "physical")
         self.assertEqual(v.parse_args(["physical", "--iphone-udid",
