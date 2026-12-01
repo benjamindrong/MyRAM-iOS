@@ -152,6 +152,66 @@ private final class MarkdownPreviewUIKitSyncHarness {
 
 @MainActor
 final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
+    private func editorWindowPNG(_ window: UIWindow, ownedView: UIView) throws -> Data {
+        guard ownedView.window === window, !window.isHidden, window.alpha > 0,
+              !window.bounds.isEmpty else {
+            throw NSError(domain: "MyRAMTestCapture", code: 2)
+        }
+        window.layoutIfNeeded()
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = window.traitCollection.displayScale
+        let bounds = window.bounds
+        guard format.scale > 0 else {
+            throw NSError(domain: "MyRAMTestCapture", code: 2)
+        }
+        var complete = false
+        let image = UIGraphicsImageRenderer(bounds: bounds, format: format).image { _ in
+            complete = window.drawHierarchy(in: bounds, afterScreenUpdates: true)
+        }
+        guard complete, let png = image.pngData(), !png.isEmpty else {
+            throw NSError(domain: "MyRAMTestCapture", code: 3)
+        }
+        return png
+    }
+
+    func testEditorWindowCaptureExcludesOverlappingWindowAndRejectsWrongTarget() throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .first { $0.activationState == .foregroundActive })
+        let previousKeyWindow = scene.windows.first { $0.isKeyWindow }
+        let target = UIWindow(windowScene: scene)
+        let covering = UIWindow(windowScene: scene)
+        defer {
+            covering.isHidden = true
+            target.isHidden = true
+            previousKeyWindow?.makeKeyAndVisible()
+        }
+        let targetController = UIViewController()
+        targetController.view.backgroundColor = .green
+        target.rootViewController = targetController
+        target.makeKeyAndVisible()
+        let baseline = try editorWindowPNG(target, ownedView: targetController.view)
+
+        let coveringController = UIViewController()
+        coveringController.view.backgroundColor = .magenta
+        covering.rootViewController = coveringController
+        covering.windowLevel = UIWindow.Level(rawValue: target.windowLevel.rawValue + 1)
+        covering.frame = target.frame
+        covering.isHidden = false
+        covering.layoutIfNeeded()
+        XCTAssertFalse(covering.isHidden)
+        XCTAssertTrue(covering.frame.intersects(target.frame))
+        let marker = try editorWindowPNG(covering, ownedView: coveringController.view)
+        let captured = try editorWindowPNG(target, ownedView: targetController.view)
+        // Both surfaces are solid, stable synthetic colors. Equality proves
+        // the target is unchanged even with an opaque unrelated window above it.
+        XCTAssertNotEqual(marker, baseline)
+        XCTAssertEqual(captured, baseline)
+        XCTAssertThrowsError(try editorWindowPNG(target, ownedView: coveringController.view))
+        target.isHidden = true
+        XCTAssertThrowsError(try editorWindowPNG(target, ownedView: targetController.view))
+    }
+
     func testDeferredBPublishesBeforeAAndRemainsAuthoritative() {
         let harness = MarkdownPreviewUIKitSyncHarness()
         harness.synchronize(label: "A", nativePlainText: "A", isUpdatingUIView: true)
@@ -637,23 +697,7 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
 
         // This is the exact test-owned UIKit window; no device screenshot API
         // or screen rectangle is involved. The fixture contains synthetic text.
-        XCTAssertTrue(textView.window === window)
-        window.layoutIfNeeded()
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = window.traitCollection.displayScale
-        let bounds = window.bounds
-        guard !bounds.isEmpty, format.scale > 0 else {
-            throw NSError(domain: "MyRAMTestCapture", code: 2)
-        }
-        var complete = false
-        let image = UIGraphicsImageRenderer(bounds: bounds, format: format).image { _ in
-            complete = window.drawHierarchy(in: bounds, afterScreenUpdates: true)
-        }
-        guard complete else {
-            throw NSError(domain: "MyRAMTestCapture", code: 3)
-        }
-        let png = try XCTUnwrap(image.pngData())
-        XCTAssertFalse(png.isEmpty)
+        let png = try editorWindowPNG(window, ownedView: textView)
         let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
         attachment.name = "MyRAM-iOS-native-editor-window"
         attachment.lifetime = .keepAlways

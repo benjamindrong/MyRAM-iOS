@@ -172,9 +172,11 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
         try attachEditorWindow(host.window, named: "MyRAM-Mac-preview-window")
     }
 
-    private func attachEditorWindow(_ window: NSWindow, named name: String) throws {
-        let content = try XCTUnwrap(window.contentView)
-        XCTAssertTrue(content.window === window)
+    private func editorWindowPNG(_ window: NSWindow, content: NSView) throws -> Data {
+        guard window.contentView === content, content.window === window,
+              window.isVisible, !window.isMiniaturized else {
+            throw NSError(domain: "MyRAMTestCapture", code: 1)
+        }
         content.layoutSubtreeIfNeeded()
         let bounds = content.bounds
         guard !bounds.isEmpty else {
@@ -183,13 +185,63 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
         let bitmap = try XCTUnwrap(content.bitmapImageRepForCachingDisplay(in: bounds))
         content.cacheDisplay(in: bounds, to: bitmap)
         let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
-        XCTAssertGreaterThan(bitmap.pixelsWide, 0)
-        XCTAssertGreaterThan(bitmap.pixelsHigh, 0)
-        XCTAssertFalse(png.isEmpty)
+        guard bitmap.pixelsWide > 0, bitmap.pixelsHigh > 0, !png.isEmpty else {
+            throw NSError(domain: "MyRAMTestCapture", code: 1)
+        }
+        return png
+    }
+
+    private func attachEditorWindow(_ window: NSWindow, named name: String) throws {
+        let content = try XCTUnwrap(window.contentView)
+        let png = try editorWindowPNG(window, content: content)
         let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
+    }
+
+    func testEditorWindowCaptureExcludesOverlappingWindowAndRejectsWrongTarget() throws {
+        let host = makeHostedEditor(text: "Synthetic window capture privacy fixture")
+        defer { host.window.orderOut(nil) }
+        let target = try XCTUnwrap(host.window.contentView)
+        let before = try editorWindowPNG(host.window, content: target)
+        let covering = NSWindow(contentRect: host.window.frame, styleMask: [.borderless],
+                                backing: .buffered, defer: false)
+        covering.isReleasedWhenClosed = false
+        let marker = NSView(frame: NSRect(origin: .zero, size: host.window.frame.size))
+        marker.wantsLayer = true
+        marker.layer?.backgroundColor = NSColor.magenta.cgColor
+        covering.contentView = marker
+        covering.setFrame(host.window.frame, display: true)
+        covering.orderFrontRegardless()
+        defer { covering.close() }
+        drainMainRunLoop()
+        XCTAssertTrue(covering.isVisible)
+        XCTAssertTrue(covering.frame.intersects(host.window.frame))
+        let after = try editorWindowPNG(host.window, content: target)
+        let coveringPNG = try editorWindowPNG(covering, content: marker)
+        let targetBitmap = try XCTUnwrap(NSBitmapImageRep(data: after))
+        let foreignBitmap = try XCTUnwrap(NSBitmapImageRep(data: coveringPNG))
+        let foreignColor = try XCTUnwrap(foreignBitmap.colorAt(x: foreignBitmap.pixelsWide / 2,
+                                                               y: foreignBitmap.pixelsHigh / 2)?.usingColorSpace(.deviceRGB))
+        XCTAssertGreaterThan(foreignColor.redComponent, 0.9)
+        XCTAssertLessThan(foreignColor.greenComponent, 0.1)
+        XCTAssertGreaterThan(foreignColor.blueComponent, 0.9)
+        XCTAssertFalse(before.isEmpty)
+        // Check every target pixel against the marker, not just a PNG hash.
+        for y in 0..<targetBitmap.pixelsHigh {
+            for x in 0..<targetBitmap.pixelsWide {
+                if let color = targetBitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
+                   color.redComponent > 0.9, color.greenComponent < 0.1,
+                   color.blueComponent > 0.9, color.alphaComponent > 0.9 {
+                    XCTFail("Unrelated covering window marker leaked into editor image")
+                    return
+                }
+            }
+        }
+        XCTAssertThrowsError(try editorWindowPNG(host.window, content: marker))
+        host.window.orderOut(nil)
+        XCTAssertThrowsError(try editorWindowPNG(host.window, content: target))
     }
 
     // MARK: - MYR-196 Production mode binding

@@ -90,3 +90,10 @@ Both shared schemes request that automatic system attachments be disabled.
 Before claiming privacy qualification, verify actual Xcode capture settings and
 result attachments on isolated test data, including a deliberately unrelated
 synthetic overlapping window. Never capture the display or crop it as a fallback.
+
+The native AppKit and UIKit suites now contain executable overlapping synthetic
+window regressions and wrong/hidden-target rejection at the actual rendering
+seam. Run these tests before qualifying a screenshot path. These tests do not
+prove external packaged application window capture or the behavior of Xcode's
+automatic recording. The scheme's attachment lifetime is a retention setting;
+do not treat it alone as a guarantee that Xcode did not acquire other pixels.

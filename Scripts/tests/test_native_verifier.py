@@ -39,6 +39,7 @@ class NativeVerifierTests(unittest.TestCase):
             with self.subTest(source=name):
                 source = (root / name).read_text()
                 self.assertIn(api, source)
+                self.assertIn("testEditorWindowCaptureExcludesOverlappingWindowAndRejectsWrongTarget", source)
                 self.assertIn('uniformTypeIdentifier: "public.png"', source)
                 self.assertNotRegex(source, r"\b(?:XCUIScreen|CGDisplayCreateImage|CGWindowListCreateImage)\b")
                 self.assertNotRegex(source, r"\bscreenshot\s*\(")
