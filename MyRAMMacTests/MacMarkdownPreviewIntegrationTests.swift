@@ -201,47 +201,78 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
     }
 
     func testEditorWindowCaptureExcludesOverlappingWindowAndRejectsWrongTarget() throws {
-        let host = makeHostedEditor(text: "Synthetic window capture privacy fixture")
-        defer { host.window.orderOut(nil) }
-        let target = try XCTUnwrap(host.window.contentView)
-        let before = try editorWindowPNG(host.window, content: target)
-        let covering = NSWindow(contentRect: host.window.frame, styleMask: [.borderless],
-                                backing: .buffered, defer: false)
-        covering.isReleasedWhenClosed = false
-        let marker = NSView(frame: NSRect(origin: .zero, size: host.window.frame.size))
-        marker.wantsLayer = true
-        marker.layer?.backgroundColor = NSColor.magenta.cgColor
-        covering.contentView = marker
-        covering.setFrame(host.window.frame, display: true)
+        // Stable, opaque, explicitly color-managed surfaces isolate the capture
+        // contract from editor caret/selection and the monitor's device profile.
+        let green = NSColor(srgbRed: 0.1, green: 0.8, blue: 0.1, alpha: 1)
+        let magenta = NSColor(srgbRed: 0.8, green: 0.1, blue: 0.8, alpha: 1)
+        let frame = NSRect(x: 100, y: 100, width: 160, height: 120)
+        func makeWindow(_ color: NSColor) -> (NSWindow, NSView) {
+            let window = NSWindow(contentRect: frame, styleMask: [.borderless],
+                                  backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.isOpaque = true
+            window.backgroundColor = color
+            let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
+            content.wantsLayer = true
+            content.layer?.backgroundColor = color.cgColor
+            window.contentView = content
+            return (window, content)
+        }
+        func pixel(_ image: NSBitmapImageRep, _ x: Int, _ y: Int) throws -> NSColor {
+            try XCTUnwrap(image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+        }
+        func distance(_ a: NSColor, _ b: NSColor) -> CGFloat {
+            [abs(a.redComponent - b.redComponent), abs(a.greenComponent - b.greenComponent),
+             abs(a.blueComponent - b.blueComponent), abs(a.alphaComponent - b.alphaComponent)].max() ?? 1
+        }
+        func center(_ image: NSBitmapImageRep) throws -> NSColor {
+            try pixel(image, image.pixelsWide / 2, image.pixelsHigh / 2)
+        }
+        let (target, content) = makeWindow(green)
+        let (covering, marker) = makeWindow(magenta)
+        defer {
+            covering.close()
+            target.close()
+        }
+        target.orderFrontRegardless()
+        target.displayIfNeeded()
+        drainMainRunLoop()
+        let before = try XCTUnwrap(NSBitmapImageRep(data: editorWindowPNG(target, content: content)))
+        let baseline = try center(before)
+        XCTAssertLessThanOrEqual(distance(baseline, green), 0.1, "Target sRGB control: \(baseline)")
+
+        covering.level = .floating
+        covering.setFrame(target.frame, display: true)
         covering.orderFrontRegardless()
-        defer { covering.close() }
+        covering.displayIfNeeded()
         drainMainRunLoop()
         XCTAssertTrue(covering.isVisible)
-        XCTAssertTrue(covering.frame.intersects(host.window.frame))
-        let after = try editorWindowPNG(host.window, content: target)
-        let coveringPNG = try editorWindowPNG(covering, content: marker)
-        let targetBitmap = try XCTUnwrap(NSBitmapImageRep(data: after))
-        let foreignBitmap = try XCTUnwrap(NSBitmapImageRep(data: coveringPNG))
-        let foreignColor = try XCTUnwrap(foreignBitmap.colorAt(x: foreignBitmap.pixelsWide / 2,
-                                                               y: foreignBitmap.pixelsHigh / 2)?.usingColorSpace(.deviceRGB))
-        XCTAssertGreaterThan(foreignColor.redComponent, 0.9)
-        XCTAssertLessThan(foreignColor.greenComponent, 0.1)
-        XCTAssertGreaterThan(foreignColor.blueComponent, 0.9)
-        XCTAssertFalse(before.isEmpty)
-        // Check every target pixel against the marker, not just a PNG hash.
-        for y in 0..<targetBitmap.pixelsHigh {
-            for x in 0..<targetBitmap.pixelsWide {
-                if let color = targetBitmap.colorAt(x: x, y: y)?.usingColorSpace(.deviceRGB),
-                   color.redComponent > 0.9, color.greenComponent < 0.1,
-                   color.blueComponent > 0.9, color.alphaComponent > 0.9 {
-                    XCTFail("Unrelated covering window marker leaked into editor image")
+        XCTAssertGreaterThan(covering.level.rawValue, target.level.rawValue)
+        XCTAssertEqual(covering.frame, target.frame)
+        let foreign = try XCTUnwrap(NSBitmapImageRep(data: editorWindowPNG(covering, content: marker)))
+        let foreignCenter = try center(foreign)
+        XCTAssertLessThanOrEqual(distance(foreignCenter, magenta), 0.1, "Covering sRGB control: \(foreignCenter)")
+        XCTAssertGreaterThan(distance(baseline, foreignCenter), 0.5)
+
+        let after = try XCTUnwrap(NSBitmapImageRep(data: editorWindowPNG(target, content: content)))
+        XCTAssertEqual(after.pixelsWide, before.pixelsWide)
+        XCTAssertEqual(after.pixelsHigh, before.pixelsHigh)
+        guard after.pixelsWide == before.pixelsWide, after.pixelsHigh == before.pixelsHigh else { return }
+        // Every decoded pixel must remain stable, not just the center or a hash.
+        for y in 0..<after.pixelsHigh {
+            for x in 0..<after.pixelsWide {
+                let expected = try pixel(before, x, y)
+                let actual = try pixel(after, x, y)
+                guard distance(actual, expected) <= 0.05,
+                      distance(actual, foreignCenter) > 0.25 else {
+                    XCTFail("Target pixel changed or covering marker leaked at (\(x), \(y)): \(expected) -> \(actual)")
                     return
                 }
             }
         }
-        XCTAssertThrowsError(try editorWindowPNG(host.window, content: marker))
-        host.window.orderOut(nil)
-        XCTAssertThrowsError(try editorWindowPNG(host.window, content: target))
+        XCTAssertThrowsError(try editorWindowPNG(target, content: marker))
+        target.orderOut(nil)
+        XCTAssertThrowsError(try editorWindowPNG(target, content: content))
     }
 
     // MARK: - MYR-196 Production mode binding
