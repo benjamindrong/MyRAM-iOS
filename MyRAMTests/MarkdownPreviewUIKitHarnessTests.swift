@@ -635,6 +635,30 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         textView.insertText("Native Undo Preview Proof")
         XCTAssertTrue(undoManager.canUndo)
 
+        // This is the exact test-owned UIKit window; no device screenshot API
+        // or screen rectangle is involved. The fixture contains synthetic text.
+        XCTAssertTrue(textView.window === window)
+        window.layoutIfNeeded()
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = window.traitCollection.displayScale
+        let bounds = window.bounds
+        guard !bounds.isEmpty, format.scale > 0 else {
+            throw NSError(domain: "MyRAMTestCapture", code: 2)
+        }
+        var complete = false
+        let image = UIGraphicsImageRenderer(bounds: bounds, format: format).image { _ in
+            complete = window.drawHierarchy(in: bounds, afterScreenUpdates: true)
+        }
+        guard complete else {
+            throw NSError(domain: "MyRAMTestCapture", code: 3)
+        }
+        let png = try XCTUnwrap(image.pngData())
+        XCTAssertFalse(png.isEmpty)
+        let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+        attachment.name = "MyRAM-iOS-native-editor-window"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+
         let owner = MarkdownPreviewUIKitSyncGenerationOwner()
         let generation = owner.begin()
         var appliedState = MarkdownPreviewUIKitAppliedContentState()

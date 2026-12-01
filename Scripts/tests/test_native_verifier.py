@@ -30,6 +30,19 @@ class NativeVerifierTests(unittest.TestCase):
                 self.assertEqual(action.get("systemAttachmentLifetime"), "keepNever")
                 self.assertIsNone(action.find("TestPlans"))
 
+    def test_window_capture_stays_inside_existing_native_test_hosts(self):
+        root = SCRIPT.parent.parent
+        for name, api in (
+            ("MyRAMMacTests/MacMarkdownPreviewIntegrationTests.swift", "content.cacheDisplay(in: bounds, to: bitmap)"),
+            ("MyRAMTests/MarkdownPreviewUIKitHarnessTests.swift", "window.drawHierarchy(in: bounds, afterScreenUpdates: true)"),
+        ):
+            with self.subTest(source=name):
+                source = (root / name).read_text()
+                self.assertIn(api, source)
+                self.assertIn('uniformTypeIdentifier: "public.png"', source)
+                self.assertNotRegex(source, r"\b(?:XCUIScreen|CGDisplayCreateImage|CGWindowListCreateImage)\b")
+                self.assertNotRegex(source, r"\bscreenshot\s*\(")
+
     def test_launch_smoke_does_not_request_screenshot(self):
         source = (SCRIPT.parent.parent / "MyRAMUITests/MyRAMUITestsLaunchTests.swift").read_text()
         self.assertNotRegex(source, r"\bscreenshot\s*\(")

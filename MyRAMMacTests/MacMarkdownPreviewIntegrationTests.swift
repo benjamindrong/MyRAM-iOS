@@ -166,6 +166,30 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
             XCTAssertFalse(previewScrollView.hasHorizontalScroller)
         }
         XCTAssertEqual(host.state.recorder.onTextChangedCount, 0)
+
+        // Capture the production editor hosted by this exact synthetic window,
+        // not the display, a window chosen by title, or another app.
+        try attachEditorWindow(host.window, named: "MyRAM-Mac-preview-window")
+    }
+
+    private func attachEditorWindow(_ window: NSWindow, named name: String) throws {
+        let content = try XCTUnwrap(window.contentView)
+        XCTAssertTrue(content.window === window)
+        content.layoutSubtreeIfNeeded()
+        let bounds = content.bounds
+        guard !bounds.isEmpty else {
+            throw NSError(domain: "MyRAMTestCapture", code: 1)
+        }
+        let bitmap = try XCTUnwrap(content.bitmapImageRepForCachingDisplay(in: bounds))
+        content.cacheDisplay(in: bounds, to: bitmap)
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        XCTAssertGreaterThan(bitmap.pixelsWide, 0)
+        XCTAssertGreaterThan(bitmap.pixelsHigh, 0)
+        XCTAssertFalse(png.isEmpty)
+        let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     // MARK: - MYR-196 Production mode binding
