@@ -191,6 +191,7 @@ private extension MacFormattingCommand {
 @MainActor
 final class MacFormattingController: ObservableObject {
     @Published private(set) var selection = MacFormattingSelectionState()
+    @Published private(set) var hasPinnableSelection = false
     weak var textView: NSTextView?
     private var noteID: UUID?
     private var editorEnabled = false
@@ -214,7 +215,22 @@ final class MacFormattingController: ObservableObject {
         refreshSelection()
     }
 
+    /// Copy a validated UTF-16 selection from this scene's current editor only.
+    /// Neither selection nor text storage is mutated by this read.
+    func selectedTextForPin(noteID requestedNoteID: UUID) -> String? {
+        guard editorEnabled, noteID == requestedNoteID,
+              let view = textView, let storage = view.textStorage else { return nil }
+        let range = view.selectedRange()
+        guard range.location != NSNotFound, range.location >= 0, range.length > 0,
+              range.location <= storage.length, range.length <= storage.length - range.location,
+              let swiftRange = Range(range, in: storage.string) else { return nil }
+        let text = String(storage.string[swiftRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? nil : text
+    }
+
     func refreshSelection() {
+        let canPin = noteID.flatMap { selectedTextForPin(noteID: $0) } != nil
+        if hasPinnableSelection != canPin { hasPinnableSelection = canPin }
         guard let view = textView, let storage = view.textStorage else {
             if selection != MacFormattingSelectionState() { selection = MacFormattingSelectionState() }
             return

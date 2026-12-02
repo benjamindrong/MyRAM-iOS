@@ -11,6 +11,228 @@ final class MacSyncBatchControllerTests: XCTestCase {
     private var retainedContainers: [ModelContainer] = []
 
 
+    func testPinnedTextDeliveryPersistsBeforeSendAndRejectsForeignAck() async throws {
+        let container = try makeInMemoryContainer()
+        retainedContainers.append(container)
+        let context = container.mainContext
+        let note = Note(title: "Pinned", content: "Body")
+        context.insert(note)
+        try context.save()
+        let remoteID = UUID()
+        let remote = MCPeerID(displayName: "Phone|\(remoteID.uuidString)")
+        var peers: [MCPeerID] = []
+        var sent: [SyncEnvelope] = []
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let conflictStore = SyncConflictStore(fileURL: directory.appendingPathComponent("conflicts.json"), fileIO: .live)
+        let controller = MacSyncBatchController(context: context, conflictStore: conflictStore,
+            unsentBatchQueueFileURL: nil, startsNetworking: false,
+            exclusivePeerCaptureMode: false, connectedPeersProvider: { peers },
+            sendBatchDataOperation: { data, _, _ in
+                let message = try MultipeerSyncMessageCoding.decodeMessage(from: data)
+                if message.kind == .legacySyncEnvelope {
+                    XCTAssertFalse(context.hasChanges)
+                    sent.append(try JSONDecoder().decode(SyncEnvelope.self, from: message.payload))
+                }
+            })
+        defer { controller.stopNetworking() }
+        XCTAssertTrue(try controller.mutatePinnedText(noteID: note.id, .add("First")))
+        XCTAssertTrue(sent.isEmpty)
+        XCTAssertTrue(controller.readOnlySyncDiagnostics.contains("legacy_pending_count=1"))
+        peers = [remote]
+        controller.flushPendingBatch()
+        let first = try XCTUnwrap(sent.first?.changes.first)
+        controller.flushPendingBatch()
+        XCTAssertEqual(sent.last?.changes.first?.id, first.id)
+        let pin = try XCTUnwrap(note.pinnedThoughts.first)
+        XCTAssertTrue(try controller.mutatePinnedText(noteID: note.id, .edit(.init(pin), "Second")))
+        XCTAssertEqual(sent.last?.changes.first?.id, first.id)
+        func deliverAck(sender: UUID, session: MCSession, ids: [UUID]) throws {
+            let envelope = SyncEnvelope(senderDeviceID: sender.uuidString, changes: [], acknowledgedChangeIDs: ids)
+            let data = try MultipeerSyncMessageCoding.encode(kind: .legacySyncEnvelope,
+                payload: JSONEncoder().encode(envelope))
+            controller.session(session, didReceive: data, fromPeer: remote)
+        }
+        let staleSession = MCSession(peer: MCPeerID(displayName: "Stale"), securityIdentity: nil, encryptionPreference: .required)
+        try deliverAck(sender: remoteID, session: staleSession, ids: [first.id])
+        try deliverAck(sender: UUID(), session: controller.retainedSessionForInvitationTests, ids: [first.id])
+        await Task.yield()
+        XCTAssertTrue(controller.readOnlySyncDiagnostics.contains("legacy_pending_count=2"))
+        try deliverAck(sender: remoteID, session: controller.retainedSessionForInvitationTests, ids: [first.id])
+        await waitUntil { sent.last?.changes.first?.id != first.id }
+        let second = try XCTUnwrap(sent.last?.changes.first)
+        XCTAssertNotEqual(second.id, first.id)
+        try deliverAck(sender: remoteID, session: controller.retainedSessionForInvitationTests, ids: [first.id, second.id])
+        await waitUntil { controller.readOnlySyncDiagnostics.contains("legacy_pending_count=0") }
+        XCTAssertEqual(note.content, "Body")
+        XCTAssertEqual(note.pinnedThoughts.first?.text, "Second")
+    }
+
+    func testPinnedTextRetryAndControllerRecreationRetainExactDelivery() async throws {
+        enum TransportFailure: Error { case disconnected }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let schema = Schema(MyRAMModelRegistry.models)
+        let configuration = ModelConfiguration("MYR226-retry", schema: schema,
+            url: directory.appendingPathComponent("store.sqlite"), cloudKitDatabase: .none)
+        let localID = UUID()
+        let remoteID = UUID()
+        let peer = MCPeerID(displayName: "Phone|\(remoteID.uuidString)")
+        var peers: [MCPeerID] = []
+        var sends: [SyncEnvelope] = []
+        var shouldFail = true
+        func makeController(_ context: ModelContext) -> MacSyncBatchController {
+            MacSyncBatchController(context: context,
+                conflictStore: SyncConflictStore(fileURL: directory.appendingPathComponent("conflicts.json"), fileIO: .live),
+                unsentBatchQueueFileURL: nil, startsNetworking: false, exclusivePeerCaptureMode: false,
+                identityProvider: { MacSyncDeviceIdentity(id: localID, displayName: "Mac") },
+                connectedPeersProvider: { peers }, sendBatchDataOperation: { data, _, _ in
+                    let message = try MultipeerSyncMessageCoding.decodeMessage(from: data)
+                    guard message.kind == .legacySyncEnvelope else { return }
+                    let envelope = try JSONDecoder().decode(SyncEnvelope.self, from: message.payload)
+                    guard !envelope.changes.isEmpty else { return }
+                    sends.append(envelope)
+                    if shouldFail { throw TransportFailure.disconnected }
+                })
+        }
+        let container = try ModelContainer(for: schema, configurations: configuration)
+        let context = container.mainContext
+        context.autosaveEnabled = false
+        let note = Note(title: "Retry", content: "Body remains unchanged")
+        context.insert(note)
+        try context.save()
+        let noteID = note.id
+        let controller = makeController(context)
+        defer { controller.stopNetworking() }
+        XCTAssertTrue(try controller.mutatePinnedText(noteID: noteID, .add("offline")))
+        XCTAssertTrue(sends.isEmpty)
+        peers = [peer]
+        controller.flushPendingBatch()
+        let original = try XCTUnwrap(sends.first?.changes.first)
+        XCTAssertNotNil(controller.legacyDeliveryError)
+        shouldFail = false
+        // Let the real controller retry task, not a second manual flush, redrive the send.
+        await waitUntil(timeout: .seconds(6)) { sends.count >= 2 }
+        XCTAssertGreaterThanOrEqual(sends.count, 2)
+        XCTAssertEqual(sends.last?.changes, [original])
+        XCTAssertTrue(controller.readOnlySyncDiagnostics.contains("legacy_pending_count=1"))
+        peers = []
+        controller.stopNetworking()
+        let sentBeforeRestart = sends.count
+        let reopened = try ModelContainer(for: schema, configurations: configuration)
+        reopened.mainContext.autosaveEnabled = false
+        let restarted = makeController(reopened.mainContext)
+        defer { restarted.stopNetworking() }
+        XCTAssertTrue(restarted.readOnlySyncDiagnostics.contains("legacy_pending_count=1"))
+        peers = [peer]
+        restarted.flushPendingBatch()
+        XCTAssertEqual(sends.count, sentBeforeRestart + 1)
+        XCTAssertEqual(sends.last?.changes, [original])
+        let ack = SyncEnvelope(senderDeviceID: remoteID.uuidString, changes: [], acknowledgedChangeIDs: [UUID(), original.id])
+        let data = try MultipeerSyncMessageCoding.encode(kind: .legacySyncEnvelope, payload: JSONEncoder().encode(ack))
+        restarted.session(restarted.retainedSessionForInvitationTests, didReceive: data, fromPeer: peer)
+        await waitUntil { restarted.readOnlySyncDiagnostics.contains("legacy_pending_count=0") }
+        XCTAssertTrue(restarted.readOnlySyncDiagnostics.contains("legacy_pending_count=0"))
+        let sendCount = sends.count
+        restarted.flushPendingBatch()
+        XCTAssertEqual(sends.count, sendCount)
+        let persisted = try XCTUnwrap(reopened.mainContext.fetch(FetchDescriptor<Note>()).first)
+        XCTAssertEqual(persisted.id, noteID)
+        XCTAssertEqual(persisted.content, "Body remains unchanged")
+        XCTAssertEqual(persisted.pinnedThoughts.map(\.text), ["offline"])
+    }
+
+    func testPinnedTextMixedAckAndStaleReplayRespectDurableDeletion() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let schema = Schema(MyRAMModelRegistry.models)
+        let configuration = ModelConfiguration("MYR226-replay", schema: schema,
+            url: directory.appendingPathComponent("store.sqlite"), cloudKitDatabase: .none)
+        let localID = UUID()
+        let remoteID = UUID()
+        let peer = MCPeerID(displayName: "Phone|\(remoteID.uuidString)")
+        let baselineURL = directory.appendingPathComponent("conflicts.json")
+        let contextContainer = try ModelContainer(for: schema, configurations: configuration)
+        let context = contextContainer.mainContext
+        context.autosaveEnabled = false
+        let note = Note(title: "Replay", content: "Original body")
+        context.insert(note)
+        let pin = PinnedThought(text: "Deleted pin", order: 0)
+        context.insert(pin)
+        pin.note = note
+        if !note.pinnedThoughts.contains(where: { $0.id == pin.id }) { note.pinnedThoughts.append(pin) }
+        try context.save()
+        let noteID = note.id
+        let deletedID = pin.id
+        let stalePayload = MyRAMPinnedThoughtSyncPayload(thought: pin)
+        let stale = try MyRAMLegacySyncPayloadBuilder.change(entityType: .marker, entityID: deletedID,
+            payload: MyRAMSyncPayloadCoding.encode(stalePayload), updatedAt: stalePayload.modifiedAt,
+            originDeviceID: remoteID.uuidString)
+        let oldStore = SyncConflictStore(fileURL: baselineURL, fileIO: .live)
+        let oldOwner = MacLegacyOutboundOwner(context: context, conflictStore: oldStore, deviceID: localID.uuidString)
+        XCTAssertTrue(try oldOwner.mutate(noteID: noteID, .remove(.init(pin))))
+        XCTAssertEqual(try oldOwner.pendingCount(), 1)
+        XCTAssertNil(try oldStore.remoteBaselineChecked(entityType: .pinnedThought, entityID: deletedID, field: .pinnedText))
+        // Reopen before any materialization or dispatch of the durable deletion.
+        let reopened = try ModelContainer(for: schema, configurations: configuration)
+        let restartedContext = reopened.mainContext
+        restartedContext.autosaveEnabled = false
+        let restartedStore = SyncConflictStore(fileURL: baselineURL, fileIO: .live)
+        let ledger = FileBackedMacLegacyAppliedChangeStore(fileURL: directory.appendingPathComponent("applied.json"))
+        let receiver = MacLegacySyncReceiver(context: restartedContext, conflictStore: restartedStore, appliedStore: ledger)
+        var sends: [SyncEnvelope] = []
+        let controller = MacSyncBatchController(context: restartedContext, conflictStore: restartedStore,
+            unsentBatchQueueFileURL: nil, startsNetworking: false, exclusivePeerCaptureMode: false,
+            identityProvider: { MacSyncDeviceIdentity(id: localID, displayName: "Mac") }, legacyReceiver: receiver,
+            connectedPeersProvider: { [peer] }, sendBatchDataOperation: { data, _, _ in
+                let message = try MultipeerSyncMessageCoding.decodeMessage(from: data)
+                if message.kind == .legacySyncEnvelope {
+                    sends.append(try JSONDecoder().decode(SyncEnvelope.self, from: message.payload))
+                }
+            })
+        defer { controller.stopNetworking() }
+        func deliver(_ changes: [SyncChange], acks: [UUID] = []) throws {
+            let envelope = SyncEnvelope(senderDeviceID: remoteID.uuidString, changes: changes, acknowledgedChangeIDs: acks)
+            let data = try MultipeerSyncMessageCoding.encode(kind: .legacySyncEnvelope, payload: JSONEncoder().encode(envelope))
+            controller.session(controller.retainedSessionForInvitationTests, didReceive: data, fromPeer: peer)
+        }
+        try deliver([stale])
+        await waitUntil { sends.contains { $0.acknowledgedChangeIDs.contains(stale.id) } }
+        XCTAssertTrue(sends.contains { $0.acknowledgedChangeIDs.contains(stale.id) })
+        let restored = try XCTUnwrap(restartedContext.fetch(FetchDescriptor<Note>()).first)
+        XCTAssertTrue(restored.pinnedThoughts.isEmpty)
+        XCTAssertEqual(try restartedStore.remoteBaselineChecked(entityType: .pinnedThought, entityID: deletedID, field: .pinnedText)?.isDeleted, true)
+        controller.flushPendingBatch()
+        let deletion = try XCTUnwrap(sends.flatMap(\.changes).first)
+        XCTAssertEqual(deletion.entityID, deletedID.uuidString)
+        XCTAssertEqual(deletion.operation, .delete)
+        // Construct an independent incoming marker without adding it to the live graph.
+        let remoteNote = Note(title: "Wire fixture", content: "")
+        remoteNote.id = noteID
+        let remotePin = PinnedThought(text: "Incoming pin", order: 0, note: remoteNote)
+        let payload = MyRAMPinnedThoughtSyncPayload(thought: remotePin)
+        let incoming = try MyRAMLegacySyncPayloadBuilder.change(entityType: .marker, entityID: payload.id,
+            payload: MyRAMSyncPayloadCoding.encode(payload), updatedAt: payload.modifiedAt,
+            originDeviceID: remoteID.uuidString)
+        try deliver([incoming], acks: [deletion.id])
+        await waitUntil { sends.contains { $0.acknowledgedChangeIDs.contains(incoming.id) } }
+        XCTAssertTrue(sends.contains { $0.acknowledgedChangeIDs.contains(incoming.id) })
+        XCTAssertTrue(controller.readOnlySyncDiagnostics.contains("legacy_pending_count=0"))
+        XCTAssertEqual(restored.pinnedThoughts.map(\.id), [payload.id])
+        XCTAssertEqual(restored.pinnedThoughts.map(\.text), ["Incoming pin"])
+        XCTAssertEqual(restored.content, "Original body")
+        let beforeReplay = sends.count
+        try deliver([incoming])
+        await waitUntil { sends.count > beforeReplay }
+        XCTAssertEqual(sends.last?.acknowledgedChangeIDs, [incoming.id])
+        XCTAssertEqual(restored.pinnedThoughts.map(\.id), [payload.id])
+        XCTAssertTrue(controller.readOnlySyncDiagnostics.contains("legacy_pending_count=0"))
+        XCTAssertEqual(Set(sends.flatMap(\.changes).map(\.id)), [deletion.id], "Incoming work must never echo through the outbound owner")
+    }
+
     func testIPhoneRoleSurvivesMissingRepeatedDiscovery() async throws {
         try await assertIPhoneRoleSurvivesRepeatedDiscovery(nil)
     }

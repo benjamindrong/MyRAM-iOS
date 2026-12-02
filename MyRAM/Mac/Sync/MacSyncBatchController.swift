@@ -31,6 +31,8 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
     @Published private(set) var lastErrorMessage: String?
     @Published private(set) var lastSyncAt: Date?
     @Published private(set) var quarantinedWork: SyncConvergenceQuarantinedWork?
+    @Published private(set) var pinnedTextRevision: UInt64 = 0
+    @Published private(set) var legacyDeliveryError: String?
     @Published private(set) var authorizedCapturePeer: MacSyncDiscoveredPeer?
 
     weak var convergenceCoordinator: MacSyncConvergenceCoordinator?
@@ -73,6 +75,13 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
     private var pendingBatchReceives = SyncBatchPendingReceiveTracker()
     private var acknowledgementPeerByRemoteBatchID: [SyncBatchID: String] = [:]
     private let legacyReceiver: MacLegacySyncReceiver
+    private let legacyOutboundOwner: MacLegacyOutboundOwner
+    private let legacyDeviceID: String
+    private var legacyRetryTask: Task<Void, Never>?
+    private var legacyRetryAttempt = 0
+    private let legacyRetryDelays: [UInt64] = [
+        3_000_000_000, 6_000_000_000, 12_000_000_000, 24_000_000_000, 30_000_000_000
+    ]
     private let startAdvertisingOperation: () -> Void
     private let startBrowsingOperation: () -> Void
     private var peerCapabilityRegistry = SyncBatchPeerCapabilityRegistry()
@@ -189,6 +198,10 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         accumulator = MacSyncBatchAccumulator(originDeviceID: identity.id)
         self.context = context
         self.conflictStore = conflictStore
+        legacyDeviceID = identity.id.uuidString
+        legacyOutboundOwner = MacLegacyOutboundOwner(
+            context: context, conflictStore: conflictStore, deviceID: identity.id.uuidString
+        )
         unsentBatches = unsentBatchQueue ?? FileBackedSyncBatchQueue(fileURL: unsentBatchQueueFileURL)
         self.legacyReceiver = legacyReceiver ?? MacLegacySyncReceiver(
             context: context,
@@ -232,6 +245,7 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
 
     deinit {
         readyBatchTask?.cancel()
+        legacyRetryTask?.cancel()
         batchAckRetryTasks.values.forEach { $0.cancel() }
         bootstrapRetryTasks.values.forEach { $0.cancel() }
         bootstrapCapabilityResolutionTasks.values.forEach { $0.cancel() }
@@ -314,6 +328,8 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
             "pending_incoming_count=\(convergenceCoordinator?.pendingIncomingBatchCount ?? -1)",
             "pending_local_obligation_count=\(convergenceCoordinator?.pendingLocalObligationCount ?? -1)",
             "unsent_count=\(unsentBatches.pendingCount)",
+            "legacy_pending_count=\((try? legacyOutboundOwner.pendingCount()) ?? -1)",
+            "legacy_delivery_failed=\(legacyDeliveryError != nil)",
             "pending_incoming_transport_count=\(pendingIncomingBatchWork.count)",
             "processing_incoming=\(isProcessingIncomingBatchWork)"
         ]
@@ -621,6 +637,7 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         transportDiagnostics.record("networking.start", session: session)
         startAdvertisingOperation()
         startBrowsingOperation()
+        flushLegacyPending()
     }
 
     /// Terminal process shutdown; discovery cannot reopen this retained session.
@@ -629,6 +646,7 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         guard networkingLifecycle != .stopped else { return }
         transportDiagnostics.record("networking.stop", session: session)
         networkingLifecycle = .stopped
+        cancelLegacyRetry()
         batchAckRetryTasks.values.forEach { $0.cancel() }
         batchAckRetryTasks.removeAll()
         batchAckRetryAttempts.removeAll()
@@ -812,6 +830,7 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
 
     func flushPendingBatch() {
         guard applicationSyncEnabled else { return }
+        flushLegacyPending()
         Task {
             await accumulator.emitReadyBatches(at: .now)
             await flushUnsentBatches()
@@ -1927,9 +1946,103 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         lastErrorMessage = "Some nearby sync work is quarantined until local evidence can be inspected."
     }
 
-    private func receiveLegacyEnvelope(_ envelope: SyncEnvelope, from peerID: MCPeerID) async {
+    /// The single process-owned mutation seam; success means durable local commit,
+    /// not that a connected peer has already acknowledged delivery.
+    @discardableResult
+    func mutatePinnedText(noteID: UUID, _ mutation: MacLegacyOutboundOwner.Mutation) throws -> Bool {
+        try runtimeConfiguration.requireApplicationSync()
+        guard networkingLifecycle != .stopped else { throw CancellationError() }
+        let changed = try legacyOutboundOwner.mutate(noteID: noteID, mutation)
+        if changed {
+            pinnedTextRevision &+= 1
+            flushLegacyPending()
+        }
+        return changed
+    }
+
+    private func cancelLegacyRetry() {
+        legacyRetryTask?.cancel()
+        legacyRetryTask = nil
+        legacyRetryAttempt = 0
+    }
+
+    private func scheduleLegacyRetry() {
+        guard legacyRetryTask == nil, applicationSyncEnabled, hasConnectedPeers else { return }
+        let delay = legacyRetryDelays[min(legacyRetryAttempt, legacyRetryDelays.count - 1)]
+        legacyRetryAttempt = min(legacyRetryAttempt + 1, legacyRetryDelays.count - 1)
+        legacyRetryTask = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: delay) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.legacyRetryTask = nil
+            self.flushLegacyPending()
+        }
+    }
+
+    private func flushLegacyPending() {
+        guard applicationSyncEnabled, networkingLifecycle != .stopped else { return }
         do {
+            // Materialize deletion precedence even while offline; it is a durable
+            // admission boundary, not a property of a successful network send.
+            try legacyOutboundOwner.materializeTombstones()
+            let notes = try legacyOutboundOwner.pendingNoteIDs()
+            guard !notes.isEmpty else {
+                legacyDeliveryError = nil
+                cancelLegacyRetry()
+                return
+            }
+            guard hasConnectedPeers else { cancelLegacyRetry(); return }
+            let peers = connectedPeersProvider().filter { permitsCapturePeer($0) }
+            guard !peers.isEmpty else { cancelLegacyRetry(); return }
+            var failed = false
+            for noteID in notes {
+                do {
+                    let changes = try legacyOutboundOwner.prepareDispatch(noteID: noteID)
+                    guard !changes.isEmpty else { continue }
+                    let envelope = SyncEnvelope(senderDeviceID: legacyDeviceID, changes: changes)
+                    let payload = try JSONEncoder().encode(envelope)
+                    let data = try MultipeerSyncMessageCoding.encode(kind: .legacySyncEnvelope, payload: payload)
+                    try sendTransportData(data, peers, .reliable)
+                } catch { failed = true }
+            }
+            legacyDeliveryError = failed ? "Unable to deliver pending pinned text." : nil
+            scheduleLegacyRetry()
+        } catch {
+            legacyDeliveryError = "Unable to prepare pending pinned text."
+            scheduleLegacyRetry()
+        }
+    }
+
+    private func receiveLegacyEnvelope(_ envelope: SyncEnvelope, from peerID: MCPeerID,
+                                       currentSession: Bool) async {
+        let peerDeviceID = UUID(uuidString: MacSyncPeerIdentity(peerID: peerID).deviceID)
+        let senderDeviceID = UUID(uuidString: envelope.senderDeviceID)
+        let admitted = currentSession && connectedPeersProvider().contains(peerID)
+            && permitsCapturePeer(peerID) && peerDeviceID != nil && peerDeviceID == senderDeviceID
+        var acknowledgedLocalWork = false
+        if admitted && !envelope.acknowledgedChangeIDs.isEmpty {
+            do {
+                try legacyOutboundOwner.materializeTombstones()
+                acknowledgedLocalWork = try legacyOutboundOwner.acknowledge(Set(envelope.acknowledgedChangeIDs)) > 0
+                if acknowledgedLocalWork { legacyDeliveryError = nil; cancelLegacyRetry() }
+            } catch {
+                legacyDeliveryError = "Unable to record pinned text acknowledgement."
+                scheduleLegacyRetry()
+            }
+        }
+        defer { if acknowledgedLocalWork { flushLegacyPending() } }
+        guard !envelope.changes.isEmpty else { return }
+        do {
+            if envelope.changes.contains(where: { $0.entityType == .marker }) {
+                guard admitted else { return }
+                try legacyOutboundOwner.materializeTombstones()
+            }
             let result = try legacyReceiver.receive(envelope)
+            // Refresh after the receiver's checked model/conflict/ledger boundary,
+            // including a duplicate after an earlier acknowledgement send failure.
+            let accepted = Set(result.acknowledgementIDs)
+            if envelope.changes.contains(where: { $0.entityType == .marker && accepted.contains($0.id) }) {
+                pinnedTextRevision &+= 1
+            }
             let terminalChangeIDs = Set(
                 result.applyResult.outcomes
                     .filter(\.shouldAcknowledge)
@@ -1954,8 +2067,9 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
     }
 
     private func sendLegacyAcknowledgement(ids: [UUID], to peerID: MCPeerID) throws {
+        try legacyOutboundOwner.materializeTombstones()
         let acknowledgement = SyncEnvelope(
-            senderDeviceID: MacSyncDeviceIdentityProvider().currentIdentity().id.uuidString,
+            senderDeviceID: legacyDeviceID,
             changes: [],
             acknowledgedChangeIDs: ids
         )
@@ -2038,6 +2152,7 @@ extension MacSyncBatchController: MCSessionDelegate {
             lastConnectionEvent = "\(state.syncDescription): \(displayName(for: peerID))"
             transportDiagnostics.record("session.state", session: session, peer: peerID, detail: "state=\(state.rawValue)")
             if state == .notConnected {
+                if !hasConnectedPeers { cancelLegacyRetry() }
                 if applicationSyncEnabled { handlePeerDisconnect(peerDeviceID: identity.deviceID) }
                 if let pending = pendingReplacementInvitations[identity.deviceID],
                    pending.retiringPeerID == peerID,
@@ -2064,6 +2179,7 @@ extension MacSyncBatchController: MCSessionDelegate {
                 await beginBootstrap(to: peerID)
                 startBootstrapCapabilityResolution(for: peerID)
                 await flushUnsentBatches()
+                flushLegacyPending()
             }
         }
     }
@@ -2150,7 +2266,7 @@ extension MacSyncBatchController: MCSessionDelegate {
                 return
             case .legacySyncEnvelope:
                 guard let envelope = try? JSONDecoder().decode(SyncEnvelope.self, from: message.payload) else { return }
-                await receiveLegacyEnvelope(envelope, from: peerID)
+                await receiveLegacyEnvelope(envelope, from: peerID, currentSession: session === self.session)
             case .batchAcknowledgement:
                 guard let acknowledgement = try? JSONDecoder().decode(SyncBatchAcknowledgement.self, from: message.payload) else { return }
                 await handleBatchAcknowledgement(acknowledgement, from: peerID)

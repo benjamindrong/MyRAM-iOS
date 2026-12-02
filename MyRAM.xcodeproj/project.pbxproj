@@ -217,6 +217,8 @@
 		C071000A2FF0000000000001 /* NearbySyncView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C071001A2FF0000000000001 /* NearbySyncView.swift */; };
 		C071000B2FF0000000000001 /* NearbySyncCore in Frameworks */ = {isa = PBXBuildFile; productRef = C07100302FF0000000000001 /* NearbySyncCore */; };
 		C071000C2FF0000000000001 /* MacLegacySyncReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = C071001C2FF0000000000001 /* MacLegacySyncReceiver.swift */; };
+		B2FBCA4267DD4BA287B4395C /* MacLegacyOutboundOwner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64E03DCC694A44069A76CB43 /* MacLegacyOutboundOwner.swift */; };
+		54CC1E68EB1A4D919A75B524 /* MyRAMLegacySyncPayloadBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = C071001E2FF1600000000001 /* MyRAMLegacySyncPayloadBuilder.swift */; };
 		C071000D2FF0000000000001 /* MyRAMSyncModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = C07100172FF0000000000001 /* MyRAMSyncModels.swift */; };
 		C071000E2FF0000000000001 /* NearbySyncCore in Frameworks */ = {isa = PBXBuildFile; productRef = C07100302FF0000000000001 /* NearbySyncCore */; };
 		C071000F2FF0000000000001 /* PendingSyncStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = C071001F2FF0000000000001 /* PendingSyncStatus.swift */; };
@@ -227,6 +229,7 @@
 		C07100282FF1600000000001 /* PendingSyncRecoveryTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C07100292FF1600000000001 /* PendingSyncRecoveryTests.swift */; };
 		C07100322FF1600000000001 /* MyRAMSyncControllerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C07100332FF1600000000001 /* MyRAMSyncControllerTests.swift */; };
 		C07100342FF1600000000001 /* MacLegacySyncReceiverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C07100352FF1600000000001 /* MacLegacySyncReceiverTests.swift */; };
+		9201877AD46D47FC8E337ACE /* MacLegacyOutboundOwnerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 210EF07C0EA84409AAD86F49 /* MacLegacyOutboundOwnerTests.swift */; };
 		C07100362FF1600000000001 /* MyRAMLegacySyncChangeValidator.swift in Sources */ = {isa = PBXBuildFile; fileRef = C07100372FF1600000000001 /* MyRAMLegacySyncChangeValidator.swift */; };
 		C07100382FF1600000000001 /* MyRAMLegacySyncChangeValidator.swift in Sources */ = {isa = PBXBuildFile; fileRef = C07100372FF1600000000001 /* MyRAMLegacySyncChangeValidator.swift */; };
 		C097F01012FF000000000001 /* BareTextViewProfilingView.swift in Sources */ = {isa = PBXBuildFile; fileRef = C097F00012FF000000000001 /* BareTextViewProfilingView.swift */; };
@@ -578,6 +581,7 @@
 		C07100192FF0000000000001 /* MyRAMSyncController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyRAMSyncController.swift; sourceTree = "<group>"; };
 		C071001A2FF0000000000001 /* NearbySyncView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NearbySyncView.swift; sourceTree = "<group>"; };
 		C071001C2FF0000000000001 /* MacLegacySyncReceiver.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacLegacySyncReceiver.swift; sourceTree = "<group>"; };
+		64E03DCC694A44069A76CB43 /* MacLegacyOutboundOwner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacLegacyOutboundOwner.swift; sourceTree = "<group>"; };
 		C071001E2FF1600000000001 /* MyRAMLegacySyncPayloadBuilder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyRAMLegacySyncPayloadBuilder.swift; sourceTree = "<group>"; };
 		C071001F2FF0000000000001 /* PendingSyncStatus.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PendingSyncStatus.swift; sourceTree = "<group>"; };
 		C07100222FF1600000000001 /* PendingSyncRecoveryJournal.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PendingSyncRecoveryJournal.swift; sourceTree = "<group>"; };
@@ -586,6 +590,7 @@
 		C07100292FF1600000000001 /* PendingSyncRecoveryTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PendingSyncRecoveryTests.swift; sourceTree = "<group>"; };
 		C07100332FF1600000000001 /* MyRAMSyncControllerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyRAMSyncControllerTests.swift; sourceTree = "<group>"; };
 		C07100352FF1600000000001 /* MacLegacySyncReceiverTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacLegacySyncReceiverTests.swift; sourceTree = "<group>"; };
+		210EF07C0EA84409AAD86F49 /* MacLegacyOutboundOwnerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacLegacyOutboundOwnerTests.swift; sourceTree = "<group>"; };
 		C07100372FF1600000000001 /* MyRAMLegacySyncChangeValidator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyRAMLegacySyncChangeValidator.swift; sourceTree = "<group>"; };
 		C097F00012FF000000000001 /* BareTextViewProfilingView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BareTextViewProfilingView.swift; sourceTree = "<group>"; };
 		C097F00022FF000000000002 /* EditorChecklistRendering.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EditorChecklistRendering.swift; sourceTree = "<group>"; };
@@ -1002,6 +1007,7 @@
 				BCA162020000000000102 /* MacSyncConvergenceCoordinatorTests.swift */,
 				BCA162020000000000103 /* MacSyncIncomingLocalBoundaryTests.swift */,
 				C07100352FF1600000000001 /* MacLegacySyncReceiverTests.swift */,
+				210EF07C0EA84409AAD86F49 /* MacLegacyOutboundOwnerTests.swift */,
 				BCA132020000000000000014 /* ../MyRAMTests/SyncConvergenceIncorporationTests.swift */,
 				BCA132020000000000000055 /* ../MyRAMTests/SyncConvergencePostCommitTests.swift */,
 				BCA137020000000000000002 /* ../MyRAMTests/SyncConvergencePostCommitTestDoubles.swift */,
@@ -1021,6 +1027,7 @@
 				BCA162020000000000000001 /* MacSyncConvergenceCoordinator.swift */,
 				BCA162020000000000000002 /* MacSyncConvergencePresentationAdapter.swift */,
 				C071001C2FF0000000000001 /* MacLegacySyncReceiver.swift */,
+				64E03DCC694A44069A76CB43 /* MacLegacyOutboundOwner.swift */,
 			);
 			path = Sync;
 			sourceTree = "<group>";
@@ -1871,6 +1878,8 @@
 				BCA162010000000000000001 /* MacSyncConvergenceCoordinator.swift in Sources */,
 				BCA162010000000000000002 /* MacSyncConvergencePresentationAdapter.swift in Sources */,
 				C071000C2FF0000000000001 /* MacLegacySyncReceiver.swift in Sources */,
+				B2FBCA4267DD4BA287B4395C /* MacLegacyOutboundOwner.swift in Sources */,
+				54CC1E68EB1A4D919A75B524 /* MyRAMLegacySyncPayloadBuilder.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1913,6 +1922,7 @@
 				BCA162010000000000102 /* MacSyncConvergenceCoordinatorTests.swift in Sources */,
 				BCA162010000000000103 /* MacSyncIncomingLocalBoundaryTests.swift in Sources */,
 				C07100342FF1600000000001 /* MacLegacySyncReceiverTests.swift in Sources */,
+				9201877AD46D47FC8E337ACE /* MacLegacyOutboundOwnerTests.swift in Sources */,
 				BCA123010000000000000025 /* SyncBatchUnsentQueueTests.swift in Sources */,
 				BCA132010000000000000015 /* SyncConvergencePlanningTests.swift in Sources */,
 				BCA155010000000000000004 /* SyncConvergenceRewriteSafetyPolicyTests.swift in Sources */,

@@ -101,6 +101,10 @@ struct MyRAMMacRootView: View {
         .onChange(of: externalImportCoordinator.revision) { _, _ in
             drainPendingExternalOpenRequestsIfReady()
         }
+        .onChange(of: syncController.pinnedTextRevision) { _, _ in
+            // Marker-only refresh never reloads the body buffer or title draft.
+            refreshNotesAfterSave()
+        }
         .focusedSceneValue(\.markdownCommandActions, markdownCommandActions)
         .focusedSceneValue(\.macFormattingActions, macFormattingActions)
         .focusedSceneValue(\.macNoteViewZoom, $noteViewZoom)
@@ -162,7 +166,13 @@ struct MyRAMMacRootView: View {
                 saveError: saveError,
                 onTextChanged: scheduleSave,
                 resignFocusToggleToken: macResignFocusToggleToken,
-                noteViewZoom: noteViewZoom
+                noteViewZoom: noteViewZoom,
+                pinnedTextEnabled: syncController.applicationSyncEnabled,
+                mutatePinnedText: performPinnedTextMutation,
+                pinSelection: pinSelectedBodyText,
+                pinHasConflict: { pinID in
+                    syncConflictStore.hasActiveConflict(entityType: .pinnedThought, entityID: pinID, field: .pinnedText)
+                }
             )
         }
         .navigationSplitViewStyle(.balanced)
@@ -980,6 +990,59 @@ struct MyRAMMacRootView: View {
         }
     }
 
+    private enum PinnedTextActionError: LocalizedError {
+        case staleEditor, pendingSave, missingSelection, mutationRejected
+
+        var errorDescription: String? {
+            switch self {
+            case .staleEditor: return "The selected note or editor changed. Try again."
+            case .pendingSave: return "Save the current note before changing pinned text."
+            case .missingSelection: return "Select some text in the note body first."
+            case .mutationRejected: return "Pinned text changed or could not be saved. Your draft has been kept."
+            }
+        }
+    }
+
+    private func performPinnedTextMutation(_ noteID: UUID,
+                                           _ mutation: MacLegacyOutboundOwner.Mutation) async throws {
+        guard selectedNoteID == noteID, syncController.applicationSyncEnabled else {
+            throw PinnedTextActionError.staleEditor
+        }
+        let capturedRevision = editorRevision
+        guard await flushPendingSave() else { throw PinnedTextActionError.pendingSave }
+        guard selectedNoteID == noteID, editorRevision == capturedRevision, !hasUnsavedChanges else {
+            throw PinnedTextActionError.staleEditor
+        }
+        do {
+            try syncController.mutatePinnedText(noteID: noteID, mutation)
+        } catch {
+            throw PinnedTextActionError.mutationRejected
+        }
+    }
+
+    private func pinSelectedBodyText(_ noteID: UUID) async throws {
+        guard selectedNoteID == noteID, markdownEditorMode == .edit,
+              syncController.applicationSyncEnabled,
+              let view = editorSyncBridge.textView,
+              let capturedText = formattingController.selectedTextForPin(noteID: noteID) else {
+            throw PinnedTextActionError.missingSelection
+        }
+        let capturedRange = view.selectedRange()
+        let capturedRevision = editorRevision
+        guard await flushPendingSave() else { throw PinnedTextActionError.pendingSave }
+        guard selectedNoteID == noteID, editorRevision == capturedRevision, !hasUnsavedChanges,
+              markdownEditorMode == .edit, editorSyncBridge.textView === view,
+              view.selectedRange() == capturedRange,
+              formattingController.selectedTextForPin(noteID: noteID) == capturedText else {
+            throw PinnedTextActionError.staleEditor
+        }
+        do {
+            try syncController.mutatePinnedText(noteID: noteID, .add(capturedText))
+        } catch {
+            throw PinnedTextActionError.mutationRejected
+        }
+    }
+
     private func flushPendingSave() async -> Bool {
         saveTask?.cancel()
         saveTask = nil
@@ -1443,6 +1506,9 @@ private struct MacSyncStatusView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
 
+            if let legacyError = syncController.legacyDeliveryError {
+                Text(legacyError).font(.caption2).foregroundStyle(.red)
+            }
             if let error = syncController.lastErrorMessage {
                 Text(error)
                     .font(.caption2)
