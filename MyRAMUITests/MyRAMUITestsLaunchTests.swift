@@ -22,12 +22,7 @@ final class MyRAMUITestsLaunchTests: XCTestCase {
         app.launchArguments.append("UITEST_MODE")
         app.launch()
 
-        // Insert steps here to perform after app launch but before taking a screenshot,
-        // such as logging into a test account or navigating somewhere in the app
-
-        let attachment = XCTAttachment(screenshot: app.screenshot())
-        attachment.name = "Launch Screen"
-        attachment.lifetime = .keepAlways
-        add(attachment)
+        // Launch smoke coverage does not require screen pixels.
+        XCTAssertEqual(app.state, .runningForeground)
     }
 }

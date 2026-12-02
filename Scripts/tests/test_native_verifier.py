@@ -20,6 +20,49 @@ SPEC.loader.exec_module(v)
 
 
 class NativeVerifierTests(unittest.TestCase):
+    def test_shared_schemes_disable_automatic_screen_capture(self):
+        import xml.etree.ElementTree as ET
+        schemes = SCRIPT.parent.parent / "MyRAM.xcodeproj/xcshareddata/xcschemes"
+        for name in ("MyRAM", "MyRAMMac"):
+            with self.subTest(scheme=name):
+                action = ET.parse(schemes / (name + ".xcscheme")).getroot().find("TestAction")
+                self.assertIsNotNone(action)
+                self.assertEqual(action.get("systemAttachmentLifetime"), "keepNever")
+                self.assertIsNone(action.find("TestPlans"))
+
+    def test_window_capture_stays_inside_existing_native_test_hosts(self):
+        root = SCRIPT.parent.parent
+        for name, api in (
+            ("MyRAMMacTests/MacMarkdownPreviewIntegrationTests.swift", "content.cacheDisplay(in: bounds, to: bitmap)"),
+            ("MyRAMTests/MarkdownPreviewUIKitHarnessTests.swift", "window.drawHierarchy(in: bounds, afterScreenUpdates: true)"),
+        ):
+            with self.subTest(source=name):
+                source = (root / name).read_text()
+                self.assertIn(api, source)
+                self.assertIn("testEditorWindowCaptureExcludesOverlappingWindowAndRejectsWrongTarget", source)
+                self.assertIn('uniformTypeIdentifier: "public.png"', source)
+                self.assertNotRegex(source, r"\b(?:XCUIScreen|CGDisplayCreateImage|CGWindowListCreateImage)\b")
+                self.assertNotRegex(source, r"\bscreenshot\s*\(")
+
+    def test_existing_ci_selects_scoped_mac_tests_and_retains_exact_head_results(self):
+        workflow = (SCRIPT.parent.parent / ".github/workflows/pr-verification.yml").read_text()
+        self.assertEqual(workflow.count("ref: ${{ github.event.pull_request.head.sha }}"), 2)
+        self.assertIn("window-evidence-required: ${{ steps.changes.outputs.window-evidence-required }}", workflow)
+        self.assertIn("needs.diff-audit.outputs.window-evidence-required == 'true'", workflow)
+        for selector in (
+            "MyRAMMacTests/MacMarkdownPreviewIntegrationTests/testMYR225ProductionHostedEditorHasNoZoomScaledTextInset",
+            "MyRAMMacTests/MacMarkdownPreviewIntegrationTests/testEditorWindowCaptureExcludesOverlappingWindowAndRejectsWrongTarget",
+        ):
+            self.assertEqual(workflow.count("-only-testing:" + selector), 1)
+        self.assertNotIn("-only-testing:MyRAMUITests", workflow)
+        self.assertIn('-resultBundlePath "$result_dir/mac-tests.xcresult"', workflow)
+        self.assertIn("uses: actions/upload-artifact@v4", workflow)
+
+    def test_launch_smoke_does_not_request_screenshot(self):
+        source = (SCRIPT.parent.parent / "MyRAMUITests/MyRAMUITestsLaunchTests.swift").read_text()
+        self.assertNotRegex(source, r"\bscreenshot\s*\(")
+        self.assertIn("XCTAssertEqual(app.state, .runningForeground)", source)
+
     def test_physical_cli_requires_explicit_unambiguous_native_mode(self):
         self.assertEqual(v.parse_args(["physical"]).suite, "physical")
         self.assertEqual(v.parse_args(["physical", "--iphone-udid",

@@ -76,3 +76,38 @@ The runner verifies the clean `HEAD` commit and the repository-owned NearbySyncC
 Focused selectors must name a test target and class (optionally a method). `--only` is accepted only with `ui`, `ios`, or `mac`. No test selector may silently pass with zero tests. The runner rejects uncommitted source/test changes, disallowed repository identity, missing pinned dependency, and overlapping test runs. Xcode result bundles and original execution logs are retained under the existing `<workspace>/Evidence/MyRAM/AutomatedVerification/<run-id>/raw/` authority; its root must already exist (including an approved external-storage redirect). The single sealed, SHA-256-indexed HOME-48 V1 manifest is `manifests/run.json`, with source SHA, phase evidence, and the original files within each `.xcresult` bundle recorded without rewriting native captures. No parallel root `manifest.json` is generated. Temporary worktrees and DerivedData are removed. The `physical` suite builds and launches an isolated signed MYR371 Mac app and runs the dedicated native XCUITest on the sole available physical iOS device (or an explicitly pinned `MYRAM_PHYSICAL_IPHONE_ID` / `--iphone-udid`). It requires native iPhone XCTest evidence and actual Mac connected/disconnected/reconnected session events before PASS. Both production apps and their data remain untouched. macOS/iOS permission prompts still require genuine OS authorization; missing native evidence never passes. Other ticket-specific physical acceptance is not implied.
 
 The `physical-sync` mode reuses the registered signed `myr227test` application-sync Test Host profile. It builds both exact-candidate apps, verifies their signatures and candidate identities, launches its own Mac process and runs a dedicated physical iPhone XCUITest. The Debug-only Mac scenario uses the ordinary native editor binding and AppKit text insertion, save and sync paths. Each run creates one uniquely named synthetic note, checks bidirectional title-only and title/body changes, zero pending durable work, and restart restoration on both devices. Existing Test Host notes and queues are preserved; the synthetic note is retained. Quit an already-running Mac MYR-227 Test Host before executing, keep the iPhone unlocked and authorize necessary system prompts. The existing physical-device pin and canonical evidence manifest apply. Manual visual comparison and zoom acceptance are not inferred from sync success.
+
+### App-only visual evidence
+
+The existing native editor tests attach PNGs from the exact synthetic window they
+own: AppKit content-view rendering for the hosted production Mac editor and UIKit
+window-hierarchy rendering for the native iOS editor fixture. These are test-host
+window images, not screenshots of a packaged application or device display.
+They are retained in the existing XCTest result bundle, not a second collector.
+XCUITest launch smoke continues to assert foreground launch without acquiring a
+composited screen image: Apple's screenshot API can include covering content.
+Both shared schemes request that automatic system attachments be disabled.
+Before claiming privacy qualification, verify actual Xcode capture settings and
+result attachments on isolated test data, including a deliberately unrelated
+synthetic overlapping window. Never capture the display or crop it as a fallback.
+
+The native AppKit and UIKit suites now contain executable overlapping synthetic
+window regressions and wrong/hidden-target rejection at the actual rendering
+seam. Run these tests before qualifying a screenshot path. These tests do not
+prove external packaged application window capture or the behavior of Xcode's
+automatic recording. The scheme's attachment lifetime is a retention setting;
+do not treat it alone as a guarantee that Xcode did not acquire other pixels.
+
+### Automatic hosted Mac window-evidence trigger
+
+The existing PR workflow runs the two synthetic AppKit window-capture tests on
+draft PRs when the capture fixture, Mac scheme, or owning workflow changes.
+Non-draft code changes continue to run the complete existing Mac suite. Both
+jobs check out the actual PR head, not GitHub's temporary merge commit. The
+native job retains its original result bundle, log, summary and candidate and
+sibling identities as one GitHub Actions artifact. This is a transfer copy of
+hosted evidence, not a sealed local canonical evidence manifest; reconcile the
+actual job result and preserve required originals in the existing local evidence
+authority before treating CI evidence as completion. No simulator or local app
+installation is performed by this hosted trigger. iOS UI automation remains
+subject to the separate implicit-acquisition and installation-ownership gates.
