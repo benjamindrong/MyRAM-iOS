@@ -1020,7 +1020,7 @@ struct MyRAMMacRootView: View {
         }
     }
 
-    private func pinSelectedBodyText(_ noteID: UUID) async throws {
+    private func pinSelectedBodyText(_ noteID: UUID) throws -> MacPinSelectionAction {
         guard selectedNoteID == noteID, markdownEditorMode == .edit,
               syncController.applicationSyncEnabled,
               let view = editorSyncBridge.textView,
@@ -1029,17 +1029,25 @@ struct MyRAMMacRootView: View {
         }
         let capturedRange = view.selectedRange()
         let capturedRevision = editorRevision
-        guard await flushPendingSave() else { throw PinnedTextActionError.pendingSave }
-        guard selectedNoteID == noteID, editorRevision == capturedRevision, !hasUnsavedChanges,
-              markdownEditorMode == .edit, editorSyncBridge.textView === view,
-              view.selectedRange() == capturedRange,
-              formattingController.selectedTextForPin(noteID: noteID) == capturedText else {
-            throw PinnedTextActionError.staleEditor
-        }
-        do {
-            try syncController.mutatePinnedText(noteID: noteID, .add(capturedText))
-        } catch {
-            throw PinnedTextActionError.mutationRejected
+        return {
+            guard selectedNoteID == noteID, editorRevision == capturedRevision,
+                  markdownEditorMode == .edit, editorSyncBridge.textView === view,
+                  view.selectedRange() == capturedRange,
+                  formattingController.selectedTextForPin(noteID: noteID) == capturedText else {
+                throw PinnedTextActionError.staleEditor
+            }
+            guard await flushPendingSave() else { throw PinnedTextActionError.pendingSave }
+            guard selectedNoteID == noteID, editorRevision == capturedRevision, !hasUnsavedChanges,
+                  markdownEditorMode == .edit, editorSyncBridge.textView === view,
+                  view.selectedRange() == capturedRange,
+                  formattingController.selectedTextForPin(noteID: noteID) == capturedText else {
+                throw PinnedTextActionError.staleEditor
+            }
+            do {
+                try syncController.mutatePinnedText(noteID: noteID, .add(capturedText))
+            } catch {
+                throw PinnedTextActionError.mutationRejected
+            }
         }
     }
 

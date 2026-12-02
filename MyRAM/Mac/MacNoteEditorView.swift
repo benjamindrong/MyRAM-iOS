@@ -2,7 +2,34 @@
 import AppKit
 import SwiftUI
 
+typealias MacPinSelectionAction = @MainActor () async throws -> Void
+
 struct MacNoteEditorView: View {
+    // One scene-local interaction gate shared by the header, native menu and draft.
+    @State private var pinnedTextBusy = false
+    @State private var pinnedTextDraft: String?
+    @State private var pinnedTextError: String?
+    private var canStartPinSelection: Bool {
+        note != nil && pinnedTextEnabled && markdownEditorMode == .edit &&
+            pinSelection != nil && !pinnedTextBusy && pinnedTextDraft == nil
+    }
+
+    private func beginPinSelection() {
+        guard canStartPinSelection, let note, let pinSelection else { return }
+        do {
+            // Capture note, native selection and editor revision synchronously,
+            // before scheduling the existing checked-save mutation.
+            let action = try pinSelection(note.id)
+            pinnedTextBusy = true
+            pinnedTextError = nil
+            Task { @MainActor in
+                defer { pinnedTextBusy = false }
+                do { try await action() }
+                catch { pinnedTextError = error.localizedDescription }
+            }
+        } catch { pinnedTextError = error.localizedDescription }
+    }
+
     let note: Note?
     @Binding var title: String
     @Binding var attributedText: NSAttributedString
@@ -21,7 +48,7 @@ struct MacNoteEditorView: View {
     let markdownPreviewBuilder: MacMarkdownPreviewDocumentBuilder
     let pinnedTextEnabled: Bool
     let mutatePinnedText: ((UUID, MacLegacyOutboundOwner.Mutation) async throws -> Void)?
-    let pinSelection: ((UUID) async throws -> Void)?
+    let pinSelection: ((UUID) throws -> MacPinSelectionAction)?
     let pinHasConflict: (UUID) -> Bool
 
     init(
@@ -40,7 +67,7 @@ struct MacNoteEditorView: View {
             MacMarkdownPreviewDocumentBuilder(),
         pinnedTextEnabled: Bool = false,
         mutatePinnedText: ((UUID, MacLegacyOutboundOwner.Mutation) async throws -> Void)? = nil,
-        pinSelection: ((UUID) async throws -> Void)? = nil,
+        pinSelection: ((UUID) throws -> MacPinSelectionAction)? = nil,
         pinHasConflict: @escaping (UUID) -> Bool = { _ in false }
     ) {
         self.note = note
@@ -77,14 +104,17 @@ struct MacNoteEditorView: View {
 
             MacFormattingToolbar(controller: formattingController, enabled: note != nil && markdownEditorMode == .edit)
 
-            if let note, let mutatePinnedText, let pinSelection {
+            if let note, let mutatePinnedText, pinSelection != nil {
                 MacPinnedTextSection(
                     note: note,
                     enabled: pinnedTextEnabled && markdownEditorMode == .edit,
                     hasSelection: formattingController.hasPinnableSelection,
                     mutate: mutatePinnedText,
-                    pinSelection: pinSelection,
-                    hasConflict: pinHasConflict
+                    pinSelection: beginPinSelection,
+                    hasConflict: pinHasConflict,
+                    isBusy: $pinnedTextBusy,
+                    errorMessage: $pinnedTextError,
+                    draft: $pinnedTextDraft
                 )
                 .id(note.id)
             }
@@ -100,7 +130,8 @@ struct MacNoteEditorView: View {
                     editorEnabled: markdownEditorMode == .edit,
                     onTextChanged: onTextChanged,
                     resignFocusToggleToken: resignFocusToggleToken,
-                    zoom: noteViewZoom
+                    zoom: noteViewZoom,
+                    onPinSelection: canStartPinSelection ? beginPinSelection : nil
                 )
                 .frame(minWidth: 160, minHeight: 200)
                 // Screen-space padding belongs outside NSScrollView magnification.
@@ -150,6 +181,10 @@ struct MacNoteEditorView: View {
         }
         .padding(12)
         .frame(minWidth: 200, minHeight: 280)
+        .onChange(of: note?.id) { _, _ in
+            pinnedTextDraft = nil
+            pinnedTextError = nil
+        }
     }
 
     private var header: some View {
@@ -175,13 +210,14 @@ private struct MacPinnedTextSection: View {
     let enabled: Bool
     let hasSelection: Bool
     let mutate: (UUID, MacLegacyOutboundOwner.Mutation) async throws -> Void
-    let pinSelection: (UUID) async throws -> Void
+    let pinSelection: () -> Void
     let hasConflict: (UUID) -> Bool
+    @Binding var isBusy: Bool
+    @Binding var errorMessage: String?
+    @Binding var draft: String?
     @State private var expanded = true
-    @State private var isBusy = false
-    @State private var errorMessage: String?
-    @State private var draft: String?
     @State private var editingPin: MacLegacyOutboundOwner.PinPreimage?
+    @FocusState private var draftFocused: Bool
 
     private var pins: [PinnedThought] {
         note.pinnedThoughts.sorted {
@@ -203,8 +239,9 @@ private struct MacPinnedTextSection: View {
                 .accessibilityLabel(expanded ? "Collapse pinned text section" : "Expand pinned text section")
                 .accessibilityIdentifier("mac-pinned-text-disclosure")
                 Spacer()
-                Button("Pin Selection") { run { try await pinSelection(note.id) } }
+                Button("Pin Selection", action: pinSelection)
                     .disabled(!enabled || !hasSelection || isBusy || draft != nil)
+                    .help("Select text in the note body, then pin it here or from the right-click menu.")
                     .accessibilityIdentifier("mac-pinned-text-pin-selection")
                 Button("Add") {
                     expanded = true
@@ -218,20 +255,32 @@ private struct MacPinnedTextSection: View {
             }
             if expanded {
                 if !pins.isEmpty {
-                    ScrollView {
-                        VStack(alignment: .leading, spacing: 4) {
-                            ForEach(Array(pins.enumerated()), id: \.element.id) { index, pin in
-                                pinRow(pin, index: index, count: pins.count)
-                            }
-                        }
+                    ViewThatFits(in: .vertical) {
+                        pinRows.fixedSize(horizontal: false, vertical: true)
+                        ScrollView { pinRows }
                     }
                     .frame(maxHeight: 112)
                 }
                 if let _ = draft {
-                    TextEditor(text: Binding(get: { draft ?? "" }, set: { draft = $0 }))
-                        .frame(height: 64)
+                    Text(editingPin == nil ? "New pinned text" : "Edit pinned text")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                    TextField("Enter pinned text…", text: Binding(get: { draft ?? "" }, set: { draft = $0 }), axis: .vertical)
+                        .textFieldStyle(.plain)
+                        .lineLimit(2...4)
+                        .padding(8)
+                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 6)
+                                .strokeBorder(draftFocused ? Color.accentColor : Color(nsColor: .separatorColor),
+                                              lineWidth: draftFocused ? 2 : 1)
+                                .allowsHitTesting(false)
+                        }
+                        .focused($draftFocused)
+                        .onAppear { draftFocused = true }
                         .accessibilityLabel("Pinned text draft")
-                        .disabled(isBusy)
+                        .accessibilityIdentifier("mac-pinned-text-draft")
+                        .disabled(!enabled || isBusy)
                     HStack {
                         Button("Cancel") { draft = nil; editingPin = nil; errorMessage = nil }
                             .disabled(isBusy)
@@ -254,6 +303,14 @@ private struct MacPinnedTextSection: View {
         .font(.callout)
         .padding(6)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private var pinRows: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(Array(pins.enumerated()), id: \.element.id) { index, pin in
+                pinRow(pin, index: index, count: pins.count)
+            }
+        }
     }
 
     private func pinRow(_ pin: PinnedThought, index: Int, count: Int) -> some View {

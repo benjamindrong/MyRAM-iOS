@@ -150,12 +150,60 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
         XCTAssertEqual(view.string, text)
     }
 
+    func testPinnedTextNativeContextMenuUsesLiveSelection() throws {
+        let noteID = UUID()
+        let source = "Before 🌱\nsecond line after"
+        let editor = NSTextView()
+        editor.string = source
+        let formatting = MacFormattingController()
+        let coordinator = MacTextViewRepresentable.Coordinator(
+            attributedText: .constant(NSAttributedString(string: source)),
+            syncBridge: MacEditorSyncBridge(), formattingController: formatting, onTextChanged: {})
+        coordinator.textView = editor
+        coordinator.pinNoteID = noteID
+        var copied: [String] = []
+        coordinator.onPinSelection = {
+            if let selected = formatting.selectedTextForPin(noteID: noteID) { copied.append(selected) }
+        }
+        let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: .zero,
+            modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+            eventNumber: 0, clickCount: 1, pressure: 1))
+        func menu() throws -> NSMenu {
+            let original = NSMenu()
+            original.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "")
+            return try XCTUnwrap(coordinator.textView(editor, menu: original, for: event, at: 0))
+        }
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        formatting.bind(textView: editor, noteID: noteID, enabled: true)
+        XCTAssertNil(try menu().item(withTitle: "Pin Selection"))
+        let range = (source as NSString).range(of: "🌱\nsecond line")
+        editor.setSelectedRange(range)
+        formatting.refreshSelection()
+        let selectedMenu = try menu()
+        XCTAssertNotNil(selectedMenu.item(withTitle: "Copy"))
+        let item = try XCTUnwrap(selectedMenu.item(withTitle: "Pin Selection"))
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
+        XCTAssertEqual(copied, ["🌱\nsecond line"])
+        XCTAssertEqual(editor.string, source)
+        XCTAssertEqual(editor.selectedRange(), range)
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        _ = NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item)
+        XCTAssertEqual(copied.count, 1)
+        editor.setSelectedRange(range)
+        formatting.bind(textView: editor, noteID: noteID, enabled: false)
+        XCTAssertNil(try menu().item(withTitle: "Pin Selection"))
+        formatting.bind(textView: editor, noteID: noteID, enabled: true)
+        coordinator.onPinSelection = nil
+        XCTAssertNil(try menu().item(withTitle: "Pin Selection"))
+    }
+
     private struct PinnedTextHostedEditor: View {
         @ObservedObject var state: MacMarkdownPreviewHostState
         @ObservedObject var controller: MacSyncBatchController
         // The hosted view owns the container as long as any SwiftData model is rendered.
         let modelContainer: ModelContainer
         let note: Note?
+        var onPinCommitted: (() -> Void)? = nil
 
         var body: some View {
             if let note {
@@ -171,7 +219,10 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
                         guard let selected = state.formattingController.selectedTextForPin(noteID: id) else {
                             throw CancellationError()
                         }
-                        _ = try controller.mutatePinnedText(noteID: id, .add(selected))
+                        return {
+                            _ = try controller.mutatePinnedText(noteID: id, .add(selected))
+                            onPinCommitted?()
+                        }
                     }, pinHasConflict: { _ in false })
                     .modelContainer(modelContainer)
                     .frame(width: 700, height: 600)
@@ -198,8 +249,10 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
             connectedPeersProvider: { [] })
         defer { controller.stopNetworking() }
         let state = MacMarkdownPreviewHostState(text: text)
+        let menuPinCommitted = expectation(description: "Native context menu committed pin")
         let hosting = NSHostingView(rootView: PinnedTextHostedEditor(
-            state: state, controller: controller, modelContainer: container, note: note))
+            state: state, controller: controller, modelContainer: container, note: note,
+            onPinCommitted: { menuPinCommitted.fulfill() }))
         // Match the existing native editor test harness: retain an ordinary NSView
         // container and give the hosting view an explicit, nonzero layout frame.
         let nativeContainer = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 600))
@@ -272,9 +325,17 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
             XCTAssertEqual(note.content, text)
             XCTAssertEqual(state.recorder.onTextChangedCount, 0)
         }
-        XCTAssertTrue(try controller.mutatePinnedText(noteID: note.id, .add("First")))
+        let nativeCoordinator = try XCTUnwrap(editor.delegate as? MacTextViewRepresentable.Coordinator)
+        let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: .zero,
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 1, pressure: 1))
+        let nativeMenu = try XCTUnwrap(nativeCoordinator.textView(editor, menu: NSMenu(), for: event, at: selection.location))
+        let pinItem = try XCTUnwrap(nativeMenu.item(withTitle: "Pin Selection"))
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(pinItem.action), to: pinItem.target, from: pinItem))
+        wait(for: [menuPinCommitted], timeout: 2)
         verifyEditor()
         let first = try XCTUnwrap(note.pinnedThoughts.first)
+        XCTAssertEqual(first.text, "🌱\nsecond line")
         let firstID = first.id
         try recordPins([firstID], stage: "02-one")
         XCTAssertTrue(try controller.mutatePinnedText(noteID: note.id, .add("Second")))

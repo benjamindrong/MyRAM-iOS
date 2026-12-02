@@ -15,9 +15,13 @@ struct MacTextViewRepresentable: NSViewRepresentable {
     /// revision replacement, or sync publication.
     var resignFocusToggleToken: Int = 0
     let zoom: CGFloat
+    var onPinSelection: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(attributedText: $attributedText, syncBridge: syncBridge, formattingController: formattingController, onTextChanged: onTextChanged)
+        let coordinator = Coordinator(attributedText: $attributedText, syncBridge: syncBridge, formattingController: formattingController, onTextChanged: onTextChanged)
+        coordinator.pinNoteID = noteID
+        coordinator.onPinSelection = onPinSelection
+        return coordinator
     }
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -82,6 +86,8 @@ struct MacTextViewRepresentable: NSViewRepresentable {
         context.coordinator.syncBridge = syncBridge
         context.coordinator.formattingController = formattingController
         context.coordinator.onTextChanged = onTextChanged
+        context.coordinator.pinNoteID = noteID
+        context.coordinator.onPinSelection = onPinSelection
 
         guard let textView = context.coordinator.textView ?? scrollView.documentView as? NSTextView else {
             return
@@ -118,6 +124,8 @@ struct MacTextViewRepresentable: NSViewRepresentable {
         var syncBridge: MacEditorSyncBridge
         var formattingController: MacFormattingController
         var onTextChanged: () -> Void
+        var pinNoteID: UUID?
+        var onPinSelection: (() -> Void)?
         weak var textView: NSTextView?
         var isApplyingSwiftUIUpdate = false
         var resignFocusToggleToken = 0
@@ -184,6 +192,26 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             textStorage.endEditing()
             textView.setSelectedRange(selection.macClamped(toLength: textStorage.length))
             isApplyingSwiftUIUpdate = false
+        }
+
+        // Native text-menu extension: preserve AppKit's Copy/Paste/lookup items.
+        func textView(_ textView: NSTextView, menu: NSMenu, for event: NSEvent, at charIndex: Int) -> NSMenu? {
+            guard onPinSelection != nil, let pinNoteID,
+                  self.textView === textView, formattingController.textView === textView,
+                  formattingController.selectedTextForPin(noteID: pinNoteID) != nil else { return menu }
+            let item = NSMenuItem(title: "Pin Selection", action: #selector(pinSelectionFromMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = pinNoteID
+            menu.addItem(.separator())
+            menu.addItem(item)
+            return menu
+        }
+
+        @objc private func pinSelectionFromMenu(_ sender: NSMenuItem) {
+            guard let pinNoteID, sender.representedObject as? UUID == pinNoteID,
+                  let textView, formattingController.textView === textView,
+                  formattingController.selectedTextForPin(noteID: pinNoteID) != nil else { return }
+            onPinSelection?()
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
