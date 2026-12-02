@@ -44,6 +44,20 @@ class NativeVerifierTests(unittest.TestCase):
                 self.assertNotRegex(source, r"\b(?:XCUIScreen|CGDisplayCreateImage|CGWindowListCreateImage)\b")
                 self.assertNotRegex(source, r"\bscreenshot\s*\(")
 
+    def test_existing_ci_selects_scoped_mac_tests_and_retains_exact_head_results(self):
+        workflow = (SCRIPT.parent.parent / ".github/workflows/pr-verification.yml").read_text()
+        self.assertEqual(workflow.count("ref: ${{ github.event.pull_request.head.sha }}"), 2)
+        self.assertIn("window-evidence-required: ${{ steps.changes.outputs.window-evidence-required }}", workflow)
+        self.assertIn("needs.diff-audit.outputs.window-evidence-required == 'true'", workflow)
+        for selector in (
+            "MyRAMMacTests/MacMarkdownPreviewIntegrationTests/testMYR225ProductionHostedEditorHasNoZoomScaledTextInset",
+            "MyRAMMacTests/MacMarkdownPreviewIntegrationTests/testEditorWindowCaptureExcludesOverlappingWindowAndRejectsWrongTarget",
+        ):
+            self.assertEqual(workflow.count("-only-testing:" + selector), 1)
+        self.assertNotIn("-only-testing:MyRAMUITests", workflow)
+        self.assertIn('-resultBundlePath "$result_dir/mac-tests.xcresult"', workflow)
+        self.assertIn("uses: actions/upload-artifact@v4", workflow)
+
     def test_launch_smoke_does_not_request_screenshot(self):
         source = (SCRIPT.parent.parent / "MyRAMUITests/MyRAMUITestsLaunchTests.swift").read_text()
         self.assertNotRegex(source, r"\bscreenshot\s*\(")

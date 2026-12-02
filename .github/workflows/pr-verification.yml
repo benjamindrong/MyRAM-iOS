@@ -21,11 +21,13 @@ jobs:
     timeout-minutes: 5
     outputs:
       xcode-required: ${{ steps.changes.outputs.xcode-required }}
+      window-evidence-required: ${{ steps.changes.outputs.window-evidence-required }}
     steps:
       - name: Check out candidate
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
           path: MyRAM-iOS
 
       - name: Run git diff check
@@ -51,18 +53,24 @@ jobs:
         run: |
           set -euo pipefail
           xcode_required=false
+          window_evidence_required=false
           while IFS= read -r path; do
             case "$path" in
               *.md|docs/*) ;;
-              *) xcode_required=true; break ;;
+              *) xcode_required=true ;;
+            esac
+            case "$path" in
+              MyRAMMacTests/MacMarkdownPreviewIntegrationTests.swift|MyRAM.xcodeproj/xcshareddata/xcschemes/MyRAMMac.xcscheme|.github/workflows/pr-verification.yml)
+                window_evidence_required=true ;;
             esac
           done < <(git diff --name-only origin/main...HEAD)
           echo "xcode-required=$xcode_required" >> "$GITHUB_OUTPUT"
+          echo "window-evidence-required=$window_evidence_required" >> "$GITHUB_OUTPUT"
 
   mac-tests:
     name: Mac application tests
     needs: diff-audit
-    if: github.event.pull_request.draft == false && needs.diff-audit.outputs.xcode-required == 'true'
+    if: needs.diff-audit.outputs.xcode-required == 'true' && (github.event.pull_request.draft == false || needs.diff-audit.outputs.window-evidence-required == 'true')
     runs-on: macos-26
     timeout-minutes: 35
     steps:
@@ -70,6 +78,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
           path: MyRAM-iOS
 
       - name: Check out NearbySyncCore sibling
@@ -83,15 +92,45 @@ jobs:
         working-directory: MyRAM-iOS
         run: xcodebuild -version
 
-      - name: Run complete Mac application suite
+      - name: Run selected Mac application tests
+        id: native-tests
         working-directory: MyRAM-iOS
+        env:
+          CANDIDATE_SHA: ${{ github.event.pull_request.head.sha }}
+          DRAFT_PR: ${{ github.event.pull_request.draft }}
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          result_dir="$RUNNER_TEMP/myram-native-mac-$CANDIDATE_SHA"
+          mkdir "$result_dir"
+          printf '%s\n' "$CANDIDATE_SHA" > "$result_dir/candidate-sha.txt"
+          git -C ../NearbySyncCore rev-parse HEAD > "$result_dir/nearby-sha.txt"
+          xcodebuild -version > "$result_dir/xcode-version.txt"
+          selectors=(-only-testing:MyRAMMacTests)
+          if [ "$DRAFT_PR" = "true" ]; then
+            # Only the two previously exercised synthetic hosted AppKit tests.
+            # No XCUITest, installed-app launch, or display screenshot path.
+            selectors=(
+              -only-testing:MyRAMMacTests/MacMarkdownPreviewIntegrationTests/testMYR225ProductionHostedEditorHasNoZoomScaledTextInset
+              -only-testing:MyRAMMacTests/MacMarkdownPreviewIntegrationTests/testEditorWindowCaptureExcludesOverlappingWindowAndRejectsWrongTarget
+            )
+          fi
           xcodebuild \
             -project MyRAM.xcodeproj \
             -scheme MyRAMMac \
             -destination 'platform=macOS' \
             -parallel-testing-enabled NO \
+            -derivedDataPath "$RUNNER_TEMP/myram-mac-derived-data" \
+            -resultBundlePath "$result_dir/mac-tests.xcresult" \
             CODE_SIGNING_ALLOWED=NO \
-            -only-testing:MyRAMMacTests \
-            test
+            "${selectors[@]}" \
+            test 2>&1 | tee "$result_dir/xcodebuild-original.log"
+          xcrun xcresulttool get test-results summary --path "$result_dir/mac-tests.xcresult" > "$result_dir/summary-original.json"
+          python3 -c 'import sys; sys.path.insert(0, "Scripts"); import verify; print(verify.validate_summary(open(sys.argv[1]).read()))' "$result_dir/summary-original.json"
+      - name: Retain original hosted Mac test results
+        if: always() && steps.native-tests.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: myram-mac-native-${{ github.event.pull_request.head.sha }}
+          path: ${{ runner.temp }}/myram-native-mac-${{ github.event.pull_request.head.sha }}
+          if-no-files-found: error

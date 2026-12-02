@@ -97,3 +97,17 @@ seam. Run these tests before qualifying a screenshot path. These tests do not
 prove external packaged application window capture or the behavior of Xcode's
 automatic recording. The scheme's attachment lifetime is a retention setting;
 do not treat it alone as a guarantee that Xcode did not acquire other pixels.
+
+### Automatic hosted Mac window-evidence trigger
+
+The existing PR workflow runs the two synthetic AppKit window-capture tests on
+draft PRs when the capture fixture, Mac scheme, or owning workflow changes.
+Non-draft code changes continue to run the complete existing Mac suite. Both
+jobs check out the actual PR head, not GitHub's temporary merge commit. The
+native job retains its original result bundle, log, summary and candidate and
+sibling identities as one GitHub Actions artifact. This is a transfer copy of
+hosted evidence, not a sealed local canonical evidence manifest; reconcile the
+actual job result and preserve required originals in the existing local evidence
+authority before treating CI evidence as completion. No simulator or local app
+installation is performed by this hosted trigger. iOS UI automation remains
+subject to the separate implicit-acquisition and installation-ownership gates.
