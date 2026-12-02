@@ -201,20 +201,24 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
     }
 
     func testEditorWindowCaptureExcludesOverlappingWindowAndRejectsWrongTarget() throws {
-        // Stable, opaque, explicitly color-managed surfaces isolate the capture
-        // contract from editor caret/selection and the monitor's device profile.
-        let green = NSColor(srgbRed: 0.1, green: 0.8, blue: 0.1, alpha: 1)
-        let magenta = NSColor(srgbRed: 0.8, green: 0.1, blue: 0.8, alpha: 1)
+        // Inverse spatial patterns are independent of display color transforms
+        // and avoid editor caret/selection changes between captures.
         let frame = NSRect(x: 100, y: 100, width: 160, height: 120)
-        func makeWindow(_ color: NSColor) -> (NSWindow, NSView) {
+        func makeWindow(inverted: Bool) -> (NSWindow, NSView) {
             let window = NSWindow(contentRect: frame, styleMask: [.borderless],
                                   backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
             window.isOpaque = true
-            window.backgroundColor = color
+            let background = inverted ? NSColor.white : NSColor.black
+            let foreground = inverted ? NSColor.black : NSColor.white
+            window.backgroundColor = background
             let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
             content.wantsLayer = true
-            content.layer?.backgroundColor = color.cgColor
+            content.layer?.backgroundColor = background.cgColor
+            let left = NSView(frame: NSRect(x: 0, y: 0, width: frame.width / 2, height: frame.height))
+            left.wantsLayer = true
+            left.layer?.backgroundColor = foreground.cgColor
+            content.addSubview(left)
             window.contentView = content
             return (window, content)
         }
@@ -225,11 +229,27 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
             [abs(a.redComponent - b.redComponent), abs(a.greenComponent - b.greenComponent),
              abs(a.blueComponent - b.blueComponent), abs(a.alphaComponent - b.alphaComponent)].max() ?? 1
         }
-        func center(_ image: NSBitmapImageRep) throws -> NSColor {
-            try pixel(image, image.pixelsWide / 2, image.pixelsHigh / 2)
+        func validatePattern(_ image: NSBitmapImageRep, inverted: Bool, label: String) throws {
+            guard image.pixelsWide >= 8, image.pixelsHigh >= 8 else {
+                throw NSError(domain: "MyRAMTestCapture", code: 2,
+                              userInfo: [NSLocalizedDescriptionKey: "Invalid synthetic image dimensions: \(label)"])
+            }
+            func brightness(_ color: NSColor) -> CGFloat {
+                (color.redComponent + color.greenComponent + color.blueComponent) / 3
+            }
+            for row in [image.pixelsHigh / 4, image.pixelsHigh / 2, image.pixelsHigh * 3 / 4] {
+                let left = try pixel(image, image.pixelsWide / 4, row)
+                let right = try pixel(image, image.pixelsWide * 3 / 4, row)
+                let contrast = inverted ? brightness(right) - brightness(left) : brightness(left) - brightness(right)
+                print("Synthetic \(label) row=\(row) left=\(left) right=\(right) contrast=\(contrast)")
+                guard left.alphaComponent > 0.9, right.alphaComponent > 0.9, contrast.isFinite, contrast > 0.5 else {
+                    throw NSError(domain: "MyRAMTestCapture", code: 3,
+                                  userInfo: [NSLocalizedDescriptionKey: "Synthetic \(label) has invalid or reversed spatial pattern"])
+                }
+            }
         }
-        let (target, content) = makeWindow(green)
-        let (covering, marker) = makeWindow(magenta)
+        let (target, content) = makeWindow(inverted: false)
+        let (covering, marker) = makeWindow(inverted: true)
         defer {
             covering.close()
             target.close()
@@ -238,8 +258,7 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
         target.displayIfNeeded()
         drainMainRunLoop()
         let before = try XCTUnwrap(NSBitmapImageRep(data: editorWindowPNG(target, content: content)))
-        let baseline = try center(before)
-        XCTAssertLessThanOrEqual(distance(baseline, green), 0.1, "Target sRGB control: \(baseline)")
+        try validatePattern(before, inverted: false, label: "target-before-overlap")
 
         covering.level = .floating
         covering.setFrame(target.frame, display: true)
@@ -250,11 +269,10 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
         XCTAssertGreaterThan(covering.level.rawValue, target.level.rawValue)
         XCTAssertEqual(covering.frame, target.frame)
         let foreign = try XCTUnwrap(NSBitmapImageRep(data: editorWindowPNG(covering, content: marker)))
-        let foreignCenter = try center(foreign)
-        XCTAssertLessThanOrEqual(distance(foreignCenter, magenta), 0.1, "Covering sRGB control: \(foreignCenter)")
-        XCTAssertGreaterThan(distance(baseline, foreignCenter), 0.5)
+        try validatePattern(foreign, inverted: true, label: "covering-window")
 
         let after = try XCTUnwrap(NSBitmapImageRep(data: editorWindowPNG(target, content: content)))
+        try validatePattern(after, inverted: false, label: "target-after-overlap")
         XCTAssertEqual(after.pixelsWide, before.pixelsWide)
         XCTAssertEqual(after.pixelsHigh, before.pixelsHigh)
         guard after.pixelsWide == before.pixelsWide, after.pixelsHigh == before.pixelsHigh else { return }
@@ -263,8 +281,7 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
             for x in 0..<after.pixelsWide {
                 let expected = try pixel(before, x, y)
                 let actual = try pixel(after, x, y)
-                guard distance(actual, expected) <= 0.05,
-                      distance(actual, foreignCenter) > 0.25 else {
+                guard distance(actual, expected) <= 0.05 else {
                     XCTFail("Target pixel changed or covering marker leaked at (\(x), \(y)): \(expected) -> \(actual)")
                     return
                 }
