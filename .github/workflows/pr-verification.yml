@@ -126,7 +126,40 @@ jobs:
             "${selectors[@]}" \
             test 2>&1 | tee "$result_dir/xcodebuild-original.log"
           xcrun xcresulttool get test-results summary --path "$result_dir/mac-tests.xcresult" > "$result_dir/summary-original.json"
-          python3 -c 'import sys; sys.path.insert(0, "Scripts"); import verify; print(verify.validate_summary(open(sys.argv[1]).read()))' "$result_dir/summary-original.json"
+          python3 - "$result_dir/summary-original.json" "$DRAFT_PR" <<'PY'
+          import sys
+          sys.path.insert(0, "Scripts")
+          import verify
+          counts = verify.validate_summary(open(sys.argv[1]).read())
+          if sys.argv[2] == "true":
+              verify.require(counts == {"total": 2, "failed": 0, "passed": 2, "skipped": 0},
+                             "Both exact focused window selectors must pass")
+          print(counts)
+          PY
+          if [ "$DRAFT_PR" = "true" ]; then
+            # Audit retained attachments; this is not a claim about implicit
+            # acquisition by XCUITest, which is not run by this job.
+            audit_dir="$(mktemp -d "$RUNNER_TEMP/myram-attachment-audit.XXXXXX")"
+            trap 'rm -r -- "$audit_dir"' EXIT
+            xcrun xcresulttool export attachments --path "$result_dir/mac-tests.xcresult" --output-path "$audit_dir"
+            python3 - "$audit_dir" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+          root = Path(sys.argv[1])
+          records = json.loads((root / "manifest.json").read_text())
+          attachments = [item for test in records for item in test["attachments"]]
+          if len(attachments) != 1:
+              raise SystemExit("Expected exactly one explicit app-window attachment")
+          item = attachments[0]
+          filename = item["exportedFileName"]
+          if (Path(filename).name != filename or not filename.endswith(".png")
+                  or not item["suggestedHumanReadableName"].startswith("MyRAM-Mac-preview-window_")
+                  or not (root / filename).read_bytes().startswith(b"\x89PNG\r\n\x1a\n")):
+              raise SystemExit("Missing exact hosted editor-window PNG")
+          print("PASS: expected app-window PNG is the sole exported attachment")
+          PY
+          fi
       - name: Retain original hosted Mac test results
         if: always() && steps.native-tests.outcome != 'skipped'
         uses: actions/upload-artifact@v4
