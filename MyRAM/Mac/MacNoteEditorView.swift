@@ -7,6 +7,7 @@ typealias MacPinSelectionAction = @MainActor () async throws -> Void
 struct MacNoteEditorView: View {
     // One scene-local interaction gate shared by the header, native menu and draft.
     @State private var pinnedTextBusy = false
+    @State private var pinnedTextExpanded = false
     @State private var pinnedTextDraft: String?
     @State private var pinnedTextError: String?
     private var canStartPinSelection: Bool {
@@ -114,7 +115,8 @@ struct MacNoteEditorView: View {
                     hasConflict: pinHasConflict,
                     isBusy: $pinnedTextBusy,
                     errorMessage: $pinnedTextError,
-                    draft: $pinnedTextDraft
+                    draft: $pinnedTextDraft,
+                    expanded: $pinnedTextExpanded
                 )
                 .id(note.id)
             }
@@ -182,6 +184,7 @@ struct MacNoteEditorView: View {
         .padding(12)
         .frame(minWidth: 200, minHeight: 280)
         .onChange(of: note?.id) { _, _ in
+            pinnedTextExpanded = false
             pinnedTextDraft = nil
             pinnedTextError = nil
         }
@@ -205,7 +208,7 @@ struct MacNoteEditorView: View {
 
 /// Presentation owns only disclosure and an unsaved explicit draft. All model
 /// writes go through the scene's save boundary and the process-owned journal.
-private struct MacPinnedTextSection: View {
+struct MacPinnedTextSection: View {
     let note: Note
     let enabled: Bool
     let hasSelection: Bool
@@ -215,9 +218,26 @@ private struct MacPinnedTextSection: View {
     @Binding var isBusy: Bool
     @Binding var errorMessage: String?
     @Binding var draft: String?
-    @State private var expanded = true
+    @Binding var expanded: Bool
     @State private var editingPin: MacLegacyOutboundOwner.PinPreimage?
     @FocusState private var draftFocused: Bool
+
+    init(note: Note, enabled: Bool, hasSelection: Bool,
+         mutate: @escaping (UUID, MacLegacyOutboundOwner.Mutation) async throws -> Void,
+         pinSelection: @escaping () -> Void, hasConflict: @escaping (UUID) -> Bool,
+         isBusy: Binding<Bool>, errorMessage: Binding<String?>, draft: Binding<String?>,
+         expanded: Binding<Bool>) {
+        self.note = note
+        self.enabled = enabled
+        self.hasSelection = hasSelection
+        self.mutate = mutate
+        self.pinSelection = pinSelection
+        self.hasConflict = hasConflict
+        _isBusy = isBusy
+        _errorMessage = errorMessage
+        _draft = draft
+        _expanded = expanded
+    }
 
     private var pins: [PinnedThought] {
         note.pinnedThoughts.sorted {
@@ -236,7 +256,7 @@ private struct MacPinnedTextSection: View {
                     Label("Pinned Text (\(pins.count))", systemImage: expanded ? "chevron.down" : "chevron.right")
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(expanded ? "Collapse pinned text section" : "Expand pinned text section")
+                .accessibilityLabel(expanded ? "Collapse all pinned text to one line each" : "Expand all pinned text")
                 .accessibilityIdentifier("mac-pinned-text-disclosure")
                 Spacer()
                 Button("Pin Selection", action: pinSelection)
@@ -244,7 +264,6 @@ private struct MacPinnedTextSection: View {
                     .help("Select text in the note body, then pin it here or from the right-click menu.")
                     .accessibilityIdentifier("mac-pinned-text-pin-selection")
                 Button("Add") {
-                    expanded = true
                     editingPin = nil
                     draft = ""
                     errorMessage = nil
@@ -253,46 +272,44 @@ private struct MacPinnedTextSection: View {
                 .accessibilityLabel("Add pinned text")
                 .accessibilityIdentifier("mac-pinned-text-add")
             }
-            if expanded {
-                if !pins.isEmpty {
-                    ViewThatFits(in: .vertical) {
-                        pinRows.fixedSize(horizontal: false, vertical: true)
-                        ScrollView { pinRows }
-                    }
-                    .frame(maxHeight: 112)
+            if !pins.isEmpty {
+                ViewThatFits(in: .vertical) {
+                    pinRows.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { pinRows }
                 }
-                if let _ = draft {
-                    Text(editingPin == nil ? "New pinned text" : "Edit pinned text")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                    TextField("Enter pinned text…", text: Binding(get: { draft ?? "" }, set: { draft = $0 }), axis: .vertical)
-                        .textFieldStyle(.plain)
-                        .lineLimit(2...4)
-                        .padding(8)
-                        .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
-                        .overlay {
-                            RoundedRectangle(cornerRadius: 6)
-                                .strokeBorder(draftFocused ? Color.accentColor : Color(nsColor: .separatorColor),
-                                              lineWidth: draftFocused ? 2 : 1)
-                                .allowsHitTesting(false)
-                        }
-                        .focused($draftFocused)
-                        .onAppear { draftFocused = true }
-                        .accessibilityLabel("Pinned text draft")
-                        .accessibilityIdentifier("mac-pinned-text-draft")
-                        .disabled(!enabled || isBusy)
-                    HStack {
-                        Button("Cancel") { draft = nil; editingPin = nil; errorMessage = nil }
-                            .disabled(isBusy)
-                        Button("Save") {
-                            guard let text = draft else { return }
-                            let mutation: MacLegacyOutboundOwner.Mutation = editingPin.map { .edit($0, text) } ?? .add(text)
-                            run(clearDraft: true) { try await mutate(note.id, mutation) }
-                        }
-                        .disabled(!enabled || isBusy || (draft ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                        .accessibilityLabel("Save pinned text")
-                        .accessibilityIdentifier("mac-pinned-text-save")
+                .frame(maxHeight: 112)
+            }
+            if let _ = draft {
+                Text(editingPin == nil ? "New pinned text" : "Edit pinned text")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                TextField("Enter pinned text…", text: Binding(get: { draft ?? "" }, set: { draft = $0 }), axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .lineLimit(2...4)
+                    .padding(8)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6)
+                            .strokeBorder(draftFocused ? Color.accentColor : Color(nsColor: .separatorColor),
+                                          lineWidth: draftFocused ? 2 : 1)
+                            .allowsHitTesting(false)
                     }
+                    .focused($draftFocused)
+                    .onAppear { draftFocused = true }
+                    .accessibilityLabel("Pinned text draft")
+                    .accessibilityIdentifier("mac-pinned-text-draft")
+                    .disabled(!enabled || isBusy)
+                HStack {
+                    Button("Cancel") { draft = nil; editingPin = nil; errorMessage = nil }
+                        .disabled(isBusy)
+                    Button("Save") {
+                        guard let text = draft else { return }
+                        let mutation: MacLegacyOutboundOwner.Mutation = editingPin.map { .edit($0, text) } ?? .add(text)
+                        run(clearDraft: true) { try await mutate(note.id, mutation) }
+                    }
+                    .disabled(!enabled || isBusy || (draft ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .accessibilityLabel("Save pinned text")
+                    .accessibilityIdentifier("mac-pinned-text-save")
                 }
             }
             if let errorMessage {
@@ -317,12 +334,9 @@ private struct MacPinnedTextSection: View {
         let preimage = MacLegacyOutboundOwner.PinPreimage(pin)
         let unavailable = !enabled || isBusy || draft != nil || hasConflict(pin.id)
         return HStack(alignment: .top, spacing: 6) {
-            Button {
-                run { try await mutate(note.id, .collapse(preimage, !preimage.isCollapsed)) }
-            } label: { Image(systemName: pin.isCollapsed ? "chevron.right" : "chevron.down") }
-            .accessibilityLabel(pin.isCollapsed ? "Expand pinned text" : "Collapse pinned text")
-            .disabled(unavailable)
-            Text(pin.text).lineLimit(pin.isCollapsed ? 1 : nil)
+            Text(pin.text.isEmpty ? "Pinned text" : pin.text)
+                .lineLimit(expanded ? nil : 1)
+                .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .accessibilityIdentifier("mac-pinned-text-row-\(pin.id.uuidString)")
             Button("Edit") { editingPin = preimage; draft = preimage.text; errorMessage = nil }

@@ -195,6 +195,7 @@ final class MacFormattingController: ObservableObject {
     weak var textView: NSTextView?
     private var noteID: UUID?
     private var editorEnabled = false
+    private var selectionRefreshScheduled = false
     private let injectedUndoManager: UndoManager?
 
     init(undoManager: UndoManager? = nil) {
@@ -205,14 +206,32 @@ final class MacFormattingController: ObservableObject {
         injectedUndoManager ?? view.undoManager
     }
 
-    func bind(textView: NSTextView, noteID: UUID?, enabled: Bool) {
+    func bind(textView: NSTextView, noteID: UUID?, enabled: Bool,
+              deferSelectionPublication: Bool = false) {
         if self.noteID != noteID || self.textView !== textView {
             activeUndoManager(for: textView)?.removeAllActions()
         }
         self.textView = textView
         self.noteID = noteID
         editorEnabled = enabled && noteID != nil
-        refreshSelection()
+        if deferSelectionPublication {
+            scheduleSelectionRefresh()
+        } else {
+            refreshSelection()
+        }
+    }
+
+    /// AppKit can call delegates during SwiftUI layout. Publish only after that
+    /// update returns, coalescing requests and reading the latest bound editor.
+    /// Binding ownership itself is synchronous, so commands cannot use a stale note.
+    func scheduleSelectionRefresh() {
+        guard !selectionRefreshScheduled else { return }
+        selectionRefreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.selectionRefreshScheduled = false
+            self.refreshSelection()
+        }
     }
 
     /// Copy a validated UTF-16 selection from this scene's current editor only.

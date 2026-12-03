@@ -150,6 +150,101 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
         XCTAssertEqual(view.string, text)
     }
 
+    func testPinnedTextViewBindingDefersPublicationAndRevalidatesOwnership() async throws {
+        let controller = MacFormattingController()
+        let view = NSTextView()
+        let firstID = UUID()
+        view.string = "Before 🌱 after"
+        view.setSelectedRange((view.string as NSString).range(of: "🌱"))
+        controller.bind(textView: view, noteID: firstID, enabled: true,
+                        deferSelectionPublication: true)
+        // No observed state publication may occur in the representable update.
+        XCTAssertFalse(controller.selection.enabled)
+        XCTAssertFalse(controller.hasPinnableSelection)
+        XCTAssertEqual(controller.selectedTextForPin(noteID: firstID), "🌱")
+        func nextMainQueueTurn() async {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        await nextMainQueueTurn()
+        XCTAssertTrue(controller.selection.enabled)
+        XCTAssertTrue(controller.hasPinnableSelection)
+
+        let second = NSTextView()
+        let secondID = UUID()
+        second.string = "No selection"
+        second.setSelectedRange(NSRange(location: 0, length: 0))
+        controller.bind(textView: view, noteID: firstID, enabled: false,
+                        deferSelectionPublication: true)
+        controller.bind(textView: second, noteID: secondID, enabled: true,
+                        deferSelectionPublication: true)
+        XCTAssertNil(controller.selectedTextForPin(noteID: firstID))
+        XCTAssertNil(controller.selectedTextForPin(noteID: secondID))
+        await nextMainQueueTurn()
+        XCTAssertTrue(controller.selection.enabled)
+        XCTAssertFalse(controller.hasPinnableSelection)
+        XCTAssertTrue(controller.textView === second)
+        XCTAssertEqual(view.string, "Before 🌱 after")
+    }
+
+    func testPinnedTextDisclosureKeepsEveryRowAndExpandsAllLines() throws {
+        let schema = Schema(MyRAMModelRegistry.models)
+        let configuration = ModelConfiguration("MYR226-disclosure", schema: schema, isStoredInMemoryOnly: true)
+        let container = try ModelContainer(for: schema, configurations: configuration)
+        let context = container.mainContext
+        context.autosaveEnabled = false
+        let note = Note(title: "Disclosure fixture", content: "Unchanged body")
+        context.insert(note)
+        defer { withExtendedLifetime(container) {} }
+
+        func addPin(_ text: String, order: Int, collapsed: Bool) throws {
+            let pin = PinnedThought(text: text, order: order)
+            context.insert(pin)
+            pin.note = note
+            if !note.pinnedThoughts.contains(where: { $0.id == pin.id }) {
+                note.pinnedThoughts.append(pin)
+            }
+            pin.isCollapsed = collapsed
+            try context.save()
+        }
+
+        func height(expanded: Bool) -> CGFloat {
+            autoreleasepool {
+                let section = MacPinnedTextSection(
+                    note: note, enabled: true, hasSelection: false,
+                    mutate: { _, _ in XCTFail("Disclosure must not mutate persisted pins") },
+                    pinSelection: {}, hasConflict: { _ in false },
+                    isBusy: .constant(false), errorMessage: .constant(nil),
+                    draft: .constant(nil), expanded: .constant(expanded))
+                let host = NSHostingView(rootView: AnyView(section
+                    .frame(width: 600).fixedSize(horizontal: false, vertical: true)))
+                defer { host.rootView = AnyView(EmptyView()); drainMainRunLoop() }
+                let fitting = host.fittingSize
+                host.frame = NSRect(origin: .zero, size: fitting)
+                host.layoutSubtreeIfNeeded()
+                return host.fittingSize.height
+            }
+        }
+
+        let empty = height(expanded: false)
+        try addPin("First\nSecond", order: 0, collapsed: false)
+        let one = height(expanded: false)
+        let fullOne = height(expanded: true)
+        try addPin("Fourth\nFifth", order: 1, collapsed: true)
+        let two = height(expanded: false)
+        let full = height(expanded: true)
+        XCTAssertGreaterThan(one, empty, "A collapsed section must still show the first pin")
+        XCTAssertGreaterThan(fullOne, one, "The first pin must expose all its lines")
+        XCTAssertGreaterThan(two, one, "A collapsed section must show every pin")
+        XCTAssertGreaterThan(full, two, "One expansion must expose additional lines across all pins")
+        XCTAssertGreaterThan(full - two, fullOne - one, "The second pin must also expand")
+        XCTAssertEqual(height(expanded: false), two)
+        XCTAssertEqual(note.content, "Unchanged body")
+        XCTAssertEqual(note.pinnedThoughts.sorted { $0.order < $1.order }.map(\.isCollapsed), [false, true])
+        XCTAssertFalse(context.hasChanges)
+    }
+
     func testPinnedTextNativeContextMenuUsesLiveSelection() throws {
         let noteID = UUID()
         let source = "Before 🌱\nsecond line after"
