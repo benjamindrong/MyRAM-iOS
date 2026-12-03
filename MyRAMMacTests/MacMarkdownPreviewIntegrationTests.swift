@@ -188,6 +188,65 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
         XCTAssertEqual(view.string, "Before 🌱 after")
     }
 
+    func testMyRAMAboutUsesBundleVersionAndVerificationRevision() throws {
+        let revision = String(repeating: "a", count: 40)
+        let info: [String: Any] = ["CFBundleShortVersionString": "2.3.4", "CFBundleVersion": "567",
+                                    "MyRAMVerificationCandidateSHA": revision]
+        let options = MyRAMMacAboutInformation.options(info: info)
+        XCTAssertEqual(options[.applicationName] as? String, "MyRAM")
+        XCTAssertEqual(options[.applicationVersion] as? String, "2.3.4")
+        XCTAssertEqual(options[.version] as? String, "567")
+        let credits = try XCTUnwrap(options[.credits] as? NSAttributedString).string
+        XCTAssertTrue(credits.contains("North Signal Studio"))
+        XCTAssertTrue(credits.contains(revision))
+        let production = MyRAMMacAboutInformation.options(info: ["CFBundleShortVersionString": "2.3.4"])
+        XCTAssertNil(production[.version])
+        XCTAssertFalse(try XCTUnwrap(production[.credits] as? NSAttributedString).string.contains("Verification build"))
+    }
+
+    func testPinnedTextUsesAvailableWidthAndStillTruncatesWhenCollapsed() throws {
+        let schema = Schema(MyRAMModelRegistry.models)
+        let configuration = ModelConfiguration("MYR226-responsive-row", schema: schema, isStoredInMemoryOnly: true)
+        let container = try ModelContainer(for: schema, configurations: configuration)
+        let context = container.mainContext
+        context.autosaveEnabled = false
+        let note = Note(title: "Responsive fixture", content: "Unchanged body")
+        context.insert(note)
+        let pin = PinnedThought(text: "A long pinned sentence uses all the space available when the window is wide.", order: 0)
+        context.insert(pin)
+        pin.note = note
+        if !note.pinnedThoughts.contains(where: { $0.id == pin.id }) { note.pinnedThoughts.append(pin) }
+        try context.save()
+        defer { withExtendedLifetime(container) {} }
+
+        func fittingHeight(width: CGFloat, expanded: Bool) -> CGFloat {
+            autoreleasepool {
+                let section = MacPinnedTextSection(
+                    note: note, enabled: true, hasSelection: false,
+                    mutate: { _, _ in XCTFail("Resizing must not mutate pins") },
+                    pinSelection: {}, hasConflict: { _ in false },
+                    isBusy: .constant(false), errorMessage: .constant(nil),
+                    draft: .constant(nil), expanded: .constant(expanded))
+                let host = NSHostingView(rootView: AnyView(section
+                    .frame(width: width).fixedSize(horizontal: false, vertical: true)))
+                defer { host.rootView = AnyView(EmptyView()); drainMainRunLoop() }
+                let size = host.fittingSize
+                host.frame = NSRect(origin: .zero, size: size)
+                host.layoutSubtreeIfNeeded()
+                return host.fittingSize.height
+            }
+        }
+
+        let narrowCollapsed = fittingHeight(width: 320, expanded: false)
+        let narrowExpanded = fittingHeight(width: 320, expanded: true)
+        let wideCollapsed = fittingHeight(width: 720, expanded: false)
+        let wideExpanded = fittingHeight(width: 720, expanded: true)
+        XCTAssertGreaterThan(narrowExpanded, narrowCollapsed)
+        XCTAssertEqual(wideExpanded, wideCollapsed, accuracy: 1)
+        XCTAssertEqual(note.content, "Unchanged body")
+        XCTAssertFalse(context.hasChanges)
+    }
+
     func testPinnedTextDisclosureKeepsEveryRowAndExpandsAllLines() throws {
         let schema = Schema(MyRAMModelRegistry.models)
         let configuration = ModelConfiguration("MYR226-disclosure", schema: schema, isStoredInMemoryOnly: true)

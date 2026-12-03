@@ -319,6 +319,7 @@ struct MacPinnedTextSection: View {
         }
         .font(.callout)
         .padding(6)
+        .frame(maxWidth: .infinity, alignment: .leading)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 6))
     }
 
@@ -328,34 +329,50 @@ struct MacPinnedTextSection: View {
                 pinRow(pin, index: index, count: pins.count)
             }
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func pinRow(_ pin: PinnedThought, index: Int, count: Int) -> some View {
         let preimage = MacLegacyOutboundOwner.PinPreimage(pin)
         let unavailable = !enabled || isBusy || draft != nil || hasConflict(pin.id)
-        return HStack(alignment: .top, spacing: 6) {
+        // Match the existing iOS default PinnedHighlightPalette yellow and dark text.
+        // No theme preference is introduced on Mac.
+        let highlight = Color(red: 250.0 / 255, green: 185.0 / 255, blue: 66.0 / 255)
+        let ink = Color(red: 28.0 / 255, green: 28.0 / 255, blue: 30.0 / 255)
+        return HStack(alignment: .top, spacing: 4) {
             Text(pin.text.isEmpty ? "Pinned text" : pin.text)
+                .foregroundStyle(ink)
                 .lineLimit(expanded ? nil : 1)
+                .truncationMode(.tail)
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .layoutPriority(1)
                 .accessibilityIdentifier("mac-pinned-text-row-\(pin.id.uuidString)")
-            Button("Edit") { editingPin = preimage; draft = preimage.text; errorMessage = nil }
-                .disabled(unavailable)
-                .accessibilityLabel("Edit pinned text")
-            Button { run { try await mutate(note.id, .move(preimage, up: true)) } }
-                label: { Image(systemName: "arrow.up") }
-                .disabled(unavailable || index == 0)
-                .accessibilityLabel("Move pinned text up")
-            Button { run { try await mutate(note.id, .move(preimage, up: false)) } }
-                label: { Image(systemName: "arrow.down") }
-                .disabled(unavailable || index == count - 1)
-                .accessibilityLabel("Move pinned text down")
-            Button(role: .destructive) { run { try await mutate(note.id, .remove(preimage)) } }
-                label: { Image(systemName: "xmark") }
-                .disabled(unavailable)
-                .accessibilityLabel("Remove pinned text")
+            // Reserve only the width of one compact native menu, not four buttons.
+            Menu {
+                Button("Edit") { editingPin = preimage; draft = preimage.text; errorMessage = nil }
+                Button("Move Up") { run { try await mutate(note.id, .move(preimage, up: true)) } }
+                    .disabled(index == 0)
+                Button("Move Down") { run { try await mutate(note.id, .move(preimage, up: false)) } }
+                    .disabled(index == count - 1)
+                Divider()
+                Button("Delete", role: .destructive) { run { try await mutate(note.id, .remove(preimage)) } }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+                    .foregroundStyle(ink)
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize(horizontal: true, vertical: false)
+            .disabled(unavailable)
+            .help("Edit, reorder or delete pinned text")
+            .accessibilityLabel("Pinned text actions")
+            .accessibilityIdentifier("mac-pinned-text-actions-\(pin.id.uuidString)")
         }
-        .buttonStyle(.borderless)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 3)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(highlight, in: RoundedRectangle(cornerRadius: 5))
     }
 
     private func run(clearDraft: Bool = false, _ action: @escaping () async throws -> Void) {
