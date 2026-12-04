@@ -204,6 +204,57 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
         XCTAssertFalse(try XCTUnwrap(production[.credits] as? NSAttributedString).string.contains("Verification build"))
     }
 
+    func testPinnedTextIndividualDisclosureAndGlobalReset() {
+        let first = UUID(), second = UUID()
+        var state = MacPinnedTextRowDisclosure()
+        XCTAssertFalse(state.isExpanded(first, allExpanded: false))
+        XCTAssertFalse(state.isExpanded(second, allExpanded: false))
+        state.toggle(first)
+        XCTAssertTrue(state.isExpanded(first, allExpanded: false))
+        XCTAssertFalse(state.isExpanded(second, allExpanded: false))
+        state.reset()
+        XCTAssertTrue(state.isExpanded(first, allExpanded: true))
+        XCTAssertTrue(state.isExpanded(second, allExpanded: true))
+        state.toggle(first)
+        XCTAssertFalse(state.isExpanded(first, allExpanded: true))
+        XCTAssertTrue(state.isExpanded(second, allExpanded: true))
+        state.reset()
+        XCTAssertFalse(state.isExpanded(first, allExpanded: false))
+        XCTAssertFalse(state.isExpanded(second, allExpanded: false))
+        state.toggle(second)
+        state.toggle(second)
+        XCTAssertFalse(state.isExpanded(second, allExpanded: false))
+    }
+
+    func testPinnedTextNeutralPaletteAndOriginalMenuSymbol() throws {
+        let dark = MacPinnedTextPalette(darkAppearance: true)
+        let light = MacPinnedTextPalette(darkAppearance: false)
+        func brightness(_ color: NSColor) throws -> CGFloat {
+            let rgb = try XCTUnwrap(color.usingColorSpace(.sRGB))
+            return 0.2126 * rgb.redComponent + 0.7152 * rgb.greenComponent + 0.0722 * rgb.blueComponent
+        }
+        XCTAssertGreaterThan(try brightness(dark.highlight), 0.8)
+        XCTAssertLessThan(try brightness(dark.ink), 0.2)
+        XCTAssertLessThan(try brightness(light.highlight), 0.3)
+        XCTAssertGreaterThan(try brightness(light.ink), 0.9)
+        XCTAssertFalse(try XCTUnwrap(dark.menuIcon()).isTemplate)
+        XCTAssertFalse(try XCTUnwrap(light.menuIcon()).isTemplate)
+    }
+
+    func testMyRAMAboutActionOpensNativePanel() throws {
+        let existing = Set(NSApplication.shared.windows.filter(\.isVisible).map(ObjectIdentifier.init))
+        MyRAMMacAboutInformation.show()
+        drainMainRunLoop()
+        let opened = NSApplication.shared.windows.filter { $0.isVisible && !existing.contains(ObjectIdentifier($0)) }
+        defer { opened.forEach { $0.orderOut(nil) } }
+        XCTAssertEqual(opened.count, 1, "About action must open exactly one native window")
+        let panel = try XCTUnwrap(opened.first)
+        MyRAMMacAboutInformation.show()
+        drainMainRunLoop()
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(NSApplication.shared.windows.filter { $0.isVisible && !existing.contains(ObjectIdentifier($0)) }.count, 1)
+    }
+
     func testPinnedTextUsesAvailableWidthAndStillTruncatesWhenCollapsed() throws {
         let schema = Schema(MyRAMModelRegistry.models)
         let configuration = ModelConfiguration("MYR226-responsive-row", schema: schema, isStoredInMemoryOnly: true)

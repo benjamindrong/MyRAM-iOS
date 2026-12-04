@@ -206,6 +206,48 @@ struct MacNoteEditorView: View {
     }
 }
 
+/// Row disclosure is scene-local presentation state. Global actions clear all
+/// exceptions; individual row clicks never modify a persisted pin.
+struct MacPinnedTextRowDisclosure {
+    private var overrides: Set<UUID> = []
+
+    func isExpanded(_ id: UUID, allExpanded: Bool) -> Bool {
+        allExpanded != overrides.contains(id)
+    }
+
+    mutating func toggle(_ id: UUID) {
+        if overrides.remove(id) == nil { overrides.insert(id) }
+    }
+
+    mutating func reset() { overrides.removeAll() }
+}
+
+/// A light surface in dark appearance and a dark surface in light appearance.
+/// The same explicit ink is used for text and the native menu symbol.
+struct MacPinnedTextPalette {
+    let highlight: NSColor
+    let ink: NSColor
+
+    init(darkAppearance: Bool) {
+        if darkAppearance {
+            highlight = NSColor(srgbRed: 216.0 / 255, green: 219.0 / 255, blue: 224.0 / 255, alpha: 1)
+            ink = NSColor(srgbRed: 28.0 / 255, green: 31.0 / 255, blue: 35.0 / 255, alpha: 1)
+        } else {
+            highlight = NSColor(srgbRed: 58.0 / 255, green: 64.0 / 255, blue: 74.0 / 255, alpha: 1)
+            ink = NSColor(srgbRed: 248.0 / 255, green: 249.0 / 255, blue: 250.0 / 255, alpha: 1)
+        }
+    }
+
+    /// A non-template symbol preserves its ink in the native menu label instead
+    /// of inheriting the surrounding window's contrasting template color.
+    func menuIcon() -> NSImage? {
+        guard let image = NSImage(systemSymbolName: "ellipsis.circle", accessibilityDescription: nil),
+              let colored = image.withSymbolConfiguration(.init(paletteColors: [ink])) else { return nil }
+        colored.isTemplate = false
+        return colored
+    }
+}
+
 /// Presentation owns only disclosure and an unsaved explicit draft. All model
 /// writes go through the scene's save boundary and the process-owned journal.
 struct MacPinnedTextSection: View {
@@ -219,6 +261,8 @@ struct MacPinnedTextSection: View {
     @Binding var errorMessage: String?
     @Binding var draft: String?
     @Binding var expanded: Bool
+    @State private var rowDisclosure = MacPinnedTextRowDisclosure()
+    @Environment(\.colorScheme) private var colorScheme
     @State private var editingPin: MacLegacyOutboundOwner.PinPreimage?
     @FocusState private var draftFocused: Bool
 
@@ -251,6 +295,7 @@ struct MacPinnedTextSection: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 Button {
+                    rowDisclosure.reset()
                     expanded.toggle()
                 } label: {
                     Label("Pinned Text (\(pins.count))", systemImage: expanded ? "chevron.down" : "chevron.right")
@@ -335,19 +380,27 @@ struct MacPinnedTextSection: View {
     private func pinRow(_ pin: PinnedThought, index: Int, count: Int) -> some View {
         let preimage = MacLegacyOutboundOwner.PinPreimage(pin)
         let unavailable = !enabled || isBusy || draft != nil || hasConflict(pin.id)
-        // Match the existing iOS default PinnedHighlightPalette yellow and dark text.
-        // No theme preference is introduced on Mac.
-        let highlight = Color(red: 250.0 / 255, green: 185.0 / 255, blue: 66.0 / 255)
-        let ink = Color(red: 28.0 / 255, green: 28.0 / 255, blue: 30.0 / 255)
+        let palette = MacPinnedTextPalette(darkAppearance: colorScheme == .dark)
+        let ink = Color(nsColor: palette.ink)
+        let rowExpanded = rowDisclosure.isExpanded(pin.id, allExpanded: expanded)
         return HStack(alignment: .top, spacing: 4) {
-            Text(pin.text.isEmpty ? "Pinned text" : pin.text)
-                .foregroundStyle(ink)
-                .lineLimit(expanded ? nil : 1)
-                .truncationMode(.tail)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .layoutPriority(1)
-                .accessibilityIdentifier("mac-pinned-text-row-\(pin.id.uuidString)")
+            Button {
+                rowDisclosure.toggle(pin.id)
+            } label: {
+                Text(pin.text.isEmpty ? "Pinned text" : pin.text)
+                    .foregroundStyle(ink)
+                    .lineLimit(rowExpanded ? nil : 1)
+                    .truncationMode(.tail)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .layoutPriority(1)
+            .accessibilityValue(rowExpanded ? "Expanded" : "Collapsed")
+            .accessibilityHint(rowExpanded ? "Collapse this pinned text" : "Expand this pinned text")
+            .accessibilityIdentifier("mac-pinned-text-row-\(pin.id.uuidString)")
             // Reserve only the width of one compact native menu, not four buttons.
             Menu {
                 Button("Edit") { editingPin = preimage; draft = preimage.text; errorMessage = nil }
@@ -358,10 +411,14 @@ struct MacPinnedTextSection: View {
                 Divider()
                 Button("Delete", role: .destructive) { run { try await mutate(note.id, .remove(preimage)) } }
             } label: {
-                Image(systemName: "ellipsis.circle")
-                    .foregroundStyle(ink)
+                if let icon = palette.menuIcon() {
+                    Image(nsImage: icon).renderingMode(.original)
+                } else {
+                    Image(systemName: "ellipsis.circle").foregroundStyle(ink)
+                }
             }
             .menuStyle(.borderlessButton)
+            .tint(ink)
             .menuIndicator(.hidden)
             .fixedSize(horizontal: true, vertical: false)
             .disabled(unavailable)
@@ -372,7 +429,7 @@ struct MacPinnedTextSection: View {
         .padding(.horizontal, 6)
         .padding(.vertical, 3)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(highlight, in: RoundedRectangle(cornerRadius: 5))
+        .background(Color(nsColor: palette.highlight), in: RoundedRectangle(cornerRadius: 5))
     }
 
     private func run(clearDraft: Bool = false, _ action: @escaping () async throws -> Void) {

@@ -14,11 +14,12 @@ struct MyRAMMacApp: App {
         }
         .commands {
             CommandGroup(replacing: .appInfo) {
-                Button("About MyRAM") {
-                    NSApplication.shared.orderFrontStandardAboutPanel(
-                        options: MyRAMMacAboutInformation.options(info: Bundle.main.infoDictionary ?? [:])
-                    )
-                }
+                Button("About MyRAM", action: MyRAMMacAboutInformation.show)
+            }
+            // No Help Book is shipped. Offer the real About panel here too,
+            // instead of the system's unavailable Help alert.
+            CommandGroup(replacing: .help) {
+                Button("About MyRAM", action: MyRAMMacAboutInformation.show)
             }
             TextEditingCommands()
             MacFormattingMenuCommands()
@@ -32,6 +33,12 @@ struct MyRAMMacApp: App {
 /// Use the platform About panel and actual bundle metadata, never a guessed build number.
 @MainActor
 enum MyRAMMacAboutInformation {
+    static func show() {
+        NSApplication.shared.orderFrontStandardAboutPanel(
+            options: options(info: Bundle.main.infoDictionary ?? [:])
+        )
+    }
+
     static func options(info: [String: Any]) -> [NSApplication.AboutPanelOptionKey: Any] {
         var result: [NSApplication.AboutPanelOptionKey: Any] = [.applicationName: "MyRAM"]
         if let version = info["CFBundleShortVersionString"] as? String, !version.isEmpty {
