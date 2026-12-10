@@ -621,6 +621,41 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         XCTAssertEqual(invocationCount, 1)
     }
 
+    func testOwnedEditorLayerChangesAfterTextInsertion() throws {
+        let editor = UITextView(frame: CGRect(x: 0, y: 0, width: 280, height: 160))
+        editor.backgroundColor = .white
+        editor.textColor = .black
+        editor.font = .systemFont(ofSize: 18)
+        let controller = UIViewController()
+        controller.view.addSubview(editor)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+
+        func imageOfEditor() throws -> Data {
+            let ownedEditor = try XCTUnwrap(editor.window === window ? editor : nil)
+            ownedEditor.layoutIfNeeded()
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let renderer = UIGraphicsImageRenderer(bounds: ownedEditor.bounds, format: format)
+            return renderer.pngData { context in
+                ownedEditor.layer.render(in: context.cgContext)
+            }
+        }
+
+        let before = try imageOfEditor()
+        editor.insertText("Synthetic editor capture")
+        XCTAssertEqual(editor.text, "Synthetic editor capture")
+        let after = try imageOfEditor()
+        XCTAssertNotEqual(after, before)
+
+        let cover = UIView(frame: editor.frame)
+        cover.backgroundColor = .magenta
+        controller.view.addSubview(cover)
+        XCTAssertEqual(try imageOfEditor(), after)
+    }
+
     func testNativeUndoSurvivesProductionResignationAndBothReconciliationPasses() throws {
         let textView = UITextView(frame: CGRect(x: 0, y: 0, width: 280, height: 160))
         let viewController = UIViewController()
