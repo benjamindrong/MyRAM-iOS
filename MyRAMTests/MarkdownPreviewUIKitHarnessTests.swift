@@ -645,6 +645,27 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
             attachment.lifetime = .keepAlways
             add(attachment)
         }
+
+        let picker = try await awaitOwnedView(UISegmentedControl.self) { control in
+            control.window === window && control.numberOfSegments == 2 &&
+                control.titleForSegment(at: 0) == "Edit" && control.titleForSegment(at: 1) == "Preview"
+        }
+        XCTAssertEqual(picker.selectedSegmentIndex, 0)
+        let markdown = "\n\n| Name | Value |\n| --- | --- |\n| Synthetic | 42 |"
+        editor.insertText(markdown)
+        let source = try XCTUnwrap(editor.text)
+        XCTAssertTrue(source.hasSuffix(markdown))
+        picker.selectedSegmentIndex = 1
+        picker.sendActions(for: .valueChanged)
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(picker.selectedSegmentIndex, 1)
+        XCTAssertFalse(editor.isFirstResponder)
+        picker.selectedSegmentIndex = 0
+        picker.sendActions(for: .valueChanged)
+        let reopened = try await awaitOwnedView(UITextView.self) {
+            $0.window === window && $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable
+        }
+        XCTAssertEqual(reopened.text, source)
     }
 
     private func awaitOwnedView<T: UIView>(_ type: T.Type, where matches: (T) -> Bool) async throws -> T {
