@@ -1621,7 +1621,7 @@ final class MyRAMSyncConflictService {
                 guard let thought = fetchPinnedThought(withID: conflict.entityID) else {
                     throw MyRAMSyncConflictResolutionError.conflictUnavailable
                 }
-                thought.setText(resolution.resolvedText, formatting: nil)
+                thought.setText(resolution.resolvedText, formatting: thought.formatting)
                 thought.modifiedAt = now
                 thought.note?.modifiedAt = now
                 result.pinnedThought = thought
@@ -1809,7 +1809,7 @@ final class MyRAMSyncConflictService {
 
             case .pinnedText:
                 guard let thought = fetchPinnedThought(withID: conflict.entityID) else { return nil }
-                thought.setText(resolution.resolvedText, formatting: nil)
+                thought.setText(resolution.resolvedText, formatting: thought.formatting)
                 thought.modifiedAt = now
                 thought.note?.modifiedAt = now
                 result.pinnedThought = thought

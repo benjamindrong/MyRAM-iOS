@@ -1324,7 +1324,7 @@ final class MyRAMSyncChangeApplier {
 
         case .pinnedText:
             guard let thought = fetchPinnedThought(withID: conflict.entityID) else { return }
-            thought.setText(text, formatting: nil)
+            thought.setText(text, formatting: thought.formatting)
             thought.modifiedAt = Date()
             thought.note?.modifiedAt = thought.modifiedAt
             saveResolvedTextBaseline(text, conflict: conflict)
@@ -1419,7 +1419,7 @@ final class MyRAMSyncChangeApplier {
             originDeviceID: originDeviceID
         ) {
         case .apply(let text):
-            thought.setText(text, formatting: nil)
+            thought.setText(text, formatting: thought.formatting)
             savePinnedTextBaseline(thoughtID: thought.id, payload: payload, originDeviceID: originDeviceID)
             return false
         case .deferIncoming:

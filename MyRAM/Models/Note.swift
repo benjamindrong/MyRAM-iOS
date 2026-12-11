@@ -59,6 +59,8 @@ final class PinnedThought {
     }
 
     /// Replace the text together with the formatting that belongs to it.
+    /// Passing the current `formatting` keeps it only if the characters are
+    /// unchanged, since it is bound to its exact text.
     func setText(_ newText: String, formatting newFormatting: PinnedTextFormatting?) {
         if !text.utf16.elementsEqual(newText.utf16) { text = newText }
         adoptFormatting(newFormatting)

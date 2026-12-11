@@ -1164,6 +1164,12 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
         XCTAssertNil(pin.formatting)
         pin.setText("Beta ", formatting: formatting)
         XCTAssertEqual(pin.formatting, formatting)
+        // A resolution or merge that keeps the characters keeps their formatting.
+        pin.setText("Beta ", formatting: pin.formatting)
+        XCTAssertEqual(pin.formatting, formatting)
+        pin.setText("Beta merged", formatting: pin.formatting)
+        XCTAssertNil(pin.formatting)
+        pin.setText("Beta ", formatting: formatting)
         pin.adoptFormatting(try PinnedTextFormatting(text: "Other", runs: []))
         XCTAssertNil(pin.formattingData, "Formatting for other text is not kept")
         let payload = MyRAMPinnedThoughtSyncPayload(id: UUID(), noteID: UUID(), text: "Beta!", order: 0, isCollapsed: false,
