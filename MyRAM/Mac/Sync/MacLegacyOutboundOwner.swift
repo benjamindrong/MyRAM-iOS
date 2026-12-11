@@ -15,6 +15,7 @@ final class MacLegacyOutboundOwner {
         case dirtyContext, missingNote, stalePin, activeConflict
         case invalidJournal, invalidTimestamp, orderOverflow
         case invalidTransfer, staleTransfer
+        case restorationFailed
     }
 
     struct PinPreimage: Equatable {
@@ -460,6 +461,17 @@ final class MacLegacyOutboundOwner {
                 originalFolder.modifiedAt = originalFolderDate
             }
             context.rollback()
+            // Rollback discards an inserted pin but can leave the registered
+            // note's to-many relationship backed by an unresolved store snapshot,
+            // so the next `pinnedThoughts` read (for example by a live editor)
+            // aborts. Re-materialize the registered note from its committed row
+            // and prove the committed preimage before control returns.
+            guard let restored = try? context.fetch(noteDescriptor).first, restored === note,
+                  !context.hasChanges,
+                  NoteSequenceStateExactText.matches(note.content, originalBody),
+                  note.pinnedThoughts.map(\.id).sorted() == originalPins.map(\.id).sorted() else {
+                throw AdmissionError.restorationFailed
+            }
             if let structuralRestorationError { throw structuralRestorationError }
             throw error
         }

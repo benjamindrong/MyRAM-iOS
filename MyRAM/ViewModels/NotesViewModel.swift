@@ -1656,10 +1656,6 @@ final class NotesViewModel: ObservableObject {
         refreshCurrentFolderContent()
     }
 
-    func unpinThought(_ thought: PinnedThought) {
-        deletePinnedParagraph(thought)
-    }
-
     func deletePinnedParagraph(_ thought: PinnedThought) {
         let note = thought.note
         guard mayMutateNote(note) else { return }

@@ -162,8 +162,9 @@ final class MyRAMTests: XCTestCase {
                 XCTFail("Failed pin was committed")
             } catch { XCTAssertEqual(error as? MYR226TransferTestError, .saveFailed) }
             XCTAssertEqual(attempts, 1)
-            XCTAssertEqual(try NoteSequenceStateFullBodyIntegration.loadMutationSnapshot(for: note, in: context), original)
+            // Read the live relationship before any fetch, as a live editor does.
             XCTAssertTrue(note.pinnedThoughts.isEmpty)
+            XCTAssertEqual(try NoteSequenceStateFullBodyIntegration.loadMutationSnapshot(for: note, in: context), original)
             XCTAssertNotEqual(note.requiresAtomicPinnedTextBootstrap, true)
             XCTAssertTrue(try context.fetch(FetchDescriptor<MacLegacyOutboundJournalRecord>()).isEmpty)
             XCTAssertFalse(context.hasChanges)
@@ -183,8 +184,8 @@ final class MyRAMTests: XCTestCase {
                 XCTFail("Failed unpin was committed")
             } catch { XCTAssertEqual(error as? MYR226TransferTestError, .saveFailed) }
             XCTAssertEqual(attempts, 3)
-            XCTAssertEqual(try NoteSequenceStateFullBodyIntegration.loadMutationSnapshot(for: note, in: context), pinnedState)
             XCTAssertEqual(note.pinnedThoughts.map(MacLegacyOutboundOwner.PinPreimage.init), [preimage])
+            XCTAssertEqual(try NoteSequenceStateFullBodyIntegration.loadMutationSnapshot(for: note, in: context), pinnedState)
             XCTAssertEqual(journal.encodedGroups, journalBytes)
             XCTAssertFalse(context.hasChanges)
             let durable = ModelContext(container)
@@ -7840,7 +7841,7 @@ final class MyRAMTests: XCTestCase {
         XCTAssertFalse(note.photoAttachments.contains { $0.id == attachmentToRemove.id })
     }
 
-    func testPinnedThoughtsCanBeAddedEditedDraggedAndUnpinnedWithoutChangingBody() throws {
+    func testPinnedThoughtsCanBeAddedEditedDraggedAndDeletedWithoutChangingBody() throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
         let note = try XCTUnwrap(vm.createNewNote())
@@ -7864,7 +7865,7 @@ final class MyRAMTests: XCTestCase {
         vm.movePinnedThought(second, toIndex: 2)
         XCTAssertEqual(vm.sortedPinnedThoughts(for: note).map(\.text), ["Updated first", "Second thought"])
 
-        vm.unpinThought(first)
+        vm.deletePinnedParagraph(first)
 
         XCTAssertEqual(vm.sortedPinnedThoughts(for: note).map(\.text), ["Second thought"])
         XCTAssertEqual(note.content, "Body text")
