@@ -641,7 +641,12 @@ def main() -> int:
     parser.add_argument("--fixture-manifest", type=Path, help="Approved fixture manifest; binds peer identities only inside Verification apps.")
     parser.add_argument("--transport-only", action="store_true", help="Disable application sync inside the existing isolated Verification MPC owners.")
     parser.add_argument("--profile", choices=sorted(VERIFICATION_PROFILES), default="default", help="Registered Verification profile.")
+    parser.add_argument("--simulator-scope", help="Eight lowercase hexadecimal characters for an isolated automated simulator identity.")
     args = parser.parse_args()
+    if args.simulator_scope is not None and (
+        args.profile != "automated" or not re.fullmatch(r"[0-9a-f]{8}", args.simulator_scope)
+    ):
+        parser.error("--simulator-scope requires the automated profile and eight lowercase hexadecimal characters")
     if args.profile == "myr371" and not args.transport_only:
         parser.error("MYR371 physical acceptance profile requires --transport-only")
     root = args.root.resolve()
@@ -649,6 +654,17 @@ def main() -> int:
     try:
         source_sha = require_disposable_detached_worktree(root)
         identity = load_identity(root, args.profile)
+        if args.simulator_scope is not None:
+            scope = args.simulator_scope
+            ios = identity["ios"]
+            old_bundle = ios["app_bundle_identifier"]
+            scoped_bundle = f"{old_bundle}.s{scope}"
+            for field in ("app_bundle_identifier", "widget_bundle_identifier", "widget_app_group_identifier"):
+                ios[field] = ios[field].replace(old_bundle, scoped_bundle, 1)
+            for field in ("test_bundle_identifier", "ui_test_bundle_identifier", "url_scheme"):
+                ios[field] = f"{ios[field]}-s{scope}"
+            identity["multipeer_service_type"] = f"myram-{scope}"
+            identity["bonjour_service"] = f"_myram-{scope}._tcp"
         fixture = load_fixture_identity(args.fixture_manifest)
         configure_project(root, identity)
         configure_plists(root, identity, fixture, args.transport_only,

@@ -58,14 +58,15 @@ if [[ "$(jq -r .state <<< "$initial")" == Shutdown ]]; then
   owned_boot=true
   xcrun simctl bootstatus "$device" -b > "$run/raw/boot.log" 2>&1
 fi
-bundle=com.northsignalstudio.myram.automated.verification
+scope=$(uuidgen | cut -c1-8 | tr '[:upper:]' '[:lower:]')
+bundle="com.northsignalstudio.myram.automated.verification.s$scope"
 dependency=/Users/Shared/Dev/NearbySyncCore
 dependency_sha=4ab9eb91e6390947a7a2e9a4c2ec74012b4bc0e2
 [[ "$(git -C "$dependency" rev-parse HEAD)" == "$dependency_sha" ]]
 [[ -z "$(git -C "$dependency" status --porcelain --untracked-files=all)" ]]
 ln -s "$dependency" "$work/NearbySyncCore"
 printf '%s\n' "$dependency_sha" > "$run/manifests/dependency-sha.txt"
-python3 Scripts/configure-myram-verification.py --root "$work/source" --profile automated \
+python3 Scripts/configure-myram-verification.py --root "$work/source" --profile automated --simulator-scope "$scope" \
   --manifest-output "$run/manifests/verification-identity.json" > "$run/raw/configuration.log" 2>&1
 git diff --binary > "$run/raw/identity-overlay.patch"
 derived="$work/derived"
