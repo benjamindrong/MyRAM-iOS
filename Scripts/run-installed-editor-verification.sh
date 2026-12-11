@@ -50,9 +50,9 @@ cleanup() {
 trap 'cleanup > "$run/raw/cleanup.log" 2>&1' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-git clone --quiet --shared --no-checkout "$source_root" "$work/source"
+git clone --quiet --shared --no-checkout "$source_root" "$work/repository"
+git -C "$work/repository" worktree add --quiet --detach "$work/source" "$candidate"
 cd "$work/source"
-git checkout --quiet --detach "$candidate"
 if [[ "$(jq -r .state <<< "$initial")" == Shutdown ]]; then
   xcrun simctl boot "$device"
   owned_boot=true
