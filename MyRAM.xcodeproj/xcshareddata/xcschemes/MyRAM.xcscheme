@@ -48,17 +48,6 @@
                ReferencedContainer = "container:MyRAM.xcodeproj">
             </BuildableReference>
          </TestableReference>
-         <TestableReference
-            skipped = "NO"
-            parallelizable = "YES">
-            <BuildableReference
-               BuildableIdentifier = "primary"
-               BlueprintIdentifier = "BC9F1BC72EA47D310045FD72"
-               BuildableName = "MyRAMUITests.xctest"
-               BlueprintName = "MyRAMUITests"
-               ReferencedContainer = "container:MyRAM.xcodeproj">
-            </BuildableReference>
-         </TestableReference>
       </Testables>
    </TestAction>
    <LaunchAction

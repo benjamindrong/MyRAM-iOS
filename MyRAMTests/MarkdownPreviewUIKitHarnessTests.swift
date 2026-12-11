@@ -633,8 +633,10 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         window.isHidden = false
         defer { window.isHidden = true }
 
+        enum OwnedCaptureError: Error { case detached }
         func imageOfEditor() throws -> Data {
-            let ownedEditor = try XCTUnwrap(editor.window === window ? editor : nil)
+            guard editor.window === window else { throw OwnedCaptureError.detached }
+            let ownedEditor = editor
             ownedEditor.layoutIfNeeded()
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1

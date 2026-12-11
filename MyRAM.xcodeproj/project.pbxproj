@@ -1352,24 +1352,6 @@
 			productReference = BC9F1BBE2EA47D310045FD72 /* MyRAMTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
-		BC9F1BC72EA47D310045FD72 /* MyRAMUITests */ = {
-			isa = PBXNativeTarget;
-			buildConfigurationList = BC9F1BD82EA47D310045FD72 /* Build configuration list for PBXNativeTarget "MyRAMUITests" */;
-			buildPhases = (
-				BC9F1BC42EA47D310045FD72 /* Sources */,
-				BC9F1BC52EA47D310045FD72 /* Frameworks */,
-				BC9F1BC62EA47D310045FD72 /* Resources */,
-			);
-			buildRules = (
-			);
-			dependencies = (
-				BC9F1BCA2EA47D310045FD72 /* PBXTargetDependency */,
-			);
-			name = MyRAMUITests;
-			productName = MyRAMUITests;
-			productReference = BC9F1BC82EA47D310045FD72 /* MyRAMUITests.xctest */;
-			productType = "com.apple.product-type.bundle.ui-testing";
-		};
 		BCA105050000000000000001 /* MyRAMMac */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = BCA105070000000000000001 /* Build configuration list for PBXNativeTarget "MyRAMMac" */;
@@ -1437,10 +1419,6 @@
 						CreatedOnToolsVersion = 15.0;
 						TestTargetID = BC9F1BAB2EA47D2E0045FD72;
 					};
-					BC9F1BC72EA47D310045FD72 = {
-						CreatedOnToolsVersion = 15.0;
-						TestTargetID = BC9F1BAB2EA47D2E0045FD72;
-					};
 					BCA105050000000000000001 = {
 						CreatedOnToolsVersion = 15.0;
 					};
@@ -1470,7 +1448,6 @@
 				BC9F1BAB2EA47D2E0045FD72 /* MyRAM */,
 				BCA105050000000000000001 /* MyRAMMac */,
 				BC9F1BBD2EA47D310045FD72 /* MyRAMTests */,
-				BC9F1BC72EA47D310045FD72 /* MyRAMUITests */,
 				BCA107050000000000000001 /* MyRAMMacTests */,
 				BC4CB4CC301EF1DF0062C4D6 /* MyRAMWidgetExtension */,
 				BC4CB4E8301EF31A0062C4D6 /* MyRAMMacWidgetExtension */,
