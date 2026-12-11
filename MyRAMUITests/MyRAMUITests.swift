@@ -793,18 +793,24 @@ final class MyRAMUITests: XCTestCase {
     }
 
     /// Visible pinned text, expanding the section when it is collapsed.
+    /// Reads the pinned section from one accessibility snapshot, so a remote
+    /// transfer that changes the section mid-read cannot fail the query.
     private func visiblePinnedTexts(in app: XCUIApplication) -> [String]? {
-        if app.buttons["pinned-thoughts-add"].exists && !app.buttons["pinned-thoughts-toggle"].exists {
-            return []
+        guard let root = try? app.snapshot() else { return nil }
+        func flatten(_ element: XCUIElementSnapshot) -> [XCUIElementSnapshot] {
+            [element] + element.children.flatMap(flatten)
         }
-        let toggle = app.buttons["pinned-thoughts-toggle"]
-        guard toggle.exists else { return nil }
+        let elements = flatten(root)
+        guard let toggle = elements.first(where: { $0.identifier == "pinned-thoughts-toggle" }) else {
+            return elements.contains { $0.identifier == "pinned-thoughts-add" } ? [] : nil
+        }
         if toggle.value as? String == "collapsed" {
-            toggle.tap()
+            // A coordinate tap from the snapshot cannot fail if the section changes.
+            app.coordinate(withNormalizedOffset: .zero)
+                .withOffset(CGVector(dx: toggle.frame.midX, dy: toggle.frame.midY)).tap()
             return nil
         }
-        return app.descendants(matching: .any).matching(identifier: "pinned-thought-row")
-            .allElementsBoundByIndex.map { $0.label }
+        return elements.filter { $0.identifier == "pinned-thought-row" }.map(\.label)
     }
 
     private func waitForPinnedState(in app: XCUIApplication, body: XCUIElement, timeout: TimeInterval = 180,
