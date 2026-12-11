@@ -128,6 +128,46 @@ private struct MacMarkdownPreviewHostedEditor: View {
 @MainActor
 final class MacMarkdownPreviewIntegrationTests: XCTestCase {
 
+    func testInstalledSidebarCreatesAndOpensNativeEditor() async throws {
+        let surface = NSHostingView(rootView: MyRAMMacProductionRoot())
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 640),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.contentView = surface
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+        let create = try await awaitSubview(NSButton.self, in: surface, identifier: "notes-sidebar-new-note")
+        let before = try ownedEditorPNG(surface, window: window)
+        create.performClick(nil)
+        let editor = try await awaitSubview(NSTextView.self, in: surface, identifier: "note-editor-native-input")
+        XCTAssertTrue(editor.isEditable)
+        let input = "Synthetic native note"
+        editor.insertText(input, replacementRange: NSRange(location: editor.string.utf16.count, length: 0))
+        XCTAssertTrue(editor.string.contains(input))
+        drainMainRunLoop()
+        let after = try ownedEditorPNG(surface, window: window)
+        XCTAssertNotEqual(before, after)
+        for (name, png) in [("notes-sidebar", before), ("native-note-editor", after)] {
+            let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
+    private func awaitSubview<T: NSView>(_ type: T.Type, in root: NSView, identifier: String) async throws -> T {
+        for _ in 0..<100 {
+            var pending = [root]
+            while let view = pending.popLast() {
+                if view.isHidden { continue }
+                if let candidate = view as? T, candidate.window === root.window,
+                   candidate.identifier?.rawValue == identifier { return candidate }
+                pending.append(contentsOf: view.subviews)
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw NSError(domain: "Missing visible MyRAM control " + identifier, code: 3)
+    }
+
     func testHostedEditorRetainsOnlyOwnedPixelsAfterNativeTextInput() throws {
         let host = makeHostedEditor(text: "Synthetic note")
         defer { host.window.orderOut(nil) }

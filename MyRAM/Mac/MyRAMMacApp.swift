@@ -67,7 +67,7 @@ private struct MyRAMMacHostedTestRoot: View {
 
 #endif
 
-private struct MyRAMMacProductionRoot: View {
+struct MyRAMMacProductionRoot: View {
     @StateObject private var markdownExternalImportCoordinator =
         MacMarkdownExternalImportCoordinator()
     @StateObject private var widgetCoordinator: MyRAMWidgetHostCoordinator

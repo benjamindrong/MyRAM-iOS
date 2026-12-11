@@ -49,7 +49,7 @@ python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=
   xcodebuild -project MyRAM.xcodeproj -scheme MyRAMMac -destination 'platform=macOS' \
   -derivedDataPath "$derived" -resultBundlePath "$run/raw/test.xcresult" \
   -disableAutomaticPackageResolution -skipPackageUpdates -parallel-testing-enabled NO \
-  -only-testing:MyRAMMacTests/MacMarkdownPreviewIntegrationTests/testHostedEditorRetainsOnlyOwnedPixelsAfterNativeTextInput \
+  -only-testing:MyRAMMacTests/MacMarkdownPreviewIntegrationTests/testInstalledSidebarCreatesAndOpensNativeEditor \
   CODE_SIGNING_ALLOWED=NO test > "$run/raw/test.log" 2>&1
 app="$derived/Build/Products/Debug/MyRAMMac.app"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" == "$bundle" ]]
