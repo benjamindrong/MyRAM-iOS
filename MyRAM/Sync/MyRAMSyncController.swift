@@ -499,6 +499,8 @@ final class MyRAMSyncController: NSObject, ObservableObject {
             "published_connected_count=\(connectedPeers.count)",
             "unsent_count=\(unsentBatches.pendingCount)",
             "legacy_pending_count=\(pendingSyncStatus.legacyChanges)",
+            // Durable pinned-text journal entries (atomic transfers and marker groups).
+            "pinned_text_journal_pending_count=\((try? pinnedTextOutboundOwner?.pendingCount()).flatMap { $0 } ?? -1)",
             "local_convergence_pending_count=\(localConvergencePendingCountProvider?() ?? -1)",
             "pending_incoming_transport_count=\(pendingIncomingBatchWork.count)",
             "processing_incoming=\(isProcessingIncomingBatchWork)",

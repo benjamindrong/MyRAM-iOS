@@ -213,7 +213,7 @@ struct MyRAMMacRootView: View {
               let token = env["MYRAM_PHYSICAL_SYNC_TOKEN"],
               token.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil,
               let phase = env["MYRAM_PHYSICAL_SYNC_PHASE"],
-              ["roundtrip", "restore"].contains(phase),
+              ["roundtrip", "restore", "pintransfer", "pinreconnect"].contains(phase),
               let candidate = env["MYRAM_PHYSICAL_SYNC_CANDIDATE"],
               candidate.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil,
               MyRAMSyncRuntimeConfiguration.current().applicationSyncEnabled,
@@ -266,6 +266,11 @@ struct MyRAMMacRootView: View {
         }
 
         do {
+            if phase == "pintransfer" || phase == "pinreconnect" {
+                try await runPhysicalPinnedTextVerification(phase: phase, token: token, env: env,
+                    emit: emit, wait: wait, drained: drained)
+                return
+            }
             if phase == "restore" {
                 guard let final = env["MYRAM_PHYSICAL_SYNC_EXPECTED_BODY"], validSourceEdit(final),
                       let note = notes.first(where: { $0.title == title("E") }),
@@ -325,6 +330,145 @@ struct MyRAMMacRootView: View {
         } catch {
             emit("failed", ["reason": String(describing: error)])
         }
+    }
+
+    /// MYR-226 live acceptance. Drives only the production editor actions
+    /// (formatting command, Pin Selection, Delete) and observes convergence;
+    /// never writes storage, queues or acknowledgement state directly.
+    @MainActor
+    private func runPhysicalPinnedTextVerification(
+        phase: String, token: String, env: [String: String],
+        emit: (String, [String: String]) -> Void,
+        wait: (String, () -> Bool) async throws -> Void,
+        drained: @escaping () -> Bool
+    ) async throws {
+        let title = "Pin \(token)"
+        let initial = "Alpha 🌱 Beta Gamma"
+        let macPin = "🌱 Beta "
+        func note() -> Note? {
+            let matches = notes.filter { $0.title == title }
+            return matches.count == 1 ? matches.first : nil
+        }
+        func pins() -> [String] {
+            (note()?.pinnedThoughts ?? []).sorted { $0.order < $1.order }.map(\.text)
+        }
+        func body() -> String { attributedText.string }
+        func settled(_ expected: String) -> Bool {
+            guard let note = note() else { return false }
+            return selectedNoteID == note.id && note.content == expected && body() == expected
+                && editorSyncBridge.textView?.string == expected && !hasUnsavedChanges
+        }
+        // Formatting outside every moved range must survive each remote transfer.
+        func gammaBold() -> Bool {
+            let text = attributedText.string as NSString
+            let range = text.range(of: "Gamma")
+            guard range.location != NSNotFound else { return false }
+            var bold = true
+            attributedText.enumerateAttribute(.font, in: range) { value, _, _ in
+                let font = value as? NSFont
+                if font?.fontDescriptor.symbolicTraits.contains(.bold) != true { bold = false }
+            }
+            return bold
+        }
+        // A move removes exactly one occurrence of the pinned characters.
+        func removedOnce(_ before: String, _ pin: String, _ after: String) -> Bool {
+            var search = before.startIndex..<before.endIndex
+            while let found = before.range(of: pin, range: search) {
+                var candidate = before
+                candidate.removeSubrange(found)
+                if candidate == after { return true }
+                search = before.index(after: found.lowerBound)..<before.endIndex
+            }
+            return false
+        }
+        func state(_ event: String, _ extra: [String: String] = [:]) {
+            var fields = extra
+            fields["title"] = title
+            fields["body"] = body()
+            fields["pins"] = pins().joined(separator: "\u{1F}")
+            fields["pin_count"] = String(pins().count)
+            fields["gamma_bold"] = String(gammaBold())
+            emit(event, fields)
+        }
+
+        if phase == "pinreconnect" {
+            guard let expected = env["MYRAM_PHYSICAL_PIN_EXPECTED_BODY"],
+                  let offlineBody = env["MYRAM_PHYSICAL_PIN_OFFLINE_BODY"],
+                  let offlinePin = env["MYRAM_PHYSICAL_PIN_OFFLINE_PIN"],
+                  let restored = note(), restored.content == expected, pins().isEmpty else {
+                throw PhysicalSyncVerificationFailure.timeout("restored pinned-text fixture at fresh startup")
+            }
+            selectNote(restored)
+            try await wait("restored editor") { settled(expected) && gammaBold() }
+            let diagnostics = syncController.readOnlySyncDiagnostics
+            guard diagnostics.split(separator: "\n").contains("mc_session_connected_count=0"), drained(),
+                  diagnostics.split(separator: "\n").contains("legacy_pending_count=0") else {
+                throw PhysicalSyncVerificationFailure.timeout("offline Mac restoration and drained queues")
+            }
+            state("restored", ["diagnostics": diagnostics,
+                              "device": MacSyncDeviceIdentityProvider().currentIdentity().id.uuidString])
+            try await wait("iPhone offline transfer after reconnect") {
+                settled(offlineBody) && pins() == [offlinePin]
+            }
+            state("offline-transfer-received")
+            try await wait("Mac durable queue drainage after reconnect") {
+                drained() && settled(offlineBody) && pins() == [offlinePin]
+                    && syncController.readOnlySyncDiagnostics.split(separator: "\n").contains("legacy_pending_count=0")
+            }
+            state("drained", ["diagnostics": syncController.readOnlySyncDiagnostics])
+            return
+        }
+
+        guard !notes.contains(where: { $0.title.hasPrefix("Pin \(token)") }) else {
+            throw PhysicalSyncVerificationFailure.timeout("fresh unique pinned-text fixture")
+        }
+        emit("ready", ["device": MacSyncDeviceIdentityProvider().currentIdentity().id.uuidString])
+        try await wait("iPhone-created pinned-text note") { note()?.content == initial }
+        guard let fixture = note() else { throw PhysicalSyncVerificationFailure.timeout("unique note") }
+        selectNote(fixture)
+        try await wait("initial editor") { settled(initial) && pins().isEmpty }
+        guard let editor = editorSyncBridge.textView else {
+            throw PhysicalSyncVerificationFailure.timeout("native editor ownership")
+        }
+        state("seed-received")
+
+        editor.setSelectedRange((initial as NSString).range(of: "Gamma"))
+        formattingController.perform(.bold)
+        try await wait("Mac formatting save") { settled(initial) && gammaBold() }
+        state("mac-bold-saved")
+
+        let pinRange = (initial as NSString).range(of: macPin)
+        guard pinRange.location != NSNotFound else { throw PhysicalSyncVerificationFailure.timeout("pin range") }
+        editor.setSelectedRange(pinRange)
+        let pinAction = try pinSelectedBodyText(fixture.id)
+        try await pinAction()
+        let afterMacPin = "Alpha Gamma"
+        try await wait("Mac Pin Selection commit") { settled(afterMacPin) && pins() == [macPin] && gammaBold() }
+        state("mac-pinned")
+
+        let afterUnpin = afterMacPin + "\n\n" + macPin
+        try await wait("iPhone Unpin convergence") { settled(afterUnpin) && pins().isEmpty && gammaBold() }
+        state("iphone-unpin-received")
+
+        try await wait("iPhone Pin Selection convergence") {
+            guard pins().count == 1, let pin = pins().first, let current = note()?.content else { return false }
+            return settled(current) && removedOnce(afterUnpin, pin, current) && gammaBold()
+        }
+        state("iphone-pin-received")
+
+        let beforeDelete = body()
+        guard let pinned = note()?.pinnedThoughts.first else {
+            throw PhysicalSyncVerificationFailure.timeout("pinned text to delete")
+        }
+        try await performPinnedTextMutation(fixture.id, .remove(.init(pinned)))
+        try await wait("Mac Delete commit") { settled(beforeDelete) && pins().isEmpty && gammaBold() }
+        state("mac-deleted")
+
+        try await wait("Mac durable queue drainage") {
+            drained() && settled(beforeDelete) && pins().isEmpty
+                && syncController.readOnlySyncDiagnostics.split(separator: "\n").contains("legacy_pending_count=0")
+        }
+        state("drained", ["diagnostics": syncController.readOnlySyncDiagnostics])
     }
     #endif
 

@@ -134,25 +134,7 @@ final class MyRAMUITests: XCTestCase {
         let initial = "Sync \(token) body"
         let combined = initial + " Mac"
         let insertion = " iPhone"
-        let status = app.buttons["sync-status-indicator"]
-        XCTAssertTrue(status.waitForExistence(timeout: 30))
-        status.tap()
-        let manualSync = app.buttons["Manual Sync"]
-        XCTAssertTrue(manualSync.waitForExistence(timeout: 10))
-        if !manualSync.isEnabled {
-            let actions = app.buttons.matching(NSPredicate(format: "label == %@ OR label == %@", "Pair", "Reconnect"))
-            XCTAssertTrue(actions.firstMatch.waitForExistence(timeout: 30))
-            XCTAssertEqual(actions.count, 1, "Physical sync must discover exactly one eligible peer")
-            actions.firstMatch.tap()
-        }
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "enabled == YES"), object: manualSync)], timeout: 60), .completed)
-        let done = app.buttons["Done"]
-        XCTAssertTrue(done.waitForExistence(timeout: 10))
-        done.tap()
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "exists == true AND value == %@", pair),
-            object: status)], timeout: 30), .completed, "Exact candidate pair required")
+        connectExactPhysicalSyncPeer(in: app, pair: pair)
         XCTAssertFalse(app.staticTexts[title("A")].exists, "Fixture must be new")
         openNewNote(in: app)
 
@@ -243,6 +225,130 @@ final class MyRAMUITests: XCTestCase {
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "exists == false"), object: editorDone)], timeout: 10), .completed)
         assertEditor(title("E"), final)
+    }
+
+    /// MYR-226 live acceptance, iPhone side. The Mac Test Host bolds text and
+    /// moves a Unicode selection into pinned text; this device unpins it, pins a
+    /// line, and observes the Mac's Delete. Every step uses production UI.
+    func testPhysicalPinnedTextTransferRoundTrip() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let token = env["MYRAM_PHYSICAL_PIN_TOKEN"] else {
+            throw XCTSkip("Requires the MYR-226 physical pinned-text runner")
+        }
+        XCTAssertNotNil(token.range(of: "^[0-9a-f]{32}$", options: .regularExpression))
+        let pair = try XCTUnwrap(env["MYRAM_PHYSICAL_SYNC_PAIR"])
+        let app = XCUIApplication(bundleIdentifier: "com.northsignalstudio.myram.myr227.test.verification")
+        app.launch()
+        defer { app.terminate() }
+        connectExactPhysicalSyncPeer(in: app, pair: pair)
+        let title = "Pin \(token)"
+        let initial = "Alpha 🌱 Beta Gamma"
+        let macPin = "🌱 Beta "
+        XCTAssertFalse(app.staticTexts[title].exists, "Fixture must be new")
+        openNewNote(in: app)
+        saveEditorTitle(in: app, from: "", to: title)
+        let body = findElement("note-editor-body", in: app)
+        XCTAssertTrue(body.waitForExistence(timeout: 10))
+        XCTAssertTrue(waitForStableHitTarget(body), "Body must be interactive after title save")
+        body.tap()
+        body.typeText(initial)
+
+        // Mac: bold "Gamma", then Pin Selection of the exact Unicode range.
+        let afterMacPin = "Alpha Gamma"
+        let received = waitForPinnedState(in: app, body: body) { value, pins in
+            value == afterMacPin && pins.count == 1 && pins[0].trimmingCharacters(in: .whitespaces) == "🌱 Beta"
+        }
+        XCTAssertNotNil(received, "Mac Pin Selection did not converge exactly once")
+        attachPinnedState("physical-pin-mac-pin-received", token: token, body: afterMacPin, pins: [macPin])
+
+        let row = app.descendants(matching: .any).matching(identifier: "pinned-thought-row").firstMatch
+        XCTAssertTrue(waitForStableHitTarget(row))
+        row.press(forDuration: 1.0)
+        let unpin = app.buttons["Unpin"]
+        XCTAssertTrue(unpin.waitForExistence(timeout: 10))
+        unpin.tap()
+        let afterUnpin = afterMacPin + "\n\n" + macPin
+        XCTAssertNotNil(waitForPinnedState(in: app, body: body, timeout: 30) { value, pins in
+            value == afterUnpin && pins.isEmpty
+        }, "Unpin must restore the exact text once and remove the pin")
+
+        pinCurrentLineAtEnd(of: body, in: app)
+        let pinned = waitForPinnedState(in: app, body: body, timeout: 30) { value, pins in
+            pins.count == 1 && value != afterUnpin
+        }
+        let (afterPhonePin, phonePins) = try XCTUnwrap(pinned, "Pin Selection did not move the current line")
+        XCTAssertEqual(phonePins.count, 1)
+        attachPinnedState("physical-pin-iphone-pinned", token: token, body: afterPhonePin, pins: phonePins)
+
+        // Mac: Delete removes the pin without restoring its text.
+        XCTAssertNotNil(waitForPinnedState(in: app, body: body) { value, pins in
+            value == afterPhonePin && pins.isEmpty
+        }, "Mac Delete did not converge without restoring text")
+        requirePhysicalSyncDrained(in: app, connected: 1, name: "physical-pin-iphone-drained")
+        attachPinnedState("physical-pin-source-final", token: token, body: afterPhonePin, pins: [])
+    }
+
+    /// MYR-226 offline acceptance: a fresh launch with the Mac stopped restores
+    /// the converged note, then edits and pins offline. The transfer stays
+    /// durable across this process exit and is delivered on reconnect.
+    func testPhysicalPinnedTextOfflineTransfer() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let token = env["MYRAM_PHYSICAL_PIN_OFFLINE_TOKEN"] else {
+            throw XCTSkip("Requires completed physical pinned-text round trip")
+        }
+        let expected = try XCTUnwrap(env["MYRAM_PHYSICAL_PIN_EXPECTED_BODY"])
+        let app = XCUIApplication(bundleIdentifier: "com.northsignalstudio.myram.myr227.test.verification")
+        app.launch()
+        defer { app.terminate() }
+        let title = "Pin \(token)"
+        let titleButton = app.buttons["edit-note-title"]
+        if !titleButton.waitForExistence(timeout: 8) || !titleButton.label.contains(title) {
+            let rowTitle = app.staticTexts[title].firstMatch
+            XCTAssertTrue(rowTitle.waitForExistence(timeout: 30))
+            rowTitle.tap()
+        }
+        let body = findElement("note-editor-body", in: app)
+        XCTAssertTrue(body.waitForExistence(timeout: 10))
+        XCTAssertNotNil(waitForPinnedState(in: app, body: body, timeout: 30) { value, pins in
+            value == expected && pins.isEmpty
+        }, "Restart must restore the converged body with no duplicated pin")
+        requirePhysicalSyncDrained(in: app, connected: 0, name: "physical-pin-iphone-offline-restored", timeout: 30)
+        XCTAssertTrue(waitForStableHitTarget(body))
+        body.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.95)).tap()
+        body.typeText("\nDelta")
+        pinCurrentLineAtEnd(of: body, in: app)
+        let pinned = waitForPinnedState(in: app, body: body, timeout: 30) { _, pins in pins == ["Delta"] }
+        let (offlineBody, offlinePins) = try XCTUnwrap(pinned, "Offline Pin Selection did not commit")
+        XCTAssertEqual(offlineBody, expected + "\n")
+        attachPinnedState("physical-pin-offline-source", token: token, body: offlineBody, pins: offlinePins)
+    }
+
+    /// Reconnect after an app restart: the durable offline transfer is
+    /// delivered once and both devices reach terminal queue state.
+    func testPhysicalPinnedTextReconnectDelivery() throws {
+        let env = ProcessInfo.processInfo.environment
+        guard let token = env["MYRAM_PHYSICAL_PIN_RECONNECT_TOKEN"] else {
+            throw XCTSkip("Requires completed physical pinned-text offline transfer")
+        }
+        let pair = try XCTUnwrap(env["MYRAM_PHYSICAL_SYNC_PAIR"])
+        let offlineBody = try XCTUnwrap(env["MYRAM_PHYSICAL_PIN_OFFLINE_BODY"])
+        let app = XCUIApplication(bundleIdentifier: "com.northsignalstudio.myram.myr227.test.verification")
+        app.launch()
+        defer { app.terminate() }
+        connectExactPhysicalSyncPeer(in: app, pair: pair)
+        let title = "Pin \(token)"
+        let titleButton = app.buttons["edit-note-title"]
+        if !titleButton.waitForExistence(timeout: 8) || !titleButton.label.contains(title) {
+            let rowTitle = app.staticTexts[title].firstMatch
+            XCTAssertTrue(rowTitle.waitForExistence(timeout: 30))
+            rowTitle.tap()
+        }
+        let body = findElement("note-editor-body", in: app)
+        XCTAssertTrue(body.waitForExistence(timeout: 10))
+        XCTAssertNotNil(waitForPinnedState(in: app, body: body, timeout: 30) { value, pins in
+            value == offlineBody && pins == ["Delta"]
+        }, "Restart must keep exactly one offline pin")
+        requirePhysicalSyncDrained(in: app, connected: 1, name: "physical-pin-iphone-reconnect-drained", timeout: 180)
     }
 
     /// A separate native launch with the Mac stopped proves local restoration.
@@ -590,6 +696,115 @@ final class MyRAMUITests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments.append("UITEST_MODE")
         return app
+    }
+
+    /// Pair or reconnect the single eligible Mac and require the exact candidate pair.
+    private func connectExactPhysicalSyncPeer(in app: XCUIApplication, pair: String) {
+        let status = app.buttons["sync-status-indicator"]
+        XCTAssertTrue(status.waitForExistence(timeout: 30))
+        status.tap()
+        let manualSync = app.buttons["Manual Sync"]
+        XCTAssertTrue(manualSync.waitForExistence(timeout: 10))
+        if !manualSync.isEnabled {
+            let actions = app.buttons.matching(NSPredicate(format: "label == %@ OR label == %@", "Pair", "Reconnect"))
+            XCTAssertTrue(actions.firstMatch.waitForExistence(timeout: 30))
+            XCTAssertEqual(actions.count, 1, "Physical sync must discover exactly one eligible peer")
+            actions.firstMatch.tap()
+        }
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "enabled == YES"), object: manualSync)], timeout: 60), .completed)
+        let done = app.buttons["Done"]
+        XCTAssertTrue(done.waitForExistence(timeout: 10))
+        done.tap()
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == true AND value == %@", pair),
+            object: status)], timeout: 30), .completed, "Exact candidate pair required")
+    }
+
+    /// The iPhone's durable queues, including the pinned-text journal, are empty
+    /// with exactly `connected` live sessions. Returns the attached snapshot.
+    @discardableResult
+    private func requirePhysicalSyncDrained(in app: XCUIApplication, connected: Int,
+                                            name: String, timeout: TimeInterval = 120) -> String {
+        let editorStatus = app.buttons["editor-sync-status-indicator"]
+        XCTAssertTrue(waitForStableHitTarget(editorStatus))
+        editorStatus.tap()
+        let diagnostics = app.buttons["ios-sync-readonly-diagnostics"]
+        XCTAssertTrue(diagnostics.waitForExistence(timeout: 10))
+        let required = ["unsent_count=0", "legacy_pending_count=0", "pinned_text_journal_pending_count=0",
+                        "local_convergence_pending_count=0", "pending_incoming_durable_count=0",
+                        "pending_incoming_transport_count=0", "processing_incoming=false",
+                        "queue_health_issue_count=0", "session_connected_count=\(connected)"]
+        let deadline = Date().addingTimeInterval(timeout)
+        var drained = false
+        var observed = ""
+        repeat {
+            diagnostics.tap()
+            let snapshot = app.staticTexts["ios-sync-diagnostics-snapshot"]
+            XCTAssertTrue(snapshot.waitForExistence(timeout: 10))
+            observed = snapshot.label
+            let lines = Set(observed.split(separator: "\n").map(String.init))
+            drained = required.allSatisfy { lines.contains($0) }
+            if !drained {
+                print("SYNC_DRAIN_PENDING: " + required.filter { !lines.contains($0) }.joined(separator: ", "))
+            }
+            app.buttons["ios-sync-diagnostics-close"].tap()
+            XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "exists == false"), object: snapshot)], timeout: 10), .completed)
+        } while !drained && Date() < deadline
+        XCTAssertTrue(drained, "Physical iPhone durable queues did not drain: \(name)")
+        let attachment = XCTAttachment(string: observed)
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        let editorDone = app.buttons["editor-sync-done"]
+        XCTAssertTrue(waitForStableHitTarget(editorDone))
+        editorDone.tap()
+        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == false"), object: editorDone)], timeout: 10), .completed)
+        return observed
+    }
+
+    /// Visible pinned text, expanding the section when it is collapsed.
+    private func visiblePinnedTexts(in app: XCUIApplication) -> [String]? {
+        if app.buttons["pinned-thoughts-add"].exists && !app.buttons["pinned-thoughts-toggle"].exists {
+            return []
+        }
+        let toggle = app.buttons["pinned-thoughts-toggle"]
+        guard toggle.exists else { return nil }
+        let rows = app.descendants(matching: .any).matching(identifier: "pinned-thought-row")
+        if rows.count == 0 { toggle.tap() }
+        return rows.allElementsBoundByIndex.map { $0.label }
+    }
+
+    private func waitForPinnedState(in app: XCUIApplication, body: XCUIElement, timeout: TimeInterval = 180,
+                                    _ matches: (String, [String]) -> Bool) -> (String, [String])? {
+        let deadline = Date().addingTimeInterval(timeout)
+        repeat {
+            if let pins = visiblePinnedTexts(in: app), let value = body.value as? String, matches(value, pins) {
+                return (value, pins)
+            }
+            Thread.sleep(forTimeInterval: 0.5)
+        } while Date() < deadline
+        return nil
+    }
+
+    /// Put the caret after the final character, then pin its line.
+    private func pinCurrentLineAtEnd(of body: XCUIElement, in app: XCUIApplication) {
+        XCTAssertTrue(waitForStableHitTarget(body))
+        body.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.95)).tap()
+        let pin = app.buttons["keyboard-control-pin"]
+        XCTAssertTrue(waitForStableHitTarget(pin))
+        pin.tap()
+    }
+
+    private func attachPinnedState(_ name: String, token: String, body: String, pins: [String]) {
+        let data = try? JSONSerialization.data(withJSONObject: ["token": token, "body": body, "pins": pins],
+                                               options: .sortedKeys)
+        let attachment = XCTAttachment(data: data ?? Data(), uniformTypeIdentifier: "public.json")
+        attachment.name = name + "-" + token
+        attachment.lifetime = .keepAlways
+        add(attachment)
     }
 
     private func openNewNote(in app: XCUIApplication) {

@@ -936,6 +936,7 @@ struct NoteEditorView: View {
                     .lineLimit(3)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 4)
+                    .accessibilityIdentifier("pinned-thought-row")
 
                 Image(systemName: "pencil")
                     .font(.caption2.weight(.semibold))

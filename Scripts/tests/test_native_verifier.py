@@ -73,6 +73,42 @@ class NativeVerifierTests(unittest.TestCase):
         v.assert_mac_sync_drained(dict(events[-1], diagnostics=events[-1]["diagnostics"]
             + "\nmc_session_connected_count=0"), offline=True)
 
+    def test_physical_pin_sync_requires_exact_single_moves_formatting_and_drained_journal(self):
+        self.assertEqual(v.parse_args(["physical-pin-sync"]).suite, "physical-pin-sync")
+        with self.assertRaisesRegex(v.VerificationError, "forbidden"):
+            v.main(["physical-pin-sync", "--only", "MyRAMUITests/Any"])
+        token, sep = "a" * 32, v.PIN_UNIT_SEPARATOR
+        final = "Alpha Gamma\n\n"
+        def event(name, body, pins=()):
+            return dict(event=name, title=f"Pin {token}", body=body, pins=sep.join(pins),
+                        pin_count=str(len(pins)), gamma_bold="true")
+        drained = event("drained", final)
+        drained["diagnostics"] = "\n".join(["unsent_count=0", "pending_incoming_count=0",
+            "pending_local_obligation_count=0", "pending_incoming_transport_count=0",
+            "processing_incoming=false", "legacy_pending_count=0"])
+        events = [dict(event="ready"), event("seed-received", v.PIN_INITIAL),
+                  event("mac-bold-saved", v.PIN_INITIAL), event("mac-pinned", v.PIN_AFTER_MAC, [v.PIN_MAC]),
+                  event("iphone-unpin-received", v.PIN_AFTER_UNPIN),
+                  event("iphone-pin-received", final, [v.PIN_MAC]), event("mac-deleted", final), drained]
+        self.assertEqual(v.assert_pin_roundtrip(events, token), final)
+        bad_cases = (
+            events[:-1], events + [events[-1]],
+            events[:3] + [event("mac-pinned", v.PIN_AFTER_MAC + v.PIN_MAC, [v.PIN_MAC])] + events[4:],
+            events[:4] + [event("iphone-unpin-received", v.PIN_AFTER_UNPIN + v.PIN_MAC)] + events[5:],
+            events[:5] + [event("iphone-pin-received", v.PIN_AFTER_UNPIN, [v.PIN_MAC])] + events[6:],
+            events[:6] + [event("mac-deleted", v.PIN_AFTER_UNPIN)] + events[7:],
+            events[:6] + [event("mac-deleted", final, ["x"])] + events[7:],
+            events[:2] + [dict(events[2], gamma_bold="false")] + events[3:],
+            events[:3] + [dict(events[3], pin_count="2")] + events[4:],
+            events[:-1] + [dict(drained, diagnostics=drained["diagnostics"].replace(
+                "legacy_pending_count=0", "legacy_pending_count=1"))],
+        )
+        for bad in bad_cases:
+            with self.assertRaises(v.VerificationError):
+                v.assert_pin_roundtrip(bad, token)
+        self.assertTrue(v.removed_once("a b a", "a", "a b "))
+        self.assertFalse(v.removed_once("a b", "a", "b"))
+
     def test_physical_sync_source_edit_is_caret_independent_but_exact(self):
         token = "a" * 32
         combined = f"Sync {token} body Mac"
