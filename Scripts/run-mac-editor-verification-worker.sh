@@ -26,6 +26,7 @@ cleanup() {
   if lsof -nP +D "$work" 2>/dev/null | awk 'NR>1 && $4!="cwd" {active=1} END{exit !active}'; then
     return 1
   fi
+  python3 "$source_root/Scripts/retire-verification-worktree.py" "$work" "$run" "$candidate" || return 1
   rm -r "$work" || return 1
   printf '%s\n' 'Hosted Mac process exited and disposable build and checkout removed.' |
     tee "$run/manifests/cleanup.txt"
