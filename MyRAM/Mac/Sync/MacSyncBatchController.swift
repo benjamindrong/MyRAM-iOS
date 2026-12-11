@@ -66,14 +66,8 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
     private var acknowledgementOutbox = SyncBatchAcknowledgementOutbox()
     private var outstandingBatchDeliveries = SyncBatchOutstandingDeliveryTracker()
     private var outstandingPinnedTextTransfers = SyncBatchOutstandingDeliveryTracker()
-#if DEBUG
-    private var pinnedTextTransferActivationForTesting = false
-#endif
     private var pinnedTextTransferActivationEnabled: Bool {
-#if DEBUG
-        if pinnedTextTransferActivationForTesting { return true }
-#endif
-        return SyncPinnedTextTransferTransportCapability.isEnabled
+        SyncPinnedTextTransferTransportCapability.isEnabled
     }
     // The durable batch remains authoritative until an application ACK, even
     // when MCSession.send succeeds but the peer does not acknowledge delivery.
@@ -625,10 +619,6 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
     }
 
 #if DEBUG
-    func enablePinnedTextTransferRoutingForTesting() {
-        pinnedTextTransferActivationForTesting = true
-    }
-
     func connectPinnedTextTransferPeerForTesting(_ peer: MCPeerID) async {
         let deviceID = MacSyncPeerIdentity(peerID: peer).deviceID
         let info = SyncBatchPeerCapabilityCodec.productionDiscoveryInfo

@@ -1635,7 +1635,6 @@ final class MyRAMSyncControllerTests: XCTestCase {
         let transport = FakeMyRAMSyncTransport(connectedPeers: [])
         let controller = try makeController(pendingChangesFileURL: queueURL, transport: transport)
         configureMYR226Dispatch(controller, fixture: fixture)
-        controller.enablePinnedTextTransferRoutingForTesting()
         let peerID = UUID().uuidString
         let peer = MCPeerID(displayName: "Remote|\(peerID)")
         await connectMYR226DispatchPeer(controller, transport: transport, peer: peer, deviceID: peerID)
@@ -1672,7 +1671,6 @@ final class MyRAMSyncControllerTests: XCTestCase {
         let transport = FakeMyRAMSyncTransport(connectedPeers: [])
         let controller = try makeController(pendingChangesFileURL: queueURL, transport: transport)
         configureMYR226Dispatch(controller, fixture: fixture)
-        controller.enablePinnedTextTransferRoutingForTesting()
         let peerID = UUID().uuidString
         let peer = MCPeerID(displayName: "Remote|\(peerID)")
         await connectMYR226DispatchPeer(controller, transport: transport, peer: peer, deviceID: peerID)
@@ -1723,7 +1721,6 @@ final class MyRAMSyncControllerTests: XCTestCase {
         let transport = FakeMyRAMSyncTransport(connectedPeers: [])
         let controller = try makeController(pendingChangesFileURL: queueURL, transport: transport)
         configureMYR226Dispatch(controller, fixture: fixture)
-        controller.enablePinnedTextTransferRoutingForTesting()
         let peerID = UUID().uuidString
         let peer = MCPeerID(displayName: "Remote|\(peerID)")
         await connectMYR226DispatchPeer(controller, transport: transport, peer: peer, deviceID: peerID)
@@ -1751,7 +1748,6 @@ final class MyRAMSyncControllerTests: XCTestCase {
         let transport = FakeMyRAMSyncTransport(connectedPeers: [])
         let controller = try makeController(transport: transport)
         configureMYR226Dispatch(controller, fixture: fixture)
-        controller.enablePinnedTextTransferRoutingForTesting()
         let peerID = UUID().uuidString
         let peer = MCPeerID(displayName: "Remote|\(peerID)")
         await connectMYR226DispatchPeer(controller, transport: transport, peer: peer, deviceID: peerID)
@@ -1790,13 +1786,8 @@ final class MyRAMSyncControllerTests: XCTestCase {
         XCTAssertTrue(committed)
         let peerID = UUID().uuidString
         let peer = MCPeerID(displayName: "Remote|\(peerID)")
-        // An explicit announcement alone cannot bypass disabled production activation.
+        // The explicit current-session announcement authorizes dispatch.
         await connectMYR226DispatchPeer(controller, transport: transport, peer: peer, deviceID: peerID)
-        XCTAssertTrue(transport.sentPinnedTextTransfers.isEmpty)
-        XCTAssertEqual(try fixture.owner.pendingCount(), 1)
-        controller.enablePinnedTextTransferRoutingForTesting()
-        await controller.handleBootstrapCapabilityAnnouncementForTesting(from: peer,
-            announcement: .init(pinnedTextTransferSchemaVersion: SyncPinnedTextTransferTransportCapability.schemaVersion), currentSession: true)
         let first = try XCTUnwrap(transport.sentPinnedTextTransfers.first)
         XCTAssertEqual(try fixture.owner.prepareTransferDelivery(noteID: fixture.note.id), first)
         let ack = SyncConvergencePinnedTextTransferAcknowledgement(delivery: first)
@@ -1891,12 +1882,14 @@ final class MyRAMSyncControllerTests: XCTestCase {
         pendingChangesFileURL: URL? = nil,
         transport: FakeMyRAMSyncTransport
     ) throws -> MyRAMSyncController {
-        MyRAMSyncController(
+        let controller = MyRAMSyncController(
             unsentBatchQueueFileURL: unsentBatchQueueFileURL,
             pendingChangesFileURL: pendingChangesFileURL ?? temporaryQueueFileURL(),
             startsNetworking: false,
             transport: transport
         )
+        try PinnedTextOutboundOwnerTestHost.attach(to: controller, retainedBy: self)
+        return controller
     }
 
     private func assertInvalidOuterBatchSchemaRejected(

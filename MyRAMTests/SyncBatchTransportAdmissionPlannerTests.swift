@@ -292,6 +292,7 @@ final class MYR229QueueDrainRegressionTests: XCTestCase {
             startsNetworking: false,
             transport: transport
         )
+        try PinnedTextOutboundOwnerTestHost.attach(to: controller, retainedBy: self)
         controller.buildBootstrapSnapshot = {
             SyncPeerBootstrapSnapshot(id: UUID(), folders: [], notes: [])
         }
@@ -339,6 +340,7 @@ final class MYR229QueueDrainRegressionTests: XCTestCase {
             startsNetworking: false,
             transport: transport
         )
+        try PinnedTextOutboundOwnerTestHost.attach(to: controller, retainedBy: self)
         let snapshotID = UUID(uuidString: "22900000-0000-0000-0000-000000000001")!
         controller.buildBootstrapSnapshot = {
             SyncPeerBootstrapSnapshot(id: snapshotID, folders: [], notes: [])
@@ -403,6 +405,7 @@ final class MYR229QueueDrainRegressionTests: XCTestCase {
             startsNetworking: false,
             transport: transport
         )
+        try PinnedTextOutboundOwnerTestHost.attach(to: controller, retainedBy: self)
         controller.recordBootstrapCapabilityForTesting(
             nil,
             forPeerDeviceID: "myr-227-incapable-ios"
@@ -504,6 +507,7 @@ final class MYR232DeliveryLifecycleTests: XCTestCase {
             startsNetworking: false,
             transport: firstTransport
         )
+        try PinnedTextOutboundOwnerTestHost.attach(to: firstController, retainedBy: self)
         firstController.recordBootstrapCapabilityForTesting(
             nil,
             forPeerDeviceID: "myr-232-peer"
@@ -524,6 +528,7 @@ final class MYR232DeliveryLifecycleTests: XCTestCase {
             startsNetworking: false,
             transport: secondTransport
         )
+        try PinnedTextOutboundOwnerTestHost.attach(to: secondController, retainedBy: self)
         secondController.recordBootstrapCapabilityForTesting(
             nil,
             forPeerDeviceID: "myr-232-peer"
@@ -546,7 +551,7 @@ final class MYR232DeliveryLifecycleTests: XCTestCase {
     func testRepeatedFlushWhileSendIsInFlightDoesNotMultiplyDelivery() async throws {
         let transport = MYR229RecordingTransport(connectedPeers: [peer])
         transport.suspendBatchSends = true
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let batch = makeBatch(idSuffix: 2321)
 
         let firstSend = Task { try await controller.acceptLocalBatch(batch) }
@@ -565,7 +570,7 @@ final class MYR232DeliveryLifecycleTests: XCTestCase {
 
     func testSendFailureReleasesOnlyItsReservationAndRemainsRetryable() async throws {
         let transport = MYR229RecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let batch = makeBatch(idSuffix: 2322)
         transport.failNextBatchID = batch.id
 
@@ -582,7 +587,7 @@ final class MYR232DeliveryLifecycleTests: XCTestCase {
     func testDisconnectReconnectAllowsExactlyOneRetransmissionAndStaleSendCannotReleaseIt() async throws {
         let transport = MYR229RecordingTransport(connectedPeers: [peer])
         transport.suspendBatchSends = true
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let batch = makeBatch(idSuffix: 2323)
 
         let oldSessionSend = Task { try await controller.acceptLocalBatch(batch) }
@@ -608,7 +613,7 @@ final class MYR232DeliveryLifecycleTests: XCTestCase {
 
     func testDuplicateReceiveWhileOriginalIsPendingDoesNotMultiplyConvergenceWork() async throws {
         let transport = MYR229RecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let batch = makeBatch(idSuffix: 2324)
         var captureCount = 0
         var convergenceCount = 0
@@ -644,7 +649,7 @@ final class MYR232DeliveryLifecycleTests: XCTestCase {
 
     func testDeferredConvergenceCompletionRetainsAcknowledgementWithoutRedelivery() async throws {
         let transport = MYR229RecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let batch = makeBatch(idSuffix: 2325)
         var deliveryCount = 0
         controller.onDurablyCaptureIncomingBatch = { _ in true }
@@ -670,7 +675,7 @@ final class MYR232DeliveryLifecycleTests: XCTestCase {
         XCTAssertEqual(transport.receivedBatchDeliveryCount, 0)
     }
 
-    private func makeController(transport: MYR229RecordingTransport) -> MyRAMSyncController {
+    private func makeController(transport: MYR229RecordingTransport) throws -> MyRAMSyncController {
         let pendingURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("MYR232-legacy-\(UUID().uuidString).json")
         addTeardownBlock { try? FileManager.default.removeItem(at: pendingURL) }
@@ -680,6 +685,7 @@ final class MYR232DeliveryLifecycleTests: XCTestCase {
             startsNetworking: false,
             transport: transport
         )
+        try PinnedTextOutboundOwnerTestHost.attach(to: controller, retainedBy: self)
         controller.recordBootstrapCapabilityForTesting(nil, forPeerDeviceID: "myr-232-peer")
         return controller
     }

@@ -565,15 +565,22 @@ final class MacSyncConvergenceCoordinatorTests: XCTestCase {
             .appendingPathComponent(filename)
     }
 
+    private var retainedContainers: [ModelContainer] = []
+
     private func makeInMemoryContainer() throws -> ModelContainer {
         let configuration = ModelConfiguration(
             "MacSyncConvergenceCoordinatorTests-\(UUID().uuidString)",
             schema: Schema(MyRAMModelRegistry.models),
             isStoredInMemoryOnly: true
         )
-        return try ModelContainer(
+        let container = try ModelContainer(
             for: Schema(MyRAMModelRegistry.models),
             configurations: configuration
         )
+        // A ModelContext does not keep its container alive. Retain every
+        // container for the test so a controller built from `.mainContext`
+        // never fetches through a destroyed store.
+        retainedContainers.append(container)
+        return container
     }
 }

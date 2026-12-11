@@ -2532,7 +2532,6 @@ final class MacSyncBatchControllerTests: XCTestCase {
             conflictStore: fixture.controller.conflictStore, deviceID: localID.uuidString)
         let reserver = MYR226MacDispatchReserver(deviceID: localID)
         fixture.controller.setBootstrapRetryDelayNanosecondsForTesting([60_000_000_000])
-        fixture.controller.enablePinnedTextTransferRoutingForTesting()
         await fixture.controller.connectPinnedTextTransferPeerForTesting(fixture.peer)
         let before = try XCTUnwrap(fixture.controller.bootstrapStateForTesting(peerDeviceID: peerDeviceID)?.snapshot)
         XCTAssertNotNil(before.pinnedTextSchemaVersion)
@@ -4541,10 +4540,15 @@ final class MacSyncBatchControllerTests: XCTestCase {
             isStoredInMemoryOnly: true
         )
 
-        return try ModelContainer(
+        let container = try ModelContainer(
             for: Schema(MyRAMModelRegistry.models),
             configurations: configuration
         )
+        // A ModelContext does not keep its container alive. Retain every
+        // container for the test so a controller built from `.mainContext`
+        // never fetches through a destroyed store.
+        retainedContainers.append(container)
+        return container
     }
 }
 

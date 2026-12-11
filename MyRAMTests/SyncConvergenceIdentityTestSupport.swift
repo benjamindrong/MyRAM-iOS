@@ -1,5 +1,6 @@
 import Foundation
 import MultipeerConnectivity
+import SwiftData
 import XCTest
 #if os(macOS)
 @testable import MyRAMMac
@@ -220,6 +221,42 @@ final class MyRAMDeviceIdentityTests: XCTestCase {
         XCTAssertEqual(displayName, "iPhone")
         XCTAssertLessThanOrEqual(peerDisplayName.utf8.count, MyRAMDeviceIdentity.maximumPeerDisplayNameUTF8ByteCount)
         XCTAssertEqual(MCPeerID(displayName: peerDisplayName).displayName, peerDisplayName)
+    }
+}
+#endif
+
+#if os(iOS)
+/// Production attaches the shared pinned-text journal owner to the iOS sync
+/// controller before any send (`NotesViewModel.init`). With atomic pinned-text
+/// transfer activated, a controller without that owner fails closed and
+/// withholds ordinary history, because a persisted transfer journal may exist.
+/// Controller tests use the production configuration through this host.
+@MainActor
+final class PinnedTextOutboundOwnerTestHost {
+    let container: ModelContainer
+    let owner: MacLegacyOutboundOwner
+
+    private init() throws {
+        let schema = Schema(MyRAMModelRegistry.models)
+        container = try ModelContainer(for: schema, configurations: ModelConfiguration(
+            "PinnedTextOutboundOwnerTestHost-\(UUID().uuidString)", schema: schema, isStoredInMemoryOnly: true))
+        let conflicts = SyncConflictStore(fileURL: FileManager.default.temporaryDirectory
+            .appendingPathComponent("pinned-text-owner-conflicts-\(UUID().uuidString).json"))
+        owner = MacLegacyOutboundOwner(context: container.mainContext, conflictStore: conflicts,
+                                       deviceID: MyRAMDeviceIdentity.currentDeviceID())
+    }
+
+    /// Attach an empty production journal owner. Teardown detaches it before
+    /// the store is released, so no later flush can read a destroyed store.
+    @discardableResult
+    static func attach(to controller: MyRAMSyncController, retainedBy testCase: XCTestCase) throws -> PinnedTextOutboundOwnerTestHost {
+        let host = try PinnedTextOutboundOwnerTestHost()
+        controller.pinnedTextOutboundOwner = host.owner
+        testCase.addTeardownBlock { @MainActor [weak controller] in
+            controller?.pinnedTextOutboundOwner = nil
+            withExtendedLifetime(host) {}
+        }
+        return host
     }
 }
 #endif

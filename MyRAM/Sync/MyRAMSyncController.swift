@@ -355,14 +355,8 @@ final class MyRAMSyncController: NSObject, ObservableObject {
     private var pinnedTextTransferRetryAttempt = 0
     private let pinnedTextTransferRetryDelays: [UInt64] = [250_000_000, 500_000_000, 1_000_000_000, 2_000_000_000]
     private var isFlushingPinnedTextTransfers = false
-#if DEBUG
-    private var pinnedTextTransferActivationForTesting = false
-#endif
     private var pinnedTextTransferActivationEnabled: Bool {
-#if DEBUG
-        if pinnedTextTransferActivationForTesting { return true }
-#endif
-        return SyncPinnedTextTransferTransportCapability.isEnabled
+        SyncPinnedTextTransferTransportCapability.isEnabled
     }
 
     private var canUsePinnedTextTransfer: Bool {
@@ -728,10 +722,6 @@ final class MyRAMSyncController: NSObject, ObservableObject {
         peerCapabilityRegistry.recordBootstrapDiscoveryValue(info[SyncBatchPeerCapabilityCodec.bootstrapDiscoveryInfoKey], forPeerDeviceID: deviceID)
         peerCapabilityRegistry.recordStructuralMarkDiscoveryValue(info[SyncBatchPeerCapabilityCodec.structuralMarkDiscoveryInfoKey], forPeerDeviceID: deviceID)
         peerCapabilityRegistry.bindCurrentSessionV2Support(forPeerDeviceID: deviceID)
-    }
-
-    func enablePinnedTextTransferRoutingForTesting() {
-        pinnedTextTransferActivationForTesting = true
     }
 
     func flushPinnedTextTransfersForTesting() async {

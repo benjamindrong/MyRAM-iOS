@@ -477,7 +477,6 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
             unsentBatchQueueFileURL: nil, startsNetworking: false, exclusivePeerCaptureMode: false,
             connectedPeersProvider: { [] })
         defer { controller.stopNetworking() }
-        controller.enablePinnedTextTransferRoutingForTesting()
         let state = MacMarkdownPreviewHostState(text: text)
         let menuPinCommitted = expectation(description: "Native context menu committed pin")
         let hosting = NSHostingView(rootView: PinnedTextHostedEditor(
