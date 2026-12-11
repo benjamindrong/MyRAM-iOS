@@ -634,8 +634,9 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         }
         XCTAssertTrue(editor.text.isEmpty)
         XCTAssertTrue(editor.becomeFirstResponder())
-        editor.insertText("Synthetic installed navigation")
-        XCTAssertEqual(editor.text, "Synthetic installed navigation")
+        let source = "| Name | Value |\n| :--- | :--- |\n| Synthetic | 42 |"
+        editor.insertText(source)
+        XCTAssertEqual(editor.text, source)
         try await Task.sleep(for: .milliseconds(250))
         let after = try renderedOwnedSurface(surface, window: window)
         XCTAssertNotEqual(before, after)
@@ -651,10 +652,6 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
                 control.titleForSegment(at: 0) == "Edit" && control.titleForSegment(at: 1) == "Preview"
         }
         XCTAssertEqual(picker.selectedSegmentIndex, 0)
-        let markdown = "\n\n| Name | Value |\n| --- | --- |\n| Synthetic | 42 |"
-        editor.insertText(markdown)
-        let source = try XCTUnwrap(editor.text)
-        XCTAssertTrue(source.hasSuffix(markdown))
         picker.selectedSegmentIndex = 1
         picker.sendActions(for: .valueChanged)
         try await Task.sleep(for: .seconds(1))
