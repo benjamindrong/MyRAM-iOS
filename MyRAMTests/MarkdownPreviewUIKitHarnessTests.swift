@@ -622,10 +622,10 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
     }
 
     func testOwnedEditorLayerChangesAfterTextInsertion() throws {
-        let editor = UITextView(frame: CGRect(x: 0, y: 0, width: 280, height: 160))
-        editor.backgroundColor = .white
-        editor.textColor = .black
-        editor.font = .systemFont(ofSize: 18)
+        let editor = EditorTextViewFactory.makeEditorTextView(
+            backgroundColor: .white, textColor: .black, tintColor: nil
+        )
+        editor.frame = CGRect(x: 0, y: 0, width: 280, height: 160)
         let controller = UIViewController()
         controller.view.addSubview(editor)
         let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
@@ -654,6 +654,14 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         cover.backgroundColor = .magenta
         controller.view.addSubview(cover)
         XCTAssertEqual(try imageOfEditor(), after)
+        editor.removeFromSuperview()
+        XCTAssertThrowsError(try imageOfEditor())
+        for (name, png) in [("editor-before-input", before), ("editor-after-input", after)] {
+            let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
     }
 
     func testNativeUndoSurvivesProductionResignationAndBothReconciliationPasses() throws {
