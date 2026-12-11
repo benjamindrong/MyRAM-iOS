@@ -1642,6 +1642,8 @@ private final class MYR184NoopSyncTransport: MyRAMSyncTransporting {
         false
     }
 
+    var currentConnectedPeers: [MCPeerID] { [] }
+
     func send(
         _ data: Data,
         toPeers peers: [MCPeerID],

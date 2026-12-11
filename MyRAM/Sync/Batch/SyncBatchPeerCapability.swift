@@ -1,4 +1,5 @@
 import Foundation
+import MultipeerConnectivity
 
 enum SyncStructuralMarkTransportSchemaVersion:
     Int,
@@ -56,6 +57,49 @@ struct SyncBatchPeerCapability: Equatable, Sendable {
         SyncBatchPeerCapability(
             uncheckedSchemas: schemas.intersection(other.schemas)
         )
+    }
+}
+
+/// Identifies the live connection a session message arrived on. The controllers
+/// reuse one MCSession, and a relaunched peer keeps its archived MCPeerID, so
+/// neither object identifies a connection. MultipeerConnectivity delivers a
+/// session's delegate callbacks serially in transport order: each peer state
+/// change is recorded synchronously there, and each received message captures
+/// the connection that was current when it arrived. A message is current only
+/// while that exact connection still is.
+final class SyncPeerConnectionLedger: @unchecked Sendable {
+    struct Connection: Equatable, Sendable {
+        fileprivate let generation: UInt64
+    }
+
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var connectionByPeerID: [MCPeerID: Connection] = [:]
+
+    /// Call synchronously from `session(_:peer:didChange:)`.
+    func recordState(_ state: MCSessionState, for peerID: MCPeerID) {
+        lock.lock(); defer { lock.unlock() }
+        switch state {
+        case .connected:
+            generation &+= 1
+            connectionByPeerID[peerID] = Connection(generation: generation)
+        case .notConnected:
+            connectionByPeerID.removeValue(forKey: peerID)
+        default:
+            break
+        }
+    }
+
+    /// Call synchronously from `session(_:didReceive:fromPeer:)`, and when deciding
+    /// whether a previously captured connection is still the live one.
+    func connection(for peerID: MCPeerID) -> Connection? {
+        lock.lock(); defer { lock.unlock() }
+        return connectionByPeerID[peerID]
+    }
+
+    func isCurrent(_ connection: Connection?, for peerID: MCPeerID) -> Bool {
+        guard let connection else { return false }
+        return self.connection(for: peerID) == connection
     }
 }
 
@@ -278,6 +322,10 @@ struct SyncBatchPeerCapabilityRegistry: Sendable {
         } else {
             currentSessionPinnedTextTransferPeerDeviceIDs.remove(peerDeviceID)
         }
+    }
+
+    func hasCurrentSessionPinnedTextTransferSupport(forPeerDeviceID peerDeviceID: String) -> Bool {
+        currentSessionPinnedTextTransferPeerDeviceIDs.contains(peerDeviceID)
     }
 
     /// Neither discovery nor retained evidence from a previous session permits

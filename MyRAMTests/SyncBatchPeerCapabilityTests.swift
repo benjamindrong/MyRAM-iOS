@@ -1683,6 +1683,8 @@ private final class CapabilityRecordingTransport: MyRAMSyncTransporting {
         connectedPeerValues.contains(peerID)
     }
 
+    var currentConnectedPeers: [MCPeerID] { connectedPeerValues }
+
     func send(
         _ data: Data,
         toPeers peers: [MCPeerID],
