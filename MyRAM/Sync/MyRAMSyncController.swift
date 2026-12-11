@@ -375,7 +375,11 @@ final class MyRAMSyncController: NSObject, ObservableObject {
     private var recoveryRequested = false
     private var hasStartedNetworking = false
     private let verificationCandidate: String?
-    @Published private var discoveredMacCandidateByPeerID: [MCPeerID: String] = [:]
+    /// Verification candidates announced in the current session, by peer device.
+    /// Discovery info is not used: it can describe an earlier process of a peer
+    /// that kept its MCPeerID. Disconnect clears the session's value.
+    @Published private var currentSessionVerificationCandidateByPeerDeviceID:
+        [String: (peerID: MCPeerID, candidate: String)] = [:]
     private var pendingIncomingBatchWork: [IncomingBatchWork] = []
     private var isProcessingIncomingBatchWork = false
     private var pendingReceivedBootstrapByPeerDeviceID: [String: PendingReceivedBootstrap] = [:]
@@ -480,11 +484,11 @@ final class MyRAMSyncController: NSObject, ObservableObject {
 
     var connectedVerificationPair: String? {
         guard let verificationCandidate,
-              session.connectedPeers.count == 1,
-              let peer = session.connectedPeers.first,
-              let peerCandidate = discoveredMacCandidateByPeerID[peer],
-              let peerID = UUID(uuidString: MyRAMPeerIdentity(peerID: peer).deviceID) else { return nil }
-        return "\(verificationCandidate)|\(peerCandidate)|\(peerID.uuidString)"
+              currentSessionVerificationCandidateByPeerDeviceID.count == 1,
+              let (deviceID, announced) = currentSessionVerificationCandidateByPeerDeviceID.first,
+              transport.hasConnectedPeer(announced.peerID),
+              let peerID = UUID(uuidString: deviceID) else { return nil }
+        return "\(verificationCandidate)|\(announced.candidate)|\(peerID.uuidString)"
     }
 
     /// No network operations, conflict resolution, queue drains, or writes.
@@ -2264,6 +2268,7 @@ final class MyRAMSyncController: NSObject, ObservableObject {
         outstandingPinnedTextTransfers.invalidateSession(forPeerDeviceID: peerDeviceID)
         cancelPinnedTextTransferRetry()
         peerCapabilityRegistry.clearCurrentSessionEvidence(forPeerDeviceID: peerDeviceID)
+        currentSessionVerificationCandidateByPeerDeviceID.removeValue(forKey: peerDeviceID)
         bootstrapStateByPeerDeviceID.removeValue(forKey: peerDeviceID)
         inboundFormattingBaselineCoveredNoteIDsByPeerDeviceID[peerDeviceID] = nil
         inboundProtectedBootstrapNoteIDsByPeerDeviceID[peerDeviceID] = nil
@@ -2288,6 +2293,9 @@ final class MyRAMSyncController: NSObject, ObservableObject {
             peerCapabilityRegistry.recordPinnedTextTransferSchemaVersion(
                 announcement.pinnedTextTransferSchemaVersion, forPeerDeviceID: deviceID
             )
+            if verificationCandidate != nil, let candidate = announcement.verificationCandidate {
+                currentSessionVerificationCandidateByPeerDeviceID[deviceID] = (peerID, candidate)
+            }
         }
         if await permitsPinnedTextTransfer(with: peerID),
            bootstrapStateByPeerDeviceID[deviceID]?.snapshot.pinnedTextSchemaVersion == nil {
@@ -2989,11 +2997,6 @@ extension MyRAMSyncController: MCNearbyServiceBrowserDelegate {
             if let existing = availablePeers.first(where: { $0.deviceID == identity.deviceID }),
                existing.peerID != peerID {
                 invitationRoleByPeerID.removeValue(forKey: existing.peerID)
-                discoveredMacCandidateByPeerID.removeValue(forKey: existing.peerID)
-            }
-            if verificationCandidate != nil,
-               SyncBatchPeerCapabilityCodec.invitationRole(from: info) == .macResponder {
-                discoveredMacCandidateByPeerID[peerID] = info?[MyRAMSyncRuntimeConfiguration.candidateDiscoveryKey]
             }
             addOrUpdateAvailablePeer(discoveredPeer)
             // A discovered Mac responder remains a responder for this exact
@@ -3047,7 +3050,6 @@ extension MyRAMSyncController: MCNearbyServiceBrowserDelegate {
             let identity = MyRAMPeerIdentity(peerID: peerID)
             guard availablePeers.contains(where: { $0.deviceID == identity.deviceID && $0.peerID == peerID }) else { return }
             lastConnectionEvent = "Lost \(identity.displayName)"
-            discoveredMacCandidateByPeerID.removeValue(forKey: peerID)
             invitationRoleByPeerID.removeValue(forKey: peerID)
             // Discovery loss cancels a queued retry but never resets the
             // invitation's terminality or replenishes its retry budget.

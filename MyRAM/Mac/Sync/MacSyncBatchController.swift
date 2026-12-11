@@ -43,6 +43,7 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
 
     private let runtimeConfiguration: MyRAMSyncRuntimeConfiguration
     private let exclusivePeerCaptureMode: Bool
+    private let verificationCandidate: String?
     var requiresExclusivePeerAuthorization: Bool { exclusivePeerCaptureMode }
     nonisolated private let transportDiagnostics: MyRAMSyncTransportDiagnostics
     var applicationSyncEnabled: Bool { runtimeConfiguration.applicationSyncEnabled }
@@ -159,6 +160,7 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         // Only validated Verification identities may bind the isolated MPC service.
         let effectiveServiceType = configuration.verificationServiceType ?? serviceType
         runtimeConfiguration = configuration
+        verificationCandidate = configuration.testHostCandidate(bundle: configurationBundle)
         self.exclusivePeerCaptureMode = exclusivePeerCaptureMode
         transportDiagnostics = MyRAMSyncTransportDiagnostics(configuration: configuration)
         let identity = identityProvider()
@@ -168,11 +170,9 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
             securityIdentity: nil,
             encryptionPreference: .required
         )
-        var discoveryInfo = SyncBatchPeerCapabilityCodec.productionDiscoveryInfo(for: .macResponder)
-        discoveryInfo[MyRAMSyncRuntimeConfiguration.candidateDiscoveryKey] = configuration.testHostCandidate(bundle: configurationBundle)
         let retainedAdvertiser = MCNearbyServiceAdvertiser(
             peer: retainedPeerID,
-            discoveryInfo: discoveryInfo,
+            discoveryInfo: SyncBatchPeerCapabilityCodec.productionDiscoveryInfo(for: .macResponder),
             serviceType: effectiveServiceType
         )
         let retainedBrowser = MCNearbyServiceBrowser(
@@ -1817,7 +1817,8 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
     private func sendBootstrapCapabilityAnnouncement(to peerID: MCPeerID) {
         guard applicationSyncEnabled else { return }
         do {
-            let payload = try JSONEncoder().encode(SyncPeerBootstrapCapabilityAnnouncement())
+            let payload = try JSONEncoder().encode(SyncPeerBootstrapCapabilityAnnouncement(
+                verificationCandidate: verificationCandidate))
             let data = try MultipeerSyncMessageCoding.encode(
                 kind: .bootstrapCapability,
                 payload: payload
