@@ -8,7 +8,9 @@ extra=
 if [[ "${1:-}" == --recover-only ]]; then extra=--recover-only; shift; fi
 [[ $# == 1 ]]
 here=$(cd "$(dirname "$0")" && pwd -P)
-exec python3 "$here/simulator-run-ownership.py" \
+toolkit=${NATIVE_UI_TOOLKIT_REPO:-/Users/Shared/Dev/Runline}
+supervisor=$(git -C "$toolkit" show "e2e98125a4a5c3033fc2929fdaeaa1e1907971c7:tools/native-ui/ios/simulator-run-ownership.py")
+exec python3 -c "$supervisor" \
   --evidence MyRAM/UI-Automation --run-prefix installed-editor- \
   --working-prefix myram-installed- --bundle-prefix com.northsignalstudio.myram.automated.verification.s --family 'iPhone|iPad' \
   --identity Info.plist --identity MyRAM --identity PlugIns/MyRAMTests.xctest/MyRAMTests \
