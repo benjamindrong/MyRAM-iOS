@@ -331,9 +331,14 @@ final class MyRAMUITests: XCTestCase {
             value == expected && pins.isEmpty
         }, "Restart must restore the converged body with no duplicated pin")
         requirePhysicalSyncDrained(in: app, connected: 0, name: "physical-pin-iphone-offline-restored", timeout: 30)
+        // A fresh launch restores the previous selection on first focus, so focus
+        // first, then place the caret, and prove the exact edit before pinning.
         XCTAssertTrue(waitForStableHitTarget(body))
+        body.tap()
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: Timeout.standard))
         body.coordinate(withNormalizedOffset: CGVector(dx: 0.9, dy: 0.95)).tap()
         body.typeText("\nDelta")
+        XCTAssertEqual(body.value as? String, expected + "\nDelta", "Offline edit must append exactly once")
         pinCurrentLineAtEnd(of: body, in: app)
         let pinned = waitForPinnedState(in: app, body: body, timeout: 30) { _, pins in pins == ["Delta"] }
         let (offlineBody, offlinePins) = try XCTUnwrap(pinned, "Offline Pin Selection did not commit")
