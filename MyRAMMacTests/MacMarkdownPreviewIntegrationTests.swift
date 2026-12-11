@@ -143,7 +143,10 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
         let input = "Synthetic native note"
         editor.insertText(input, replacementRange: NSRange(location: editor.string.utf16.count, length: 0))
         XCTAssertTrue(editor.string.contains(input))
-        drainMainRunLoop()
+        await withCheckedContinuation { (resume: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { resume.resume() }
+        }
+        surface.layoutSubtreeIfNeeded()
         let after = try ownedEditorPNG(surface, window: window)
         XCTAssertNotEqual(before, after)
         for (name, png) in [("notes-sidebar", before), ("native-note-editor", after)] {
