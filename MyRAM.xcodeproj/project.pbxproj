@@ -218,6 +218,7 @@
 		C071000B2FF0000000000001 /* NearbySyncCore in Frameworks */ = {isa = PBXBuildFile; productRef = C07100302FF0000000000001 /* NearbySyncCore */; };
 		C071000C2FF0000000000001 /* MacLegacySyncReceiver.swift in Sources */ = {isa = PBXBuildFile; fileRef = C071001C2FF0000000000001 /* MacLegacySyncReceiver.swift */; };
 		B2FBCA4267DD4BA287B4395C /* MacLegacyOutboundOwner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64E03DCC694A44069A76CB43 /* MacLegacyOutboundOwner.swift */; };
+		A22601000000000000000001 /* MacLegacyOutboundOwner.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64E03DCC694A44069A76CB43 /* MacLegacyOutboundOwner.swift */; };
 		54CC1E68EB1A4D919A75B524 /* MyRAMLegacySyncPayloadBuilder.swift in Sources */ = {isa = PBXBuildFile; fileRef = C071001E2FF1600000000001 /* MyRAMLegacySyncPayloadBuilder.swift */; };
 		C071000D2FF0000000000001 /* MyRAMSyncModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = C07100172FF0000000000001 /* MyRAMSyncModels.swift */; };
 		C071000E2FF0000000000001 /* NearbySyncCore in Frameworks */ = {isa = PBXBuildFile; productRef = C07100302FF0000000000001 /* NearbySyncCore */; };
@@ -1637,6 +1638,7 @@
 				BCA123010000000000000020 /* SyncBatchUnsentQueue.swift in Sources */,
 				BCA123010000000000000023 /* FileBackedSyncBatchQueue.swift in Sources */,
 				BCE65D112EA544FB00F2D0AA /* NotesViewModel.swift in Sources */,
+				A22601000000000000000001 /* MacLegacyOutboundOwner.swift in Sources */,
 				C07100072FF0000000000001 /* MyRAMSyncModels.swift in Sources */,
 				BC9F1BB02EA47D2E0045FD72 /* MyRAMApp.swift in Sources */,
 				BC7009FE2FBF928500F513B4 /* MyRAMSchema.swift in Sources */,

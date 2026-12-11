@@ -8,6 +8,192 @@ final class SyncBatchAnchoredInsertReplayTests: XCTestCase {
     private let deviceID = UUID(uuidString: "17530000-0000-0000-0000-000000000002")!
     private let modifiedAt = Date(timeIntervalSince1970: 1_753)
 
+    func testPinnedTextCaptureDeletesSelectedOccurrenceNotEquivalentSuffix() async throws {
+        let original = try state(text: "same same")
+        let reserver = TransferOperationReserver(deviceID: deviceID)
+        let result = try await SyncBatchAnchoredLocalCapture.capturePinnedTextBodyEdit(
+            noteID: noteID, expectedBody: original.visibleText,
+            edit: .pinSelection(range: NSRange(location: 0, length: 5), expectedText: "same "),
+            modifiedAt: modifiedAt, snapshot: snapshot(original), operationIDReserver: reserver
+        )
+        XCTAssertEqual(result.transferredText, "same ")
+        XCTAssertEqual(result.body.finalState.visibleText, "same")
+        XCTAssertEqual(result.body.capturedChanges.count, 1)
+        guard case .noteBodyTextDeletedAnchored(let change) = result.body.capturedChanges.first?.change else {
+            return XCTFail("Expected one anchored deletion")
+        }
+        XCTAssertEqual(change.payload.deletedElementIDSpans, [
+            try SyncTextElementIDSpan(operationID: operation(1), startOffset: 0, utf16Length: 5)
+        ])
+        XCTAssertEqual(result.body.finalState.visibility(of: try element(operation(1), 0)), .tombstone)
+        XCTAssertEqual(result.body.finalState.visibility(of: try element(operation(1), 5)), .visible)
+        XCTAssertEqual(original.visibleText, "same same")
+        let reservations = await reserver.reservationCount
+        XCTAssertEqual(reservations, 1)
+    }
+
+    func testPinnedTextCapturePreservesExactUnicodeMultilineAndWhitespace() async throws {
+        let selected = "  🌱\ne\u{301}  "
+        let original = try state(text: "before" + selected + "after")
+        let reserver = TransferOperationReserver(deviceID: deviceID)
+        let pinned = try await SyncBatchAnchoredLocalCapture.capturePinnedTextBodyEdit(
+            noteID: noteID, expectedBody: original.visibleText,
+            edit: .pinSelection(range: NSRange(location: 6, length: selected.utf16.count), expectedText: selected),
+            modifiedAt: modifiedAt, snapshot: snapshot(original), operationIDReserver: reserver
+        )
+        XCTAssertTrue(pinned.transferredText.utf16.elementsEqual(selected.utf16))
+        XCTAssertEqual(pinned.body.finalState.visibleText, "beforeafter")
+        let unpinned = try await SyncBatchAnchoredLocalCapture.capturePinnedTextBodyEdit(
+            noteID: noteID, expectedBody: "beforeafter", edit: .unpinAppend(text: pinned.transferredText),
+            modifiedAt: modifiedAt, snapshot: snapshot(pinned.body.finalState, marks: pinned.finalMarkState), operationIDReserver: reserver
+        )
+        XCTAssertTrue(unpinned.body.finalState.visibleText.utf16.elementsEqual(("beforeafter\n\n" + selected).utf16))
+        guard case .noteBodyTextInsertedAnchored(let change) = unpinned.body.capturedChanges.first?.change else {
+            return XCTFail("Expected one anchored append")
+        }
+        XCTAssertEqual(change.utf16Offset, "beforeafter".utf16.count)
+        XCTAssertTrue(change.text.utf16.elementsEqual(("\n\n" + selected).utf16))
+        XCTAssertNotEqual(change.payload.operationID, operation(1))
+        let empty = try await SyncBatchAnchoredLocalCapture.capturePinnedTextBodyEdit(
+            noteID: noteID, expectedBody: "", edit: .unpinAppend(text: selected),
+            modifiedAt: modifiedAt, snapshot: snapshot(.empty), operationIDReserver: reserver
+        )
+        XCTAssertTrue(empty.body.finalState.visibleText.utf16.elementsEqual(selected.utf16))
+    }
+
+    func testPinnedTextCaptureRejectsInvalidAndStaleSelectionsBeforeReservingID() async throws {
+        let original = try state(text: "A🌱e\u{301} B")
+        let reserver = TransferOperationReserver(deviceID: deviceID)
+        let cases: [(SyncBatchPinnedTextBodyEdit, SyncBatchAnchoredLocalCaptureError)] = [
+            (.pinSelection(range: NSRange(location: Int.max, length: Int.max), expectedText: "x"), .invalidTransferSelection),
+            (.pinSelection(range: NSRange(location: 1, length: 1), expectedText: "x"), .invalidTransferSelection),
+            (.pinSelection(range: NSRange(location: 2, length: 1), expectedText: "x"), .invalidTransferSelection),
+            (.pinSelection(range: NSRange(location: 3, length: 1), expectedText: "e"), .invalidTransferSelection),
+            (.pinSelection(range: NSRange(location: 4, length: 1), expectedText: "\u{301}"), .invalidTransferSelection),
+            (.pinSelection(range: NSRange(location: 3, length: 2), expectedText: "é"), .staleTransferSelection),
+            (.pinSelection(range: NSRange(location: 0, length: 1), expectedText: "B"), .staleTransferSelection),
+            (.pinSelection(range: NSRange(location: 5, length: 1), expectedText: " "), .emptyTransferText),
+            (.unpinAppend(text: "  \n"), .emptyTransferText)
+        ]
+        for (edit, expectedError) in cases {
+            do {
+                _ = try await SyncBatchAnchoredLocalCapture.capturePinnedTextBodyEdit(
+                    noteID: noteID, expectedBody: original.visibleText, edit: edit,
+                    modifiedAt: modifiedAt, snapshot: snapshot(original), operationIDReserver: reserver
+                )
+                XCTFail("Invalid transfer edit was accepted: \(edit)")
+            } catch {
+                XCTAssertEqual(error as? SyncBatchAnchoredLocalCaptureError, expectedError, "Transfer edit: \(edit)")
+            }
+        }
+        do {
+            _ = try await SyncBatchAnchoredLocalCapture.capturePinnedTextBodyEdit(
+                noteID: noteID, expectedBody: "A🌱é B", edit: .unpinAppend(text: "retained"),
+                modifiedAt: modifiedAt, snapshot: snapshot(original), operationIDReserver: reserver
+            )
+            XCTFail("Canonically equivalent but byte-distinct body was accepted")
+        } catch {
+            XCTAssertEqual(error as? SyncBatchAnchoredLocalCaptureError, .initialBodyMismatch)
+        }
+        let reservations = await reserver.reservationCount
+        XCTAssertEqual(reservations, 0)
+        XCTAssertTrue(original.visibleText.utf16.elementsEqual("A🌱e\u{301} B".utf16))
+    }
+
+    func testPinnedTextCapturePreservesSurvivingOccurrenceMarksAndAppendsPlainText() async throws {
+        let original = try state(text: "same same")
+        let marks = try SyncTextMarkState(operations: [
+            try SyncTextMarkOperation(
+                operationID: operation(2), logicalClock: 1, key: .bold, assignment: .enabled,
+                startAnchor: original.operationAnchor(atVisibleUTF16Offset: 0),
+                endAnchor: original.operationAnchor(atVisibleUTF16Offset: 4)
+            ),
+            try SyncTextMarkOperation(
+                operationID: operation(3), logicalClock: 1, key: .italic, assignment: .enabled,
+                startAnchor: original.operationAnchor(atVisibleUTF16Offset: 5),
+                endAnchor: original.operationAnchor(atVisibleUTF16Offset: 9)
+            )
+        ])
+        let before = snapshot(original, marks: marks)
+        let reserver = TransferOperationReserver(deviceID: deviceID)
+        let pinned = try await SyncBatchAnchoredLocalCapture.capturePinnedTextBodyEdit(
+            noteID: noteID, expectedBody: original.visibleText,
+            edit: .pinSelection(range: NSRange(location: 0, length: 5), expectedText: "same "),
+            modifiedAt: modifiedAt, snapshot: before, operationIDReserver: reserver
+        )
+        XCTAssertEqual(pinned.snapshot, before)
+        XCTAssertEqual(pinned.body.finalState.visibleText, "same")
+        let remaining = try pinned.finalMarkState.visibleProjection(in: pinned.body.finalState)
+        XCTAssertFalse(remaining.isEmpty)
+        XCTAssertEqual(remaining.reduce(0) { $0 + $1.utf16Length }, 4)
+        for span in remaining {
+            XCTAssertEqual(span.assignments[.italic], .enabled)
+            XCTAssertNotEqual(span.assignments[.bold], .enabled)
+        }
+
+        let unpinned = try await SyncBatchAnchoredLocalCapture.capturePinnedTextBodyEdit(
+            noteID: noteID, expectedBody: "same", edit: .unpinAppend(text: "🌱"),
+            modifiedAt: modifiedAt, snapshot: snapshot(pinned.body.finalState, marks: pinned.finalMarkState),
+            operationIDReserver: reserver
+        )
+        XCTAssertEqual(unpinned.body.finalState.visibleText, "same\n\n🌱")
+        let appended = try unpinned.finalMarkState.visibleProjection(in: unpinned.body.finalState)
+        for offset in 0..<8 {
+            let span = try XCTUnwrap(appended.first {
+                $0.startUTF16Offset <= offset && offset < $0.startUTF16Offset + $0.utf16Length
+            })
+            for key in SyncTextMarkKey.allCases {
+                let expected: SyncTextMarkAssignment = key == .italic && offset < 4 ? .enabled : .clear
+                XCTAssertEqual(span.assignments[key] ?? .clear, expected, "Offset \(offset), \(key)")
+            }
+        }
+        if let markChange = unpinned.markChange {
+            guard case .noteStructuralMarksChanged(let change) = markChange.change else {
+                return XCTFail("Expected structural mark change")
+            }
+            XCTAssertEqual(change.noteID, noteID)
+            XCTAssertEqual(try pinned.finalMarkState.merging(with: SyncTextMarkState(operations: change.operations)),
+                           unpinned.finalMarkState)
+        } else {
+            XCTAssertEqual(unpinned.finalMarkState, pinned.finalMarkState)
+        }
+        XCTAssertEqual(before.markState, marks)
+        XCTAssertEqual(before.state, original)
+    }
+
+    func testPinnedTextCaptureRejectsForeignAndLegacySnapshotsBeforeIDReservation() async throws {
+        let original = try state(text: "text")
+        let reserver = TransferOperationReserver(deviceID: deviceID)
+        let foreign = NoteSequenceStateMutationSnapshot(
+            noteID: UUID(), body: original.visibleText, revision: 3, state: original
+        )
+        let legacy = NoteSequenceStateMutationSnapshot(
+            noteID: noteID, body: original.visibleText, revision: 3, state: original, markFormatVersion: 0
+        )
+        let invalid: [(NoteSequenceStateMutationSnapshot, SyncBatchAnchoredLocalCaptureError)] = [
+            (foreign, .transferSnapshotNoteMismatch), (legacy, .transferMarkFormatMismatch)
+        ]
+        for (snapshot, expected) in invalid {
+            do {
+                _ = try await SyncBatchAnchoredLocalCapture.capturePinnedTextBodyEdit(
+                    noteID: noteID, expectedBody: original.visibleText, edit: .unpinAppend(text: "retained"),
+                    modifiedAt: modifiedAt, snapshot: snapshot, operationIDReserver: reserver
+                )
+                XCTFail("Accepted an invalid snapshot")
+            } catch {
+                XCTAssertEqual(error as? SyncBatchAnchoredLocalCaptureError, expected)
+            }
+        }
+        let reservations = await reserver.reservationCount
+        XCTAssertEqual(reservations, 0)
+    }
+
+    private func snapshot(_ sequence: SyncTextSequenceState, marks: SyncTextMarkState = .empty)
+        -> NoteSequenceStateMutationSnapshot {
+        .init(noteID: noteID, body: sequence.visibleText, revision: 7, state: sequence,
+              markRevision: 2, markState: marks)
+    }
+
     func testEmptyAndMidRunReplayReturnDerivedVisibleTextWithoutMutatingInput() throws {
         let empty = SyncTextSequenceState.empty
         let emptyChange = try change(
@@ -805,5 +991,17 @@ final class SyncBatchAnchoredDeleteReplayTests: XCTestCase {
 
     private enum TestError: Error {
         case unexpectedChange
+    }
+}
+
+private actor TransferOperationReserver: SyncOperationIDReserving {
+    let deviceID: UUID
+    private(set) var reservationCount = 0
+
+    init(deviceID: UUID) { self.deviceID = deviceID }
+
+    func reserveOperationID() async throws -> SyncOperationID {
+        reservationCount += 1
+        return SyncOperationID(deviceID: deviceID, localCounter: UInt64(100 + reservationCount))
     }
 }

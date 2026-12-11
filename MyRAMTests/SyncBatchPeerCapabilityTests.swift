@@ -1722,18 +1722,18 @@ private final class CapabilityRecordingTransport: MyRAMSyncTransporting {
                     from: message.payload
                 )
             )
-        case .bootstrapSnapshot:
+        case .bootstrapSnapshot, .protectedBootstrapSnapshot:
             sentBootstrapSnapshots.append(
                 try JSONDecoder().decode(SyncPeerBootstrapSnapshot.self, from: message.payload)
             )
-        case .bootstrapAcknowledgement:
+        case .bootstrapAcknowledgement, .protectedBootstrapAcknowledgement:
             sentBootstrapAcknowledgements.append(
                 try JSONDecoder().decode(
                     SyncPeerBootstrapAcknowledgement.self,
                     from: message.payload
                 )
             )
-        case .legacySyncEnvelope, .bootstrapCapability:
+        case .legacySyncEnvelope, .bootstrapCapability, .pinnedTextTransfer, .pinnedTextTransferAcknowledgement:
             break
         }
     }

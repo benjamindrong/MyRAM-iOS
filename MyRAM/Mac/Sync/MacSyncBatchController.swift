@@ -65,6 +65,16 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
     private let unsentBatches: FileBackedSyncBatchQueue
     private var acknowledgementOutbox = SyncBatchAcknowledgementOutbox()
     private var outstandingBatchDeliveries = SyncBatchOutstandingDeliveryTracker()
+    private var outstandingPinnedTextTransfers = SyncBatchOutstandingDeliveryTracker()
+#if DEBUG
+    private var pinnedTextTransferActivationForTesting = false
+#endif
+    private var pinnedTextTransferActivationEnabled: Bool {
+#if DEBUG
+        if pinnedTextTransferActivationForTesting { return true }
+#endif
+        return SyncPinnedTextTransferTransportCapability.isEnabled
+    }
     // The durable batch remains authoritative until an application ACK, even
     // when MCSession.send succeeds but the peer does not acknowledge delivery.
     private var batchAckRetryTasks: [SyncBatchID: Task<Void, Never>] = [:]
@@ -88,6 +98,7 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
     private var bootstrapStateByPeerDeviceID: [String: SyncPeerBootstrapPendingState] = [:]
     private var inboundFormattingBaselineCoveredNoteIDsByPeerDeviceID:
         [String: Set<SyncBatchNoteID>] = [:]
+    private var inboundProtectedBootstrapNoteIDsByPeerDeviceID: [String: Set<UUID>] = [:]
     private var bootstrapPreparationPeerDeviceIDs: Set<String> = []
     private var bootstrapCapabilityResolutionTasks: [String: Task<Void, Never>] = [:]
     private var bootstrapRetryTasks: [String: Task<Void, Never>] = [:]
@@ -613,6 +624,24 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         }
     }
 
+#if DEBUG
+    func enablePinnedTextTransferRoutingForTesting() {
+        pinnedTextTransferActivationForTesting = true
+    }
+
+    func connectPinnedTextTransferPeerForTesting(_ peer: MCPeerID) async {
+        let deviceID = MacSyncPeerIdentity(peerID: peer).deviceID
+        let info = SyncBatchPeerCapabilityCodec.productionDiscoveryInfo
+        peerCapabilityRegistry.recordDiscoveryValue(info[SyncBatchPeerCapabilityCodec.discoveryInfoKey], forPeerDeviceID: deviceID)
+        peerCapabilityRegistry.recordBootstrapDiscoveryValue(info[SyncBatchPeerCapabilityCodec.bootstrapDiscoveryInfoKey], forPeerDeviceID: deviceID)
+        peerCapabilityRegistry.recordStructuralMarkDiscoveryValue(info[SyncBatchPeerCapabilityCodec.structuralMarkDiscoveryInfoKey], forPeerDeviceID: deviceID)
+        peerCapabilityRegistry.bindCurrentSessionV2Support(forPeerDeviceID: deviceID)
+        await handleBootstrapCapabilityAnnouncement(
+            .init(pinnedTextTransferSchemaVersion: SyncPinnedTextTransferTransportCapability.schemaVersion),
+            from: peer, currentSession: true)
+    }
+#endif
+
     func resolveBootstrapCapabilityFallbackForTesting(peerID: MCPeerID) async {
         await resolveBootstrapCapabilityFallback(for: peerID)
     }
@@ -646,6 +675,7 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         guard networkingLifecycle != .stopped else { return }
         transportDiagnostics.record("networking.stop", session: session)
         networkingLifecycle = .stopped
+        outstandingPinnedTextTransfers.reset()
         cancelLegacyRetry()
         batchAckRetryTasks.values.forEach { $0.cancel() }
         batchAckRetryTasks.removeAll()
@@ -873,6 +903,7 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
     ) async -> Bool {
         guard networkingLifecycle != .stopped else { return false }
         guard unsentBatches.contains(batch.id) else { return true }
+        guard !isWithheldByPinnedTextTransfer(batch, connectedPeers: connectedPeers) else { return false }
         guard !exclusivePeerCaptureMode || exclusiveCaptureSessionIsReady else { return false }
         let deliveryRepresentation =
             SyncBatchDeliveryPartitionPlanner.classification(of: batch.changes)
@@ -1065,6 +1096,25 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         scheduleBatchAckRetry(for: batchID)
     }
 
+    /// Match the iOS publication fence: ordinary history cannot bypass a
+    /// pending group or reach a peer without an acknowledged complete baseline.
+    private func ordinaryWithheldNoteIDs(for peers: [MCPeerID]) throws -> Set<UUID> {
+        let pending = try legacyOutboundOwner.pendingTransferNoteIDs()
+        let protected = try legacyOutboundOwner.protectedTransferNoteIDs()
+        guard peers.count == 1, let peer = peers.first, permitsPinnedTextTransfer(with: peer),
+              let state = bootstrapStateByPeerDeviceID[MacSyncPeerIdentity(peerID: peer).deviceID],
+              state.snapshot.pinnedTextSchemaVersion != nil else { return pending.union(protected) }
+        let covered = state.snapshot.protectedNoteIDs
+            .intersection(state.sequenceBaselineCoveredNoteIDs)
+            .intersection(state.outboundAcknowledgedFormattingNoteIDs)
+        return pending.union(protected.subtracting(covered))
+    }
+
+    private func isWithheldByPinnedTextTransfer(_ batch: SyncBatch, connectedPeers: [MCPeerID]) -> Bool {
+        guard let withheld = try? ordinaryWithheldNoteIDs(for: connectedPeers) else { return true }
+        return !withheld.isDisjoint(with: Set(batch.changes.map(\.noteID)))
+    }
+
     private func isIntentionallyWithheldBootstrapBatch(
         _ batch: SyncBatch,
         connectedPeers: [MCPeerID]
@@ -1111,7 +1161,8 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
             if await sendQueuedBatch(batch, connectedPeers: connectedPeers) {
                 continue
             }
-            if isIntentionallyWithheldBootstrapBatch(batch, connectedPeers: connectedPeers)
+            if isWithheldByPinnedTextTransfer(batch, connectedPeers: connectedPeers)
+                || isIntentionallyWithheldBootstrapBatch(batch, connectedPeers: connectedPeers)
                 || isIntentionallyWithheldStructuralMarkBatch(
                     batch,
                     connectedPeers: connectedPeers
@@ -1241,17 +1292,18 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
             }
             guard captureGeneration == localCaptureGeneration else { continue }
             do {
+                let protectedCapable = permitsPinnedTextTransfer(with: peerID)
                 let formattingCapable = peerCapabilityRegistry
                     .hasExplicitCurrentSessionStructuralMarkSupport(forPeerDeviceID: identity.deviceID)
                 let candidateOwnership = try SyncPeerBootstrapOwnershipCandidate(
                     unsentSnapshot: unsentBatches.snapshot(),
                     localObligationSnapshot: localBootstrapOwnershipSnapshot()
                 )
-                let candidateBaseSnapshot = try SyncPeerBootstrapSnapshotPersistence.build(from: context)
+                let candidateBaseSnapshot = protectedCapable ? try legacyOutboundOwner.buildProtectedBootstrapSnapshot() : try SyncPeerBootstrapSnapshotPersistence.build(from: context)
                 let candidateSnapshot = (formattingCapable
                     ? candidateBaseSnapshot : candidateBaseSnapshot.withoutFormattingPayload())
-                    .attachingHistoryCoverage(
-                        for: candidateOwnership.canonicalBatches,
+                    .attachingOrdinaryHistoryCoverage(
+                        for: candidateOwnership,
                         includeStructuralMarks: formattingCapable
                     )
 #if DEBUG
@@ -1279,19 +1331,21 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
                       ), formattingCapable == peerCapabilityRegistry
                         .hasExplicitCurrentSessionStructuralMarkSupport(forPeerDeviceID: identity.deviceID)
                 else { return }
+                guard protectedCapable == (permitsPinnedTextTransfer(with: peerID)) else { continue }
                 let capturedOwnership = try SyncPeerBootstrapOwnershipCandidate(
                     unsentSnapshot: unsentBatches.snapshot(),
                     localObligationSnapshot: localBootstrapOwnershipSnapshot()
                 )
-                let baseSnapshot = try SyncPeerBootstrapSnapshotPersistence.build(from: context)
+                let baseSnapshot = protectedCapable ? try legacyOutboundOwner.buildProtectedBootstrapSnapshot() : try SyncPeerBootstrapSnapshotPersistence.build(from: context)
                 let snapshot = (formattingCapable ? baseSnapshot : baseSnapshot.withoutFormattingPayload())
-                    .attachingHistoryCoverage(
-                        for: capturedOwnership.canonicalBatches,
+                    .attachingOrdinaryHistoryCoverage(
+                        for: capturedOwnership,
                         includeStructuralMarks: formattingCapable
                     )
                 guard candidateOwnership == capturedOwnership,
                       candidateSnapshot.folders == snapshot.folders,
                       candidateSnapshot.notes == snapshot.notes,
+                      candidateSnapshot.pendingTransferBaselineNoteIDs == snapshot.pendingTransferBaselineNoteIDs,
                       candidateSnapshot.historyCoverage == snapshot.historyCoverage else { continue }
                 bootstrapPreflightRetryAttemptByPeerDeviceID[identity.deviceID] = nil
                 bootstrapStateByPeerDeviceID[identity.deviceID] = SyncPeerBootstrapPendingState(
@@ -1431,10 +1485,11 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
                 unsentSnapshot: unsentBatches.snapshot(),
                 localObligationSnapshot: localBootstrapOwnershipSnapshot()
             )
-            let baseSnapshot = try SyncPeerBootstrapSnapshotPersistence.build(from: context)
+            let baseSnapshot = permitsPinnedTextTransfer(with: peerID)
+                ? try legacyOutboundOwner.buildProtectedBootstrapSnapshot() : try SyncPeerBootstrapSnapshotPersistence.build(from: context)
             let snapshot = (formattingCapable ? baseSnapshot : baseSnapshot.withoutFormattingPayload())
-                .attachingHistoryCoverage(
-                    for: ownership.canonicalBatches, includeStructuralMarks: formattingCapable
+                .attachingOrdinaryHistoryCoverage(
+                    for: ownership, includeStructuralMarks: formattingCapable
                 )
             bootstrapStateByPeerDeviceID[identity.deviceID] = SyncPeerBootstrapPendingState(
                 snapshot: snapshot, ownershipCandidate: ownership,
@@ -1466,6 +1521,9 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
             return
         }
 
+        if state.snapshot.pinnedTextSchemaVersion != nil {
+            guard permitsPinnedTextTransfer(with: peerID) else { return }
+        }
         let maximumAttempts = bootstrapRetryDelayNanoseconds.count + 1
         guard state.retryAttempt < maximumAttempts else {
             bootstrapRetryTasks.removeValue(forKey: identity.deviceID)?.cancel()
@@ -1479,7 +1537,7 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         do {
             let payload = try JSONEncoder().encode(state.snapshot)
             let data = try MultipeerSyncMessageCoding.encode(
-                kind: .bootstrapSnapshot,
+                kind: state.snapshot.wireKind,
                 payload: payload
             )
             try sendTransportData(data, [peerID], .reliable)
@@ -1536,6 +1594,10 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         guard applicationSyncEnabled else { return }
         let peerDeviceID = MacSyncPeerIdentity(peerID: peerID).deviceID
         let deviceID = peerDeviceID
+        if snapshot.pinnedTextSchemaVersion != nil {
+            guard permitsPinnedTextTransfer(with: peerID) else { return }
+        }
+        inboundProtectedBootstrapNoteIDsByPeerDeviceID[deviceID] = nil
         let formattingCapable = peerCapabilityRegistry
             .hasExplicitCurrentSessionStructuralMarkSupport(forPeerDeviceID: deviceID)
         if let retained = pendingReceivedBootstrapByPeerDeviceID[peerDeviceID],
@@ -1563,6 +1625,11 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         } else {
             inboundFormattingBaselineCoveredNoteIDsByPeerDeviceID[deviceID] = nil
         }
+        if snapshot.pinnedTextSchemaVersion != nil {
+            inboundProtectedBootstrapNoteIDsByPeerDeviceID[deviceID] = snapshot.protectedNoteIDs
+                .intersection(disposition.coveredNoteIDs)
+                .intersection(disposition.coveredFormattingNoteIDs)
+        }
         let acknowledgement = SyncPeerBootstrapAcknowledgement(
             snapshotID: snapshot.id,
             coveredBatchIDs: disposition.coveredBatchIDs,
@@ -1574,7 +1641,9 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
             coveredFormattingBatchIDs:
                 formattingCapable
                     ? disposition.coveredFormattingBatchIDs
-                    : nil
+                    : nil,
+            coveredLegacyNoteIDs: snapshot.pinnedTextSchemaVersion != nil && formattingCapable
+                ? disposition.coveredLegacyNoteIDs : nil
         )
 
         let requiredNoteIDs = Set(snapshot.notes.map(\.id))
@@ -1590,7 +1659,7 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         do {
             let payload = try JSONEncoder().encode(acknowledgement)
             let data = try MultipeerSyncMessageCoding.encode(
-                kind: .bootstrapAcknowledgement,
+                kind: snapshot.acknowledgementWireKind,
                 payload: payload
             )
             try sendTransportData(data, [peerID], .reliable)
@@ -1632,14 +1701,17 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
 
     private func handleBootstrapAcknowledgement(
         _ acknowledgement: SyncPeerBootstrapAcknowledgement,
-        from peerID: MCPeerID
+        from peerID: MCPeerID,
+        protectedWire: Bool = false
     ) async {
         guard applicationSyncEnabled else { return }
         let deviceID = MacSyncPeerIdentity(peerID: peerID).deviceID
         guard peerCapabilityRegistry.hasExplicitCurrentSessionBootstrapV1Support(
             forPeerDeviceID: deviceID
         ), var state = bootstrapStateByPeerDeviceID[deviceID],
-              state.snapshotID == acknowledgement.snapshotID else { return }
+              state.snapshotID == acknowledgement.snapshotID,
+              protectedWire == (state.snapshot.pinnedTextSchemaVersion != nil) else { return }
+        if protectedWire { guard permitsPinnedTextTransfer(with: peerID) else { return } }
 
         let formattingCapable = peerCapabilityRegistry
             .hasExplicitCurrentSessionStructuralMarkSupport(forPeerDeviceID: deviceID)
@@ -1647,7 +1719,11 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         let coveredNoteIDs = acknowledgement.coveredNoteIDs ?? []
         let formattingNoteIDs = acknowledgement.coveredFormattingNoteIDs ?? []
         let formattingBatchIDs = acknowledgement.coveredFormattingBatchIDs ?? []
-        guard acknowledgement.coveredBatchIDs.isSubset(of: state.coveredBatchIDs),
+        let protectedCoverage = state.snapshot.protectedNoteIDs.intersection(coveredNoteIDs).intersection(formattingNoteIDs)
+        let fullLegacyCoverage = acknowledgement.coveredLegacyNoteIDs ?? []
+        guard fullLegacyCoverage.isSubset(of: protectedCoverage),
+              protectedWire || acknowledgement.coveredLegacyNoteIDs == nil,
+              acknowledgement.coveredBatchIDs.isSubset(of: state.coveredBatchIDs),
               formattingBatchIDs.isSubset(of: state.coveredFormattingBatchIDs),
               coveredNoteIDs.isSubset(of: requiredNoteIDs),
               formattingNoteIDs.isSubset(of: coveredNoteIDs),
@@ -1707,6 +1783,10 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
                 lastErrorMessage = "Unable to update pending local sync queue."
                 return
             }
+            if protectedWire {
+                try legacyOutboundOwner.retireCoveredLegacyMarkerHistory(snapshot: state.snapshot,
+                    protectedNoteIDs: protectedCoverage)
+            }
             outstandingBatchDeliveries.release(coveredBatchIDs)
             for batchID in coveredBatchIDs where !unsentBatches.contains(batchID) {
                 cancelBatchAckRetry(for: batchID)
@@ -1741,6 +1821,7 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         bootstrapStateByPeerDeviceID[deviceID] = state
         await flushUnsentBatches()
         await convergenceCoordinator?.resumePendingWork()
+        if protectedWire { flushLegacyPending() }
     }
 
     private func sendBootstrapCapabilityAnnouncement(to peerID: MCPeerID) {
@@ -1785,15 +1866,18 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         bootstrapRetryTasks.removeValue(forKey: peerDeviceID)?.cancel()
         bootstrapPreflightRetryAttemptByPeerDeviceID[peerDeviceID] = nil
         outstandingBatchDeliveries.invalidateSession(forPeerDeviceID: peerDeviceID)
+        outstandingPinnedTextTransfers.invalidateSession(forPeerDeviceID: peerDeviceID)
         peerCapabilityRegistry.clearCurrentSessionEvidence(forPeerDeviceID: peerDeviceID)
         bootstrapStateByPeerDeviceID.removeValue(forKey: peerDeviceID)
         inboundFormattingBaselineCoveredNoteIDsByPeerDeviceID[peerDeviceID] = nil
+        inboundProtectedBootstrapNoteIDsByPeerDeviceID[peerDeviceID] = nil
         pendingReceivedBootstrapByPeerDeviceID.removeValue(forKey: peerDeviceID)
     }
 
     private func handleBootstrapCapabilityAnnouncement(
         _ announcement: SyncPeerBootstrapCapabilityAnnouncement,
-        from peerID: MCPeerID
+        from peerID: MCPeerID,
+        currentSession: Bool
     ) async {
         guard announcement.version == SyncPeerBootstrapCapabilityAnnouncement.currentVersion else {
             return
@@ -1804,9 +1888,20 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
             announcement.structuralMarkSchemaVersion,
             forPeerDeviceID: deviceID
         )
+        if currentSession && connectedPeersProvider().contains(peerID) {
+            peerCapabilityRegistry.recordPinnedTextTransferSchemaVersion(
+                announcement.pinnedTextTransferSchemaVersion, forPeerDeviceID: deviceID
+            )
+        }
+        if permitsPinnedTextTransfer(with: peerID),
+           bootstrapStateByPeerDeviceID[deviceID]?.snapshot.pinnedTextSchemaVersion == nil {
+            bootstrapRetryTasks.removeValue(forKey: deviceID)?.cancel()
+            bootstrapStateByPeerDeviceID.removeValue(forKey: deviceID)
+        }
         bootstrapCapabilityResolutionTasks.removeValue(forKey: deviceID)?.cancel()
         if connectedPeersProvider().contains(peerID) {
             await beginBootstrap(to: peerID)
+            if permitsPinnedTextTransfer(with: peerID) { flushLegacyPending() }
         }
     }
 
@@ -1960,6 +2055,33 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         return changed
     }
 
+    /// The editor entry point has the same journal owner as marker-only actions.
+    /// Offline transfers remain durable; transport activation is never inferred
+    /// from a connection or from the existence of a legacy peer.
+    @discardableResult
+    func commitPinnedTextTransfer(noteID: UUID, expectedBody: String,
+                                  request: MacLegacyOutboundOwner.TransferRequest,
+                                  operationIDReserver: any SyncOperationIDReserving = MyRAMSyncOperationIDAllocator.shared,
+                                  validateEditor: () -> Bool,
+                                  didCommit: (Note) -> Void) async throws -> Bool {
+        try runtimeConfiguration.requireApplicationSync()
+        guard pinnedTextTransferActivationEnabled, networkingLifecycle != .stopped else {
+            throw CancellationError()
+        }
+        let changed = try await legacyOutboundOwner.captureAndCommitTransfer(
+            noteID: noteID, expectedBody: expectedBody, request: request,
+            operationIDReserver: operationIDReserver,
+            validateEditor: {
+                self.applicationSyncEnabled && self.pinnedTextTransferActivationEnabled &&
+                    self.networkingLifecycle != .stopped && validateEditor()
+            }, didCommit: didCommit)
+        if changed {
+            pinnedTextRevision &+= 1
+            flushPendingBatch()
+        }
+        return changed
+    }
+
     private func cancelLegacyRetry() {
         legacyRetryTask?.cancel()
         legacyRetryTask = nil
@@ -1978,6 +2100,92 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         }
     }
 
+    private func permitsPinnedTextTransfer(with peerID: MCPeerID) -> Bool {
+        let connected = connectedPeersProvider()
+        guard applicationSyncEnabled, networkingLifecycle != .stopped,
+              permitsCapturePeer(peerID), connected == [peerID] else { return false }
+        return peerCapabilityRegistry.permitsPinnedTextTransfer(
+            forPeerDeviceID: MacSyncPeerIdentity(peerID: peerID).deviceID,
+            connectedPeerDeviceIDs: connected.map { MacSyncPeerIdentity(peerID: $0).deviceID },
+            activationEnabled: pinnedTextTransferActivationEnabled
+        )
+    }
+
+    private func dispatchPinnedTextTransfer(noteID: UUID, to peerID: MCPeerID) throws {
+        guard permitsPinnedTextTransfer(with: peerID) else { return }
+        let deviceID = MacSyncPeerIdentity(peerID: peerID).deviceID
+        let pendingNotes = try legacyOutboundOwner.pendingTransferNoteIDs()
+        // A snapshot captured before the first transfer does not establish
+        // its preimage. Invalidate it before any ordinary release. Reuse the
+        // existing async ownership preflight, without restarting a valid retry.
+        if !pendingNotes.isSubset(of: bootstrapStateByPeerDeviceID[deviceID]?.snapshot.pendingTransferBaselineNoteIDs ?? []) {
+            bootstrapRetryTasks.removeValue(forKey: deviceID)?.cancel()
+            bootstrapStateByPeerDeviceID.removeValue(forKey: deviceID)
+            Task { @MainActor [weak self] in
+                guard let self, self.permitsPinnedTextTransfer(with: peerID) else { return }
+                await self.beginBootstrap(to: peerID)
+            }
+        }
+        // Even without bootstrap coverage the exact delivery may recover an
+        // already durable receipt. The receiving runtime cannot incorporate a
+        // new group until its protected note baseline is covered.
+        guard let delivery = try legacyOutboundOwner.prepareTransferDelivery(noteID: noteID) else { return }
+        // A retry uses the exact durable delivery. Reuse prior session authority
+        // if it exists; a failed first send cannot authorize an acknowledgement.
+        let reservation = outstandingPinnedTextTransfers.reserve(delivery.id, forPeerDeviceID: deviceID)
+        do {
+            try sendTransportData(MultipeerSyncMessageCoding.encodePinnedTextTransfer(delivery), [peerID], .reliable)
+        } catch {
+            if let reservation { outstandingPinnedTextTransfers.release(reservation) }
+            throw error
+        }
+    }
+
+    private func receivePinnedTextTransfer(_ delivery: SyncConvergencePinnedTextTransferDelivery,
+                                           from peerID: MCPeerID) async {
+        guard permitsPinnedTextTransfer(with: peerID),
+              UUID(uuidString: MacSyncPeerIdentity(peerID: peerID).deviceID) == delivery.originDeviceID,
+              let convergenceCoordinator else { return }
+        do {
+            let deviceID = MacSyncPeerIdentity(peerID: peerID).deviceID
+            let covered = inboundProtectedBootstrapNoteIDsByPeerDeviceID[deviceID]?.contains(delivery.transfer.noteID) == true
+            guard let acknowledgement = try await convergenceCoordinator.submitPinnedTextTransfer(delivery, allowsNewIncorporation: covered),
+                  acknowledgement.matches(delivery) else { return }
+            pinnedTextRevision &+= 1
+            guard permitsPinnedTextTransfer(with: peerID) else { return }
+            try sendTransportData(MultipeerSyncMessageCoding.encodePinnedTextTransferAcknowledgement(acknowledgement),
+                                  [peerID], .reliable)
+        } catch {
+            legacyDeliveryError = "Unable to incorporate or confirm the complete pinned text transfer."
+        }
+    }
+
+    private func receivePinnedTextTransferAcknowledgement(_ acknowledgement: SyncConvergencePinnedTextTransferAcknowledgement,
+                                                          from peerID: MCPeerID) {
+        guard permitsPinnedTextTransfer(with: peerID),
+              outstandingPinnedTextTransfers.isAwaitingAcknowledgement(acknowledgement.transferID,
+                  forPeerDeviceID: MacSyncPeerIdentity(peerID: peerID).deviceID) else { return }
+        do {
+            guard try legacyOutboundOwner.acknowledgeTransfer(acknowledgement) else { return }
+            outstandingPinnedTextTransfers.release(acknowledgement.transferID)
+            legacyDeliveryError = nil
+            cancelLegacyRetry()
+            // The next head may have a different preimage. Never reuse the
+            // completed group's frozen outbound bootstrap as the next baseline.
+            let deviceID = MacSyncPeerIdentity(peerID: peerID).deviceID
+            bootstrapRetryTasks.removeValue(forKey: deviceID)?.cancel()
+            bootstrapStateByPeerDeviceID.removeValue(forKey: deviceID)
+            Task { @MainActor [weak self] in
+                guard let self, self.permitsPinnedTextTransfer(with: peerID) else { return }
+                await self.beginBootstrap(to: peerID)
+                self.flushLegacyPending()
+            }
+        } catch {
+            legacyDeliveryError = "Unable to record the complete pinned text transfer acknowledgement."
+            scheduleLegacyRetry()
+        }
+    }
+
     private func flushLegacyPending() {
         guard applicationSyncEnabled, networkingLifecycle != .stopped else { return }
         do {
@@ -1993,9 +2201,29 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
             guard hasConnectedPeers else { cancelLegacyRetry(); return }
             let peers = connectedPeersProvider().filter { permitsCapturePeer($0) }
             guard !peers.isEmpty else { cancelLegacyRetry(); return }
+            let pendingTransfers = try legacyOutboundOwner.pendingTransferNoteIDs()
+            let protectedNotes = try legacyOutboundOwner.protectedTransferNoteIDs()
+            let withheldNotes = try ordinaryWithheldNoteIDs(for: peers)
             var failed = false
             for noteID in notes {
                 do {
+                    // No fallback to individual marker or body messages, even
+                    // when the connected peer cannot accept the whole transfer.
+                    if try legacyOutboundOwner.pendingTransfer(noteID: noteID) != nil {
+                        if peers.count == 1, let peer = peers.first {
+                            try dispatchPinnedTextTransfer(noteID: noteID, to: peer)
+                        }
+                        continue
+                    }
+                    // A predecessor marker group may be needed before a pending
+                    // transfer can become the head. Never expose even that group
+                    // to an incompatible peer; after the final transfer, wait for
+                    // acknowledged protected baseline coverage before ordinary sends.
+                    if protectedNotes.contains(noteID) || pendingTransfers.contains(noteID) {
+                        guard peers.count == 1, let peer = peers.first,
+                              permitsPinnedTextTransfer(with: peer),
+                              pendingTransfers.contains(noteID) || !withheldNotes.contains(noteID) else { continue }
+                    }
                     let changes = try legacyOutboundOwner.prepareDispatch(noteID: noteID)
                     guard !changes.isEmpty else { continue }
                     let envelope = SyncEnvelope(senderDeviceID: legacyDeviceID, changes: changes)
@@ -2270,18 +2498,34 @@ extension MacSyncBatchController: MCSessionDelegate {
             case .batchAcknowledgement:
                 guard let acknowledgement = try? JSONDecoder().decode(SyncBatchAcknowledgement.self, from: message.payload) else { return }
                 await handleBatchAcknowledgement(acknowledgement, from: peerID)
+            case .pinnedTextTransfer:
+                guard session === self.session, permitsPinnedTextTransfer(with: peerID),
+                      let delivery = try? MultipeerSyncMessageCoding.decodePinnedTextTransferPayload(message.payload) else { return }
+                await receivePinnedTextTransfer(delivery, from: peerID)
+            case .pinnedTextTransferAcknowledgement:
+                guard session === self.session,
+                      let acknowledgement = try? JSONDecoder().decode(SyncConvergencePinnedTextTransferAcknowledgement.self, from: message.payload) else { return }
+                receivePinnedTextTransferAcknowledgement(acknowledgement, from: peerID)
             case .bootstrapCapability:
                 guard let announcement = try? JSONDecoder().decode(
                     SyncPeerBootstrapCapabilityAnnouncement.self,
                     from: message.payload
                 ) else { return }
-                await handleBootstrapCapabilityAnnouncement(announcement, from: peerID)
+                await handleBootstrapCapabilityAnnouncement(announcement, from: peerID, currentSession: session === self.session)
             case .bootstrapSnapshot:
-                guard let snapshot = try? JSONDecoder().decode(
-                    SyncPeerBootstrapSnapshot.self,
-                    from: message.payload
-                ) else { return }
+                guard let snapshot = try? MultipeerSyncMessageCoding.decodeLegacyBootstrapSnapshot(message.payload)
+                else { return }
                 await receiveBootstrapSnapshot(snapshot, from: peerID)
+            case .protectedBootstrapSnapshot:
+                guard session === self.session, permitsPinnedTextTransfer(with: peerID),
+                      let snapshot = try? MultipeerSyncMessageCoding.decodeProtectedBootstrapSnapshot(message.payload)
+                else { return }
+                await receiveBootstrapSnapshot(snapshot, from: peerID)
+            case .protectedBootstrapAcknowledgement:
+                guard session === self.session, permitsPinnedTextTransfer(with: peerID),
+                      let acknowledgement = try? JSONDecoder().decode(SyncPeerBootstrapAcknowledgement.self, from: message.payload)
+                else { return }
+                await handleBootstrapAcknowledgement(acknowledgement, from: peerID, protectedWire: true)
             case .bootstrapAcknowledgement:
                 guard let acknowledgement = try? JSONDecoder().decode(
                     SyncPeerBootstrapAcknowledgement.self,

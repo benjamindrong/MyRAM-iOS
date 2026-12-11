@@ -45,8 +45,7 @@ struct NoteEditorView: View {
     @State private var selectAllToggleToken = 0
     @State private var pinSelectionToggleToken = 0
     @State private var lookupSelectionToggleToken = 0
-    @State private var appendUnpinnedThoughtToggleToken = 0
-    @State private var pendingUnpinnedThoughtText = ""
+    @State private var activePinnedTextTransferID: UUID?
     @State private var restoreContentToggleToken = 0
     @State private var captureSelectionToggleToken = 0
     @State private var boldToggleToken = 0
@@ -270,6 +269,7 @@ struct NoteEditorView: View {
                 }
             }
             .onDisappear {
+                activePinnedTextTransferID = nil
                 pendingPreviewFocusRequest = nil
                 requestedMarkdownEditorMode = .edit
                 markdownEditorMode = .edit
@@ -282,6 +282,7 @@ struct NoteEditorView: View {
                 }
             }
             .onChange(of: note.id) { _, newID in
+                activePinnedTextTransferID = nil
                 pendingPreviewFocusRequest = nil
                 requestedMarkdownEditorMode = .edit
                 markdownEditorMode = .edit
@@ -545,8 +546,6 @@ struct NoteEditorView: View {
             selectAllToggleToken: selectAllToggleToken,
             pinSelectionToggleToken: pinSelectionToggleToken,
             lookupSelectionToggleToken: lookupSelectionToggleToken,
-            appendUnpinnedThoughtToggleToken: appendUnpinnedThoughtToggleToken,
-            pendingUnpinnedThoughtText: pendingUnpinnedThoughtText,
             restoreContentToggleToken: restoreContentToggleToken,
             boldToggleToken: boldToggleToken,
             italicToggleToken: italicToggleToken,
@@ -962,6 +961,7 @@ struct NoteEditorView: View {
             Button("Unpin") {
                 unpinThoughtToBody(thought)
             }
+            .disabled(!SyncPinnedTextTransferTransportCapability.isEnabled || activePinnedTextTransferID != nil || hasActivePinnedThoughtEdit)
 
             Button("Delete", role: .destructive) {
                 deletePinnedParagraph(thought)
@@ -1059,17 +1059,78 @@ struct NoteEditorView: View {
         vm.resumePendingConvergencePresentationIfNeeded()
     }
 
-    private func pinSelectedText(_ selectedText: String) -> Bool {
-        let trimmed = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            showKeyboardToast(KeyboardToast(message: "Select text to pin"))
-            return false
+    private func pinSelectedText(_ view: UITextView, _ selection: NSRange, _ body: NSAttributedString) {
+        // This callback can originate inside updateUIView. The immutable
+        // selection is captured before scheduling; no view state or text is
+        // changed until the checked transaction commits.
+        Task { @MainActor in
+            guard let candidate = ChecklistItemEditor.pinCandidate(in: body.string as NSString, selection: selection) else {
+                showKeyboardToast(KeyboardToast(message: "Select text to pin"))
+                return
+            }
+            await performPinnedTextTransfer(view: view, body: body,
+                request: .pinSelection(range: candidate.sourceRange, expectedText: candidate.text),
+                selection: selection, caret: candidate.sourceRange.location)
         }
-        arePinnedThoughtsExpanded = true
-        vm.setPinnedThoughtsSectionExpanded(true, for: note)
-        guard let pinnedThought = vm.addPinnedThought(to: note, text: trimmed) else { return false }
-        beginPinnedThoughtEditing(pinnedThought)
-        return true
+    }
+
+    private func performPinnedTextTransfer(view: UITextView, body: NSAttributedString,
+                                           request: MacLegacyOutboundOwner.TransferRequest,
+                                           selection: NSRange?, caret: Int?) async {
+        guard SyncPinnedTextTransferTransportCapability.isEnabled,
+              activePinnedTextTransferID == nil, !hasActivePinnedThoughtEdit,
+              !interactionState.isPreviewOrPending else { return }
+        let requestID = UUID()
+        activePinnedTextTransferID = requestID
+        defer { if activePinnedTextTransferID == requestID { activePinnedTextTransferID = nil } }
+        let capturedTitle = title
+        let capturedProjection = structuralFormattingProjection
+        func stillOwnsEditor() -> Bool {
+            activePinnedTextTransferID == requestID && scenePhase == .active &&
+                vm.currentNote?.id == note.id && !interactionState.isPreviewOrPending &&
+                !hasActivePinnedThoughtEdit && !isApplyingUndo && !editorSyncBridge.hasMarkedText &&
+                editorSyncBridge.textView === view && title == capturedTitle &&
+                structuralFormattingProjection == capturedProjection &&
+                NoteSequenceStateExactText.matches(content, body.string) &&
+                view.attributedText.isEqual(to: body) &&
+                (selection == nil || view.selectedRange == selection)
+        }
+        do {
+            guard stillOwnsEditor(), await commitPendingNoteEdit(), stillOwnsEditor(),
+                  !hasPendingNoteCommit, editorBufferOwner == .idle else {
+                throw NoteEditorAsyncCommitError.persistenceFailed
+            }
+            _ = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: body.string,
+                request: request, validateEditor: {
+                    stillOwnsEditor() && !hasPendingNoteCommit && editorBufferOwner == .idle
+                }, didCommit: { committed in
+                    editorBufferOwner = .applyingRemoteSync
+                    cancelPendingNoteCommit()
+                    content = committed.content
+                    pendingRichTextContentEncoder = nil
+                    structuralFormattingProjection = vm.editorStructuralFormattingProjection(for: committed)
+                    richTextContentData = committed.richTextContentData
+                    let baseFont = view.font ?? EditorTypography.defaultTextFont
+                    let rendered = structuralFormattingProjection.map {
+                        EditorStructuralFormattingAdapter.render(projection: $0, baseBodyFont: baseFont,
+                            traitCollection: view.traitCollection)
+                    } ?? RichTextContentCodec.decode(richTextData: richTextContentData,
+                        plainText: content, baseFont: baseFont)
+                    let display = RichTextContentCodec.normalizedForDisplay(rendered,
+                        traitCollection: view.traitCollection, defaultTextColor: editorChromeStyle.editorTextUIColor)
+                    editorSyncBridge.publishCommittedTransfer(display, caret: caret ?? display.length)
+                    restoreContentToggleToken += 1
+                    clearTransferUndoHistory()
+                    lastSnapshot = currentNoteSnapshot()
+                    if case .pinSelection = request {
+                        arePinnedThoughtsExpanded = true
+                        vm.setPinnedThoughtsSectionExpanded(true, for: committed)
+                    }
+                    editorBufferOwner = .idle
+                })
+        } catch {
+            showKeyboardToast(KeyboardToast(message: "Pinned text could not be moved. Your text was kept."))
+        }
     }
 
     private func addPinnedThoughtFromSection() {
@@ -1218,12 +1279,12 @@ struct NoteEditorView: View {
     }
 
     private func unpinThoughtToBody(_ thought: PinnedThought) {
-        commitPinnedThoughtEdit(thought)
-        let unpinnedText = thought.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        vm.unpinThought(thought)
-        guard !unpinnedText.isEmpty else { return }
-        pendingUnpinnedThoughtText = unpinnedText
-        appendUnpinnedThoughtToggleToken += 1
+        guard !hasActivePinnedThoughtEdit, let view = editorSyncBridge.textView else { return }
+        let pin = MacLegacyOutboundOwner.PinPreimage(thought)
+        let body = NSAttributedString(attributedString: view.attributedText)
+        Task { @MainActor in
+            await performPinnedTextTransfer(view: view, body: body, request: .unpin(pin), selection: nil, caret: nil)
+        }
     }
 
     private func deletePinnedParagraph(_ thought: PinnedThought) {
@@ -1458,11 +1519,8 @@ struct NoteEditorView: View {
             richTextContentData: richTextContentData,
             structuralFormattingProjection: structuralFormattingProjection,
             pinnedThoughts: sortedPinnedThoughts.map {
-                PinnedThoughtSnapshot(
-                    text: $0.text,
-                    order: $0.order,
-                    isCollapsed: $0.isCollapsed
-                )
+                PinnedThoughtSnapshot(id: $0.id, modifiedAt: $0.modifiedAt,
+                    text: $0.text, order: $0.order, isCollapsed: $0.isCollapsed)
             }
         )
     }
@@ -1727,6 +1785,8 @@ struct NoteEditorView: View {
         editingPinnedThoughtID = nil
         focusedPinnedThoughtID = nil
         editingPinnedTextDraftText = ""
+        if refreshedNote.requiresAtomicPinnedTextBootstrap == true ||
+            lastSnapshot.pinnedThoughts != currentNoteSnapshot().pinnedThoughts { clearTransferUndoHistory() }
         lastSnapshot = currentNoteSnapshot()
         toolbarBridge?.title = title.isEmpty ? "Untitled" : title
         refreshUndoState()
@@ -1751,6 +1811,8 @@ struct NoteEditorView: View {
             structuralFormattingProjection = nil
             richTextContentData = RichTextContentCodec.encode(attributedText)
         }
+        if note.requiresAtomicPinnedTextBootstrap == true ||
+            lastSnapshot.pinnedThoughts != currentNoteSnapshot().pinnedThoughts { clearTransferUndoHistory() }
         lastSnapshot = currentNoteSnapshot()
         toolbarBridge?.title = title.isEmpty ? "Untitled" : title
         refreshUndoState()
@@ -1849,7 +1911,24 @@ struct NoteEditorView: View {
         }
     }
 
+    private func clearTransferUndoHistory() {
+        // Snapshot and native undo are body-only owners. Neither may reverse
+        // a committed pin/body transfer or recreate its independently synced pins.
+        undoHistory.removeAll()
+        redoHistory.removeAll()
+        activeUndoManager?.removeAllActions()
+        editorSyncBridge.textView?.undoManager?.removeAllActions()
+        canUndo = false
+        canRedo = false
+        refreshUndoState()
+    }
+
     private func restore(_ snapshot: NoteSnapshot) {
+        guard snapshot.pinnedThoughts == currentNoteSnapshot().pinnedThoughts else {
+            clearTransferUndoHistory()
+            lastSnapshot = currentNoteSnapshot()
+            return
+        }
         editorBufferOwner = .restoringHistory
         title = snapshot.title
         content = snapshot.content
@@ -1857,7 +1936,6 @@ struct NoteEditorView: View {
         structuralFormattingProjection =
             snapshot.structuralFormattingProjection
         restoreContentToggleToken += 1
-        restorePinnedThoughts(snapshot.pinnedThoughts)
         lastSnapshot = snapshot
         cancelPendingNoteCommit()
         Task { @MainActor in
@@ -1875,22 +1953,6 @@ struct NoteEditorView: View {
             editorBufferOwner = .idle
             vm.resumePendingConvergencePresentationIfNeeded()
         }
-    }
-
-    private func restorePinnedThoughts(_ snapshots: [PinnedThoughtSnapshot]) {
-        editingPinnedTextDraftText = ""
-        for thought in sortedPinnedThoughts {
-            vm.unpinThought(thought)
-        }
-
-        for snapshot in snapshots.sorted(by: { $0.order < $1.order }) {
-            guard let thought = vm.addPinnedThought(to: note, text: snapshot.text) else { continue }
-            if snapshot.isCollapsed {
-                vm.setPinnedThoughtCollapsed(thought, isCollapsed: true)
-            }
-        }
-        editingPinnedThoughtID = nil
-        focusedPinnedThoughtID = nil
     }
 
     private func performUndo() {
@@ -2008,6 +2070,7 @@ struct NoteEditorView: View {
                 inlineActionButton(systemImage: "pin", identifier: "keyboard-control-pin") {
                     pinSelectionToggleToken += 1
                 }
+                .disabled(!SyncPinnedTextTransferTransportCapability.isEnabled || activePinnedTextTransferID != nil)
 
                 desktopInlineFormattingControls
             }
@@ -2034,6 +2097,7 @@ struct NoteEditorView: View {
             inlineActionButton(systemImage: "pin", identifier: "keyboard-control-pin") {
                 pinSelectionToggleToken += 1
             }
+            .disabled(!SyncPinnedTextTransferTransportCapability.isEnabled || activePinnedTextTransferID != nil)
             inlineActionButton(systemImage: "book", identifier: "keyboard-control-define") {
                 lookupSelectionToggleToken += 1
             }
@@ -2646,6 +2710,8 @@ private struct NoteSnapshot: Equatable {
 }
 
 private struct PinnedThoughtSnapshot: Equatable {
+    let id: UUID
+    let modifiedAt: Date
     let text: String
     let order: Int
     let isCollapsed: Bool
@@ -3142,8 +3208,6 @@ struct SelectableTextView: UIViewRepresentable {
     let selectAllToggleToken: Int
     let pinSelectionToggleToken: Int
     let lookupSelectionToggleToken: Int
-    let appendUnpinnedThoughtToggleToken: Int
-    let pendingUnpinnedThoughtText: String
     let restoreContentToggleToken: Int
     let boldToggleToken: Int
     let italicToggleToken: Int
@@ -3168,7 +3232,7 @@ struct SelectableTextView: UIViewRepresentable {
     let onFormattingStateChanged: (EditorFormattingState) -> Void
     let onEditingFocusChanged: (Bool) -> Void
     let onEditorScrolled: () -> Void
-    let onPinSelection: (String) -> Bool
+    let onPinSelection: (UITextView, NSRange, NSAttributedString) -> Void
     let onLookupSelection: (String) -> Void
 
     func makeUIView(context: Context) -> UITextView {
@@ -3331,7 +3395,6 @@ struct SelectableTextView: UIViewRepresentable {
             context.coordinator.selectAllToggleToken = selectAllToggleToken
             context.coordinator.pinSelectionToggleToken = pinSelectionToggleToken
             context.coordinator.lookupSelectionToggleToken = lookupSelectionToggleToken
-            context.coordinator.appendUnpinnedThoughtToggleToken = appendUnpinnedThoughtToggleToken
         } else {
             if context.coordinator.captureSelectionToggleToken != captureSelectionToggleToken {
                 context.coordinator.captureSelectionToggleToken = captureSelectionToggleToken
@@ -3379,12 +3442,6 @@ struct SelectableTextView: UIViewRepresentable {
         if context.coordinator.lookupSelectionToggleToken != lookupSelectionToggleToken {
             context.coordinator.lookupSelectionToggleToken = lookupSelectionToggleToken
             context.coordinator.lookupCurrentSelection(in: textView)
-        }
-
-        if context.coordinator.appendUnpinnedThoughtToggleToken != appendUnpinnedThoughtToggleToken {
-            context.coordinator.appendUnpinnedThoughtToggleToken = appendUnpinnedThoughtToggleToken
-            context.coordinator.appendUnpinnedThought(pendingUnpinnedThoughtText, in: textView)
-            context.coordinator.reportUndoManagerChanged(textView.undoManager)
         }
 
         if context.coordinator.boldToggleToken != boldToggleToken {
@@ -3480,7 +3537,7 @@ struct SelectableTextView: UIViewRepresentable {
         var onEditingFocusChanged: (Bool) -> Void
         var onFocusResignationAcknowledged: ((UUID) -> Void)?
         var onEditorScrolled: () -> Void
-        var onPinSelection: (String) -> Bool
+        var onPinSelection: (UITextView, NSRange, NSAttributedString) -> Void
         var onLookupSelection: (String) -> Void
         var defaultTextColor: UIColor = .label
         weak var textView: UITextView?
@@ -3492,7 +3549,6 @@ struct SelectableTextView: UIViewRepresentable {
         var selectAllToggleToken = 0
         var pinSelectionToggleToken = 0
         var lookupSelectionToggleToken = 0
-        var appendUnpinnedThoughtToggleToken = 0
         let synchronizationGenerationOwner = MarkdownPreviewUIKitSyncGenerationOwner()
         private let restoreGenerationOwner = MarkdownPreviewUIKitRestoreGenerationOwner()
         private var pendingRestoreToken: MarkdownPreviewUIKitRestoreToken?
@@ -3532,7 +3588,7 @@ struct SelectableTextView: UIViewRepresentable {
             onFormattingStateChanged: @escaping (EditorFormattingState) -> Void,
             onEditingFocusChanged: @escaping (Bool) -> Void,
             onEditorScrolled: @escaping () -> Void,
-            onPinSelection: @escaping (String) -> Bool,
+            onPinSelection: @escaping (UITextView, NSRange, NSAttributedString) -> Void,
             onLookupSelection: @escaping (String) -> Void
         ) {
             self.formattingController = formattingController
@@ -4273,40 +4329,8 @@ struct SelectableTextView: UIViewRepresentable {
         }
 
         func pinCurrentSelection(in textView: UITextView) {
-            let cursorRange = textView.selectedRange.location != NSNotFound
-                ? textView.selectedRange
-                : lastKnownSelectionRange
-            let fullText = textView.text as NSString
-            guard EditorSelectionRangeResolver.isValidRange(cursorRange, textLength: fullText.length) else {
-                _ = onPinSelection("")
-                return
-            }
-
-            let pinCandidate = ChecklistItemEditor.pinCandidate(in: fullText, selection: cursorRange)
-            guard let pinCandidate else {
-                _ = onPinSelection("")
-                return
-            }
-
-            lastKnownSelectionRange = cursorRange
-            let textToPin = pinCandidate.text
-            let deletionRange = pinCandidate.sourceRange
-            guard onPinSelection(textToPin) else {
-                textView.selectedRange = cursorRange
-                textView.becomeFirstResponder()
-                reportFormattingState(from: textView)
-                return
-            }
-
-            let mutable = NSMutableAttributedString(attributedString: textView.attributedText)
-            mutable.deleteCharacters(in: deletionRange)
-            let caretLocation = EditorSelectionRangeResolver.clampedCaretLocation(
-                deletionRange.location,
-                textLength: mutable.length
-            )
-            applyAttributedText(mutable, in: textView, selectedRange: NSRange(location: caretLocation, length: 0))
-            textView.becomeFirstResponder()
-            reportUndoManagerChanged(textView.undoManager)
+            let selection = textView.selectedRange
+            onPinSelection(textView, selection, NSAttributedString(attributedString: textView.attributedText))
         }
 
         private func selectedPlainText(in textView: UITextView) -> String {
@@ -4326,25 +4350,6 @@ struct SelectableTextView: UIViewRepresentable {
             }
 
             return ""
-        }
-
-        func appendUnpinnedThought(_ thoughtText: String, in textView: UITextView) {
-            let trimmedThought = thoughtText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedThought.isEmpty else { return }
-
-            let mutable = NSMutableAttributedString(attributedString: textView.attributedText)
-            let needsSeparator = mutable.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            let appendedText = needsSeparator ? "\n\n\(trimmedThought)" : trimmedThought
-            let appendRange = NSRange(location: mutable.length, length: appendedText.utf16.count)
-            mutable.append(NSAttributedString(
-                string: appendedText,
-                attributes: defaultTextAttributes(for: textView)
-            ))
-            applyAttributedText(
-                mutable,
-                in: textView,
-                selectedRange: NSRange(location: NSMaxRange(appendRange), length: 0)
-            )
         }
 
         func ensureEditorTypingParagraphStyle(in textView: UITextView) {

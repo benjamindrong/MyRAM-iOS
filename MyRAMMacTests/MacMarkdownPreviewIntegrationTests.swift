@@ -1,4 +1,5 @@
 import AppKit
+import AnchoredSequenceCore
 import Foundation
 import SwiftData
 import SwiftUI
@@ -421,11 +422,24 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
                     pinnedTextEnabled: controller.applicationSyncEnabled,
                     mutatePinnedText: { id, mutation in _ = try controller.mutatePinnedText(noteID: id, mutation) },
                     pinSelection: { id in
-                        guard let selected = state.formattingController.selectedTextForPin(noteID: id) else {
+                        guard let view = state.syncBridge.textView,
+                              let selected = state.formattingController.selectedTextForPin(noteID: id) else {
                             throw CancellationError()
                         }
+                        let range = view.selectedRange()
+                        let body = view.string
                         return {
-                            _ = try controller.mutatePinnedText(noteID: id, .add(selected))
+                            _ = try await controller.commitPinnedTextTransfer(noteID: id, expectedBody: body,
+                                request: .pinSelection(range: range, expectedText: selected),
+                                operationIDReserver: HostedTransferReserver(),
+                                validateEditor: { state.syncBridge.textView === view && view.string == body && view.selectedRange() == range },
+                                didCommit: { committed in
+                                    let rendered = MacNotePersistenceAdapter(context: modelContainer.mainContext)
+                                        .attributedContent(for: committed)
+                                    let display = MacStructuralFormattingAdapter.applyingDefaultBodyFontIfMissing(
+                                        MacEditorTextColorPolicy.normalizedForDisplay(rendered))
+                                    state.syncBridge.publishCommittedTransfer(display, caret: range.location)
+                                })
                             onPinCommitted?()
                         }
                     }, pinHasConflict: { _ in false })
@@ -435,7 +449,16 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
         }
     }
 
-    func testPinnedTextHostedEditorPreservesBodyAndNativeIdentityAcrossPinChanges() throws {
+    private actor HostedTransferReserver: SyncOperationIDReserving {
+        let id = UUID()
+        var counter: UInt64 = 0
+        func reserveOperationID() async throws -> SyncOperationID {
+            counter += 1
+            return .init(deviceID: id, localCounter: counter)
+        }
+    }
+
+    func testPinnedTextHostedEditorMovesSelectionAndPreservesNativeIdentityAcrossMarkerChanges() throws {
         let schema = Schema(MyRAMModelRegistry.models)
         let configuration = ModelConfiguration("MYR226-hosted", schema: schema, isStoredInMemoryOnly: true)
         let container = try ModelContainer(for: schema, configurations: configuration)
@@ -443,7 +466,8 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
         context.autosaveEnabled = false
         let text = "Before 🌱\nsecond line after"
         let note = Note(title: "Original title", content: text)
-        context.insert(note)
+        let prepared = try NoteSequenceStateBootstrapPersistence.prepareInitialState(noteID: note.id, body: text)
+        try NoteSequenceStateFullBodyIntegration.insertNewNote(note, preparedState: prepared, in: context)
         try context.save()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -453,6 +477,7 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
             unsentBatchQueueFileURL: nil, startsNetworking: false, exclusivePeerCaptureMode: false,
             connectedPeersProvider: { [] })
         defer { controller.stopNetworking() }
+        controller.enablePinnedTextTransferRoutingForTesting()
         let state = MacMarkdownPreviewHostState(text: text)
         let menuPinCommitted = expectation(description: "Native context menu committed pin")
         let hosting = NSHostingView(rootView: PinnedTextHostedEditor(
@@ -523,11 +548,11 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
             XCTAssertTrue(state.syncBridge.textView === editor)
             XCTAssertTrue(editor.textStorage === storage)
             XCTAssertTrue(editor.undoManager === undo)
-            XCTAssertEqual(editor.string, text)
-            XCTAssertEqual(editor.selectedRange(), selection)
+            XCTAssertEqual(editor.string, "Before  after")
+            XCTAssertEqual(editor.selectedRange(), NSRange(location: selection.location, length: 0))
             XCTAssertTrue(window.firstResponder === editor)
             XCTAssertEqual(note.title, "Original title")
-            XCTAssertEqual(note.content, text)
+            XCTAssertEqual(note.content, "Before  after")
             XCTAssertEqual(state.recorder.onTextChangedCount, 0)
         }
         let nativeCoordinator = try XCTUnwrap(editor.delegate as? MacTextViewRepresentable.Coordinator)

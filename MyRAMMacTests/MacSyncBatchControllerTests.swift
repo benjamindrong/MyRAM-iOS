@@ -2519,6 +2519,109 @@ final class MacSyncBatchControllerTests: XCTestCase {
         )
     }
 
+    func testMYR226MacFirstTransferRefreshesAlreadyConnectedBootstrap() async throws {
+        let peerDeviceID = UUID().uuidString
+        let fixture = try makeMYR233BootstrapFixture(unsentBatches: [], localBatches: [], peerDeviceID: peerDeviceID)
+        defer {
+            fixture.controller.stopNetworking()
+            try? FileManager.default.removeItem(at: fixture.directory)
+        }
+        let note = try insertMYR226TransferNote(in: fixture.context)
+        let localID = MacSyncDeviceIdentityProvider().currentIdentity().id
+        let owner = MacLegacyOutboundOwner(context: fixture.context,
+            conflictStore: fixture.controller.conflictStore, deviceID: localID.uuidString)
+        let reserver = MYR226MacDispatchReserver(deviceID: localID)
+        fixture.controller.setBootstrapRetryDelayNanosecondsForTesting([60_000_000_000])
+        fixture.controller.enablePinnedTextTransferRoutingForTesting()
+        await fixture.controller.connectPinnedTextTransferPeerForTesting(fixture.peer)
+        let before = try XCTUnwrap(fixture.controller.bootstrapStateForTesting(peerDeviceID: peerDeviceID)?.snapshot)
+        XCTAssertNotNil(before.pinnedTextSchemaVersion)
+        XCTAssertEqual(before.pendingTransferBaselineNoteIDs, [])
+        let original = note.content
+        var published = 0
+        let committed = try await fixture.controller.commitPinnedTextTransfer(noteID: note.id, expectedBody: original,
+            request: .pinSelection(range: NSRange(location: 5, length: 5), expectedText: "same "),
+            operationIDReserver: reserver, validateEditor: { true }, didCommit: { saved in
+                published += 1
+                XCTAssertEqual(saved.content, "same 🌱")
+                XCTAssertEqual(saved.pinnedThoughts.map(\.text), ["same "])
+                XCTAssertFalse(fixture.context.hasChanges)
+            })
+        XCTAssertTrue(committed)
+        XCTAssertEqual(published, 1)
+        fixture.controller.flushPendingBatch()
+        await waitUntil(timeout: .seconds(5)) {
+            fixture.controller.bootstrapStateForTesting(peerDeviceID: peerDeviceID)?
+                .snapshot.pendingTransferBaselineNoteIDs == [note.id]
+        }
+        let after = try XCTUnwrap(fixture.controller.bootstrapStateForTesting(peerDeviceID: peerDeviceID)?.snapshot)
+        XCTAssertNotEqual(after.id, before.id)
+        XCTAssertEqual(after.pendingTransferBaselineNoteIDs, [note.id])
+        let baseline = try XCTUnwrap(after.notes.first { $0.id == note.id })
+        XCTAssertEqual(baseline.body, original)
+        XCTAssertEqual(baseline.pinnedText?.count, 0)
+        let messages = try fixture.sentMessages.values.map { try MultipeerSyncMessageCoding.decodeMessage(from: $0) }
+        let snapshots = try messages.filter { $0.kind == .protectedBootstrapSnapshot }
+            .map { try MultipeerSyncMessageCoding.decodeProtectedBootstrapSnapshot($0.payload) }
+        XCTAssertEqual(snapshots.map(\.id), [before.id, after.id])
+        let deliveries = try messages.filter { $0.kind == .pinnedTextTransfer }
+            .map { try MultipeerSyncMessageCoding.decodePinnedTextTransferPayload($0.payload) }
+        let delivery = try XCTUnwrap(owner.prepareTransferDelivery(noteID: note.id))
+        XCTAssertFalse(deliveries.isEmpty)
+        XCTAssertTrue(deliveries.allSatisfy { $0 == delivery })
+        XCTAssertFalse(messages.contains { $0.kind == .legacySyncEnvelope || $0.kind == .batchSync })
+        // Repeated flushes retain both the new frozen baseline and delivery.
+        fixture.controller.flushPendingBatch()
+        XCTAssertEqual(fixture.controller.bootstrapStateForTesting(peerDeviceID: peerDeviceID)?.snapshotID, after.id)
+        XCTAssertEqual(try owner.prepareTransferDelivery(noteID: note.id), delivery)
+        XCTAssertEqual(try owner.pendingCount(), 1)
+    }
+
+    func testMYR226MacProtectedHistoryCannotReachIncompatiblePeerAfterGroupAck() async throws {
+        let peerDeviceID = UUID().uuidString
+        let fixture = try makeMYR233BootstrapFixture(unsentBatches: [], localBatches: [], peerDeviceID: peerDeviceID)
+        defer {
+            fixture.controller.stopNetworking()
+            try? FileManager.default.removeItem(at: fixture.directory)
+        }
+        let note = try insertMYR226TransferNote(in: fixture.context)
+        let localID = MacSyncDeviceIdentityProvider().currentIdentity().id
+        let owner = MacLegacyOutboundOwner(context: fixture.context,
+            conflictStore: fixture.controller.conflictStore, deviceID: localID.uuidString)
+        let committed = try await owner.captureAndCommitTransfer(noteID: note.id, expectedBody: note.content,
+            request: .pinSelection(range: NSRange(location: 0, length: 5), expectedText: "same "),
+            operationIDReserver: MYR226MacDispatchReserver(deviceID: localID))
+        XCTAssertTrue(committed)
+        let delivery = try XCTUnwrap(owner.prepareTransferDelivery(noteID: note.id))
+        XCTAssertTrue(try owner.acknowledgeTransfer(.init(delivery: delivery)))
+        XCTAssertTrue(try owner.pendingTransferNoteIDs().isEmpty)
+        XCTAssertEqual(try owner.protectedTransferNoteIDs(), [note.id])
+        let pin = try XCTUnwrap(note.pinnedThoughts.first)
+        XCTAssertTrue(try owner.mutate(noteID: note.id, .edit(.init(pin), "edited")))
+        // Simulate a legacy peer after restart, with no current transfer capability.
+        fixture.controller.recordBootstrapCapabilityForTesting(nil, forPeerDeviceID: peerDeviceID)
+        await fixture.controller.resolveBootstrapCapabilityFallbackForTesting(peerID: fixture.peer)
+        let blocked = SyncBatch(id: UUID(), originDeviceID: localID, createdAt: .now,
+            changes: [.noteTitleChanged(.init(noteID: note.id, title: "Protected", modifiedAt: .now))])
+        let unrelated = makeTitleBatch(idSuffix: 226601)
+        try await fixture.controller.acceptLocalBatch(blocked)
+        try await fixture.controller.acceptLocalBatch(unrelated)
+        fixture.controller.flushPendingBatch()
+        let messages = try fixture.sentMessages.values.map { try MultipeerSyncMessageCoding.decodeMessage(from: $0) }
+        XCTAssertFalse(messages.contains { $0.kind == .legacySyncEnvelope || $0.kind == .pinnedTextTransfer })
+        XCTAssertEqual(messages.filter { $0.kind == .batchSync }.count, 1)
+        XCTAssertEqual(Set(fixture.controller.unsentBatchQueueSnapshotForTesting().pendingBatches.map(\.id)), [blocked.id, unrelated.id])
+        XCTAssertEqual(try owner.pendingCount(), 1)
+    }
+
+    private func insertMYR226TransferNote(in context: ModelContext) throws -> Note {
+        let note = Note(title: "Atomic transfer", content: "same same 🌱")
+        let prepared = try NoteSequenceStateBootstrapPersistence.prepareInitialState(noteID: note.id, body: note.content)
+        try NoteSequenceStateFullBodyIntegration.insertNewNote(note, preparedState: prepared, in: context)
+        try context.save()
+        return note
+    }
+
     func testMacCapabilityAnnouncementResolvesPeerAndStartsBootstrapBeforeBatchSync() async throws {
         let peer = MCPeerID(displayName: "remote|announcement-mac")
         var kinds: [MultipeerSyncMessageKind] = []
@@ -4442,6 +4545,16 @@ final class MacSyncBatchControllerTests: XCTestCase {
             for: Schema(MyRAMModelRegistry.models),
             configurations: configuration
         )
+    }
+}
+
+private actor MYR226MacDispatchReserver: SyncOperationIDReserving {
+    let deviceID: UUID
+    private var counter: UInt64 = 100
+    init(deviceID: UUID) { self.deviceID = deviceID }
+    func reserveOperationID() async throws -> SyncOperationID {
+        counter += 1
+        return SyncOperationID(deviceID: deviceID, localCounter: counter)
     }
 }
 

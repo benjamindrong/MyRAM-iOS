@@ -202,6 +202,48 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
         )
     }
 
+    func testPinnedTextTransferCapabilityRequiresExplicitCurrentSessionAndActivation() throws {
+        let peerID = UUID().uuidString
+        let otherID = UUID().uuidString
+        var registry = SyncBatchPeerCapabilityRegistry()
+        func permits(_ peers: [String], enabled: Bool = true) -> Bool {
+            registry.permitsPinnedTextTransfer(forPeerDeviceID: peerID,
+                connectedPeerDeviceIDs: peers, activationEnabled: enabled)
+        }
+        let announcement = SyncPeerBootstrapCapabilityAnnouncement()
+        XCTAssertNil(announcement.pinnedTextTransferSchemaVersion)
+        let oldBytes = Data("{\"version\":1,\"structuralMarkSchemaVersion\":1}".utf8)
+        XCTAssertNil(try JSONDecoder().decode(SyncPeerBootstrapCapabilityAnnouncement.self,
+            from: oldBytes).pinnedTextTransferSchemaVersion)
+        let explicit = SyncPeerBootstrapCapabilityAnnouncement(pinnedTextTransferSchemaVersion: 1)
+        XCTAssertEqual(try JSONDecoder().decode(SyncPeerBootstrapCapabilityAnnouncement.self,
+            from: JSONEncoder().encode(explicit)), explicit)
+        registry.recordDiscoveryValue("1,2", forPeerDeviceID: peerID)
+        registry.recordStructuralMarkDiscoveryValue("1", forPeerDeviceID: peerID)
+        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID)
+        XCTAssertFalse(permits([peerID])) // No current session.
+        registry.bindCurrentSessionV2Support(forPeerDeviceID: peerID)
+        registry.recordBootstrapV1Announcement(forPeerDeviceID: peerID)
+        XCTAssertFalse(permits([peerID])) // A pre-session offer cannot bind.
+        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID)
+        XCTAssertTrue(permits([peerID]))
+        XCTAssertFalse(permits([peerID], enabled: SyncPinnedTextTransferTransportCapability.isEnabled))
+        XCTAssertFalse(permits([peerID, otherID]))
+        XCTAssertFalse(permits([otherID]))
+        registry.recordPinnedTextTransferSchemaVersion(2, forPeerDeviceID: peerID)
+        XCTAssertFalse(permits([peerID]))
+        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID)
+        XCTAssertTrue(permits([peerID]))
+        registry.clearCurrentSessionEvidence(forPeerDeviceID: peerID)
+        registry.bindCurrentSessionV2Support(forPeerDeviceID: peerID)
+        registry.recordBootstrapV1Announcement(forPeerDeviceID: peerID)
+        XCTAssertFalse(permits([peerID])) // Reconnect needs fresh explicit evidence.
+        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID)
+        XCTAssertTrue(permits([peerID]))
+        registry.recordPinnedTextTransferSchemaVersion(nil, forPeerDeviceID: peerID)
+        XCTAssertFalse(permits([peerID]))
+    }
+
     func testStructuralMarkCapabilityRebindsSameStableDeviceWithoutRediscovery() {
         var registry = SyncBatchPeerCapabilityRegistry()
         registry.recordStructuralMarkDiscoveryValue(

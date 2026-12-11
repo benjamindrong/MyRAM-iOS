@@ -14,6 +14,14 @@ enum SyncStructuralMarkTransportCapability {
     static let isEnabled = true
 }
 
+/// This capability requires both complete transfer messages and atomic pinned-text
+/// reconnect snapshots. Body-only bootstrap is not compatible; do not advertise
+/// or dispatch transfers until the bootstrap ownership boundary is implemented.
+enum SyncPinnedTextTransferTransportCapability {
+    static let schemaVersion = 1
+    static let isEnabled = false
+}
+
 struct SyncBatchPeerCapability: Equatable, Sendable {
     let schemas: Set<SyncBatchEnvelopeSchemaVersion>
 
@@ -225,6 +233,7 @@ struct SyncBatchPeerCapabilityRegistry: Sendable {
     private var connectedSessionPeerDeviceIDs: Set<String> = []
     private var currentSessionV2PeerDeviceIDs: Set<String> = []
     private var currentSessionStructuralMarkPeerDeviceIDs: Set<String> = []
+    private var currentSessionPinnedTextTransferPeerDeviceIDs: Set<String> = []
     private var structuralMarkDiscoveryEvidenceByPeerDeviceID:
         [String: StructuralMarkCapabilityEvidence] = [:]
     private var structuralMarkBootstrapEvidenceByPeerDeviceID:
@@ -256,6 +265,34 @@ struct SyncBatchPeerCapabilityRegistry: Sendable {
                 : .explicitlyUnsupported
         guard connectedSessionPeerDeviceIDs.contains(peerDeviceID) else { return }
         recomputeCurrentSessionStructuralMarkSupport(forPeerDeviceID: peerDeviceID)
+    }
+
+    mutating func recordPinnedTextTransferSchemaVersion(
+        _ version: Int?, forPeerDeviceID peerDeviceID: String
+    ) {
+        guard connectedSessionPeerDeviceIDs.contains(peerDeviceID) else { return }
+        if version == SyncPinnedTextTransferTransportCapability.schemaVersion {
+            currentSessionPinnedTextTransferPeerDeviceIDs.insert(peerDeviceID)
+        } else {
+            currentSessionPinnedTextTransferPeerDeviceIDs.remove(peerDeviceID)
+        }
+    }
+
+    /// Neither discovery nor retained evidence from a previous session permits
+    /// this wire family. Reuse the existing single-peer anchored/mark policy.
+    func permitsPinnedTextTransfer(
+        forPeerDeviceID peerDeviceID: String,
+        connectedPeerDeviceIDs: [String],
+        activationEnabled: Bool
+    ) -> Bool {
+        activationEnabled && SyncBatchAnchoredPayloadCapability.isEnabled
+            && SyncStructuralMarkTransportCapability.isEnabled
+            && connectedPeerDeviceIDs == [peerDeviceID]
+            && UUID(uuidString: peerDeviceID) != nil
+            && currentSessionPinnedTextTransferPeerDeviceIDs.contains(peerDeviceID)
+            && hasExplicitCurrentSessionV2Support(forPeerDeviceID: peerDeviceID)
+            && hasExplicitCurrentSessionStructuralMarkSupport(forPeerDeviceID: peerDeviceID)
+            && bootstrapSessionEvidenceByPeerDeviceID[peerDeviceID] == .v1Supported
     }
 
     mutating func recordBootstrapDiscoveryValue(
@@ -332,6 +369,7 @@ struct SyncBatchPeerCapabilityRegistry: Sendable {
         connectedSessionPeerDeviceIDs.remove(peerDeviceID)
         currentSessionV2PeerDeviceIDs.remove(peerDeviceID)
         currentSessionStructuralMarkPeerDeviceIDs.remove(peerDeviceID)
+        currentSessionPinnedTextTransferPeerDeviceIDs.remove(peerDeviceID)
         bootstrapDiscoveryEvidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)
         bootstrapSessionEvidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)
     }
@@ -341,6 +379,7 @@ struct SyncBatchPeerCapabilityRegistry: Sendable {
         connectedSessionPeerDeviceIDs.remove(peerDeviceID)
         currentSessionV2PeerDeviceIDs.remove(peerDeviceID)
         currentSessionStructuralMarkPeerDeviceIDs.remove(peerDeviceID)
+        currentSessionPinnedTextTransferPeerDeviceIDs.remove(peerDeviceID)
         structuralMarkDiscoveryEvidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)
         structuralMarkBootstrapEvidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)
         bootstrapDiscoveryEvidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)

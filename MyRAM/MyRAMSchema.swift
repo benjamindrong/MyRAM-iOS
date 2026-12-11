@@ -31,7 +31,8 @@ enum MyRAMModelRegistry {
         ReconciliationCandidateRecord.self,
         ReconciliationCompletionEvidenceRecord.self,
         NoteSequenceStateRecord.self,
-        MacLegacyOutboundJournalRecord.self
+        MacLegacyOutboundJournalRecord.self,
+        IncorporatedPinnedTextTransfer.self
     ]
 }
 
@@ -46,5 +47,31 @@ final class MacLegacyOutboundJournalRecord {
     init(encodedGroups: Data) {
         self.key = Self.singletonKey
         self.encodedGroups = encodedGroups
+    }
+}
+
+
+/// Permanent duplicate identity and pending marker-baseline obligation for one
+/// atomic transfer. The component incorporation records remain the authority for
+/// convergence history and post-commit work; this receipt binds them together.
+@Model
+final class IncorporatedPinnedTextTransfer {
+    @Attribute(.unique) var transferID: UUID
+    var noteID: UUID
+    var originDeviceID: UUID
+    var identityDigest: String
+    var bodyBatchID: UUID
+    var markBatchID: UUID?
+    var pendingMarkerBaselines: Data?
+
+    init(transferID: UUID, noteID: UUID, originDeviceID: UUID, identityDigest: String,
+         bodyBatchID: UUID, markBatchID: UUID?, pendingMarkerBaselines: Data) {
+        self.transferID = transferID
+        self.noteID = noteID
+        self.originDeviceID = originDeviceID
+        self.identityDigest = identityDigest
+        self.bodyBatchID = bodyBatchID
+        self.markBatchID = markBatchID
+        self.pendingMarkerBaselines = pendingMarkerBaselines
     }
 }

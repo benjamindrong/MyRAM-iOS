@@ -242,9 +242,9 @@ final class MacFormattingController: ObservableObject {
         let range = view.selectedRange()
         guard range.location != NSNotFound, range.location >= 0, range.length > 0,
               range.location <= storage.length, range.length <= storage.length - range.location,
-              let swiftRange = Range(range, in: storage.string) else { return nil }
-        let text = String(storage.string[swiftRange]).trimmingCharacters(in: .whitespacesAndNewlines)
-        return text.isEmpty ? nil : text
+              let swiftRange = SyncBatchAnchoredLocalCapture.exactCharacterRange(range, in: storage.string) else { return nil }
+        let text = String(storage.string[swiftRange])
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
     }
 
     func refreshSelection() {

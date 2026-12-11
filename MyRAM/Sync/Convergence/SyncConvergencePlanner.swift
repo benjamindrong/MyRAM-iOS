@@ -3255,6 +3255,18 @@ struct SyncConvergenceProjectedIncorporationEvidence {
     }
 }
 
+/// Only the executor can mint this proof after staging every constituent plan.
+struct SyncConvergenceStagedPinnedTextTransferToken {
+    let identityDigest: String
+    let transactionID: ObjectIdentifier
+
+    fileprivate init(delivery: SyncConvergencePinnedTextTransferDelivery,
+                     transaction: SwiftDataSyncConvergencePersistenceTransaction) {
+        identityDigest = delivery.identityDigest
+        transactionID = ObjectIdentifier(transaction)
+    }
+}
+
 struct SyncConvergenceIncorporationExecutor {
     func incorporate(
         input: ValidatedSyncConvergenceIncorporationInput,
@@ -3264,26 +3276,12 @@ struct SyncConvergenceIncorporationExecutor {
         let prepared: PreparedIncorporation
         let historyInsertions: HistoryInsertions
         do {
-            let duplicateProbe = try PreparedIncorporation(
-                input: input,
-                committedAt: committedAt,
-                lifecycleIntents: []
-            )
-            if let outcome = try loadAndClassifyDuplicateState(duplicateProbe, transaction: transaction) {
-                return outcome
+            switch try prepareIncorporation(input, transaction: transaction, committedAt: committedAt) {
+            case .duplicate(let outcome): return outcome
+            case .new(let value, let history):
+                prepared = value
+                historyInsertions = history
             }
-            try verifyAuthoritativeState(duplicateProbe, transaction: transaction)
-            let lifecycleIntents = try makeLifecycleIntents(
-                input: input,
-                transaction: transaction,
-                committedAt: committedAt
-            )
-            prepared = try PreparedIncorporation(
-                input: input,
-                committedAt: committedAt,
-                lifecycleIntents: lifecycleIntents
-            )
-            historyInsertions = try verifyHistory(prepared, transaction: transaction)
         } catch let failure as ExecutorFailure {
             return .failedBeforeCommit(failure.transactionFailure)
         } catch let failure as SyncConvergenceTransactionFailure {
@@ -3293,14 +3291,10 @@ struct SyncConvergenceIncorporationExecutor {
         }
 
         do {
-            try applyNoteEffects(prepared, transaction: transaction)
-            try verifyStagedBodyHashes(prepared, transaction: transaction)
-            try persistTitleWinners(prepared, transaction: transaction, committedAt: committedAt)
-            try persistHistory(historyInsertions, transaction: transaction)
-            try persistChildren(prepared, transaction: transaction)
-            try transaction.insertIncorporatedBatch(prepared.root)
+            let result = try stageIncorporation(prepared, history: historyInsertions,
+                                                transaction: transaction, committedAt: committedAt)
             try transaction.save()
-            return .incorporated(prepared.result(cleanupPlan: input.plan.cleanupPlan, presentationPlan: input.plan.presentationPlan))
+            return .incorporated(result)
         } catch let failure as ExecutorFailure {
             transaction.rollback()
             return .failedAndRolledBack(failure.transactionFailure)
@@ -3310,6 +3304,135 @@ struct SyncConvergenceIncorporationExecutor {
         } catch {
             transaction.rollback()
             return .failedAndRolledBack(.swiftDataSave)
+        }
+    }
+
+    private enum Preparation {
+        case duplicate(SyncConvergenceIncorporationOutcome)
+        case new(PreparedIncorporation, HistoryInsertions)
+    }
+
+    private func prepareIncorporation(_ input: ValidatedSyncConvergenceIncorporationInput,
+                                      transaction: SyncConvergencePersistenceTransaction,
+                                      committedAt: Date) throws -> Preparation {
+        let duplicateProbe = try PreparedIncorporation(input: input, committedAt: committedAt, lifecycleIntents: [])
+        if let outcome = try loadAndClassifyDuplicateState(duplicateProbe, transaction: transaction) {
+            return .duplicate(outcome)
+        }
+        try verifyAuthoritativeState(duplicateProbe, transaction: transaction)
+        let lifecycleIntents = try makeLifecycleIntents(input: input, transaction: transaction, committedAt: committedAt)
+        let prepared = try PreparedIncorporation(input: input, committedAt: committedAt, lifecycleIntents: lifecycleIntents)
+        return .new(prepared, try verifyHistory(prepared, transaction: transaction))
+    }
+
+    private func stageIncorporation(_ prepared: PreparedIncorporation, history: HistoryInsertions,
+                                    transaction: SyncConvergencePersistenceTransaction,
+                                    committedAt: Date) throws -> SyncConvergenceIncorporationResult {
+        try applyNoteEffects(prepared, transaction: transaction)
+        try verifyStagedBodyHashes(prepared, transaction: transaction)
+        try persistTitleWinners(prepared, transaction: transaction, committedAt: committedAt)
+        try persistHistory(history, transaction: transaction)
+        try persistChildren(prepared, transaction: transaction)
+        try transaction.insertIncorporatedBatch(prepared.root)
+        return prepared.result(cleanupPlan: prepared.input.plan.cleanupPlan, presentationPlan: prepared.input.plan.presentationPlan)
+    }
+
+    enum PinnedTextTransferOutcome: Equatable {
+        case incorporated([SyncConvergenceIncorporationResult])
+        case alreadyIncorporated
+    }
+
+    /// One commit boundary, reusing the ordinary convergence planner, history
+    /// and incorporation records. The second plan sees the staged body state.
+    /// No component is saved, presented, or acknowledged independently.
+    @MainActor
+    func incorporatePinnedTextTransfer(
+        _ delivery: SyncConvergencePinnedTextTransferDelivery,
+        transaction: SwiftDataSyncConvergencePersistenceTransaction,
+        conflictStore: SyncConflictStore,
+        committedAt: Date,
+        activationEnabled: Bool,
+        planningInput: (SyncBatch) throws -> SyncConvergencePlanningInput,
+        isTextApplicationUnsafe: @escaping (SyncConflictEntityType, UUID, SyncConflictField) -> Bool
+    ) throws -> PinnedTextTransferOutcome {
+        try transaction.requireCleanTransferContext()
+        if try transaction.hasTransferReceipt(matching: delivery) { return .alreadyIncorporated }
+        let noteID = delivery.transfer.noteID
+        guard !conflictStore.hasActiveConflict(entityType: .note, entityID: noteID, field: .noteContent),
+              !isTextApplicationUnsafe(.note, noteID, .noteContent) else {
+            throw SyncConvergencePinnedTextTransferError.unsafeNote
+        }
+        var results: [SyncConvergenceIncorporationResult] = []
+        do {
+            for (index, batch) in delivery.batches.enumerated() {
+                let input = try planningInput(batch)
+                guard try SyncConvergenceCanonicalBatchDigest.digest(for: input.incomingBatch,
+                    formatVersion: SyncConvergenceCanonicalBatchDigest.supportedFormatVersion) ==
+                    SyncConvergenceCanonicalBatchDigest.digest(for: batch,
+                    formatVersion: SyncConvergenceCanonicalBatchDigest.supportedFormatVersion) else {
+                    throw SyncConvergencePinnedTextTransferError.invalidIdentity
+                }
+                let outcome = SyncConvergencePlanner().planCore(input: input, activationEnabled: activationEnabled)
+                guard case .planned(let plan) = outcome else {
+                    throw SyncConvergencePinnedTextTransferError.componentNotReady(outcome)
+                }
+                if index == 0 { try verifyTransferBodyDestination(delivery, plan: plan) }
+                guard case .new(let prepared, let history) = try prepareIncorporation(plan,
+                    transaction: transaction, committedAt: committedAt) else {
+                    throw SyncConvergencePinnedTextTransferError.independentlyIncorporatedComponent
+                }
+                results.append(try stageIncorporation(prepared, history: history,
+                    transaction: transaction, committedAt: committedAt))
+            }
+            try transaction.stageTransferReceipt(delivery,
+                staged: SyncConvergenceStagedPinnedTextTransferToken(delivery: delivery, transaction: transaction),
+                conflictStore: conflictStore,
+                isTextApplicationUnsafe: isTextApplicationUnsafe)
+            try transaction.save()
+            return .incorporated(results)
+        } catch let failure as ExecutorFailure {
+            transaction.rollback()
+            throw failure.transactionFailure
+        } catch {
+            transaction.rollback()
+            throw error
+        }
+    }
+
+    /// The receiver must prove the actual anchored elements moved. Sender text
+    /// evidence and ordinary terminal incorporation alone are insufficient.
+    private func verifyTransferBodyDestination(_ delivery: SyncConvergencePinnedTextTransferDelivery,
+                                               plan: ValidatedSyncConvergenceIncorporationInput) throws {
+        let error = SyncConvergencePinnedTextTransferError.destinationNotEstablished
+        guard plan.plan.affectedNotePlans.count == 1,
+              let effect = plan.plan.affectedNotePlans.first?.bodyEffect,
+              case .anchoredStructural(let body) = effect,
+              body.didChangeApplicationState else { throw error }
+        let final = body.finalState
+        switch delivery.transfer.bodyChanges[0].change {
+        case .noteBodyTextInsertedAnchored(let change):
+            let id = change.payload.operationID
+            guard body.expectedSnapshot.state.runs.allSatisfy({ $0.operationID != id }),
+                  let run = final.runs.first(where: { $0.operationID == id }),
+                  NoteSequenceStateExactText.matches(run.text, change.text),
+                  final.fragments.filter({ $0.operationID == id && $0.visibility == .visible })
+                    .reduce(0, { $0 + $1.utf16Length }) == change.text.utf16.count else { throw error }
+        case .noteBodyTextDeletedAnchored(let change):
+            var targetedText = ""
+            for span in change.payload.deletedElementIDSpans {
+                guard let run = body.expectedSnapshot.state.runs.first(where: { $0.operationID == span.operationID }),
+                      span.startOffset >= 0, span.startOffset <= run.text.utf16.count,
+                      span.utf16Length <= run.text.utf16.count - span.startOffset else { throw error }
+                let end = span.startOffset + span.utf16Length
+                targetedText += (run.text as NSString).substring(with: NSRange(location: span.startOffset, length: span.utf16Length))
+                let tombstoned = final.fragments.filter { $0.operationID == span.operationID && $0.visibility == .tombstone }
+                    .reduce(0) { count, fragment in
+                        count + max(0, min(end, fragment.startOffset + fragment.utf16Length) - max(span.startOffset, fragment.startOffset))
+                    }
+                guard tombstoned == span.utf16Length else { throw error }
+            }
+            guard let expected = change.expectedText, NoteSequenceStateExactText.matches(targetedText, expected) else { throw error }
+        default: throw error
         }
     }
 

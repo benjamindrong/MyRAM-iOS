@@ -79,14 +79,24 @@ struct MyRAMPinnedThoughtSyncPayload: Codable, Equatable {
     let baseText: String?
 
     init(thought: PinnedThought, isDeleted: Bool = false, baseText: String? = nil) {
+        self.init(id: thought.id, noteID: thought.note?.id, text: thought.text,
+                  order: thought.order, isCollapsed: thought.isCollapsed,
+                  createdAt: thought.createdAt, modifiedAt: thought.modifiedAt,
+                  isDeleted: isDeleted, baseText: baseText)
+    }
+
+    /// Construct the existing wire payload from proposed values, before
+    /// mutating any registered persistence model.
+    init(id: UUID, noteID: UUID?, text: String, order: Int, isCollapsed: Bool,
+         createdAt: Date, modifiedAt: Date, isDeleted: Bool, baseText: String?) {
         kind = .pinnedThought
-        id = thought.id
-        noteID = thought.note?.id
-        text = thought.text
-        order = thought.order
-        isCollapsed = thought.isCollapsed
-        createdAt = thought.createdAt
-        modifiedAt = thought.modifiedAt
+        self.id = id
+        self.noteID = noteID
+        self.text = text
+        self.order = order
+        self.isCollapsed = isCollapsed
+        self.createdAt = createdAt
+        self.modifiedAt = modifiedAt
         self.isDeleted = isDeleted
         self.baseText = baseText
     }

@@ -380,6 +380,161 @@ final class SwiftDataSyncConvergencePersistenceTransaction: SyncConvergencePersi
         ))
     }
 
+    // Transfers use a disposable isolated context so a failed SwiftData save
+    // cannot leak staged inverse relationships into a registered editor model.
+    @MainActor
+    func requireCleanTransferContext() throws {
+        guard !context.autosaveEnabled, !context.hasChanges,
+              context !== context.container.mainContext else {
+            throw SyncConvergencePinnedTextTransferError.dirtyOrSharedContext
+        }
+    }
+
+    /// Permanent receipt ownership survives compaction, process restart and
+    /// completion of the individual component's post-commit work.
+    func ownsTransferComponent(batchID: UUID) throws -> Bool {
+        let markBatchID: UUID? = batchID
+        let descriptor = FetchDescriptor<IncorporatedPinnedTextTransfer>(predicate: #Predicate {
+            $0.bodyBatchID == batchID || $0.markBatchID == markBatchID
+        })
+        return try !context.fetch(descriptor).isEmpty
+    }
+
+    func hasTransferReceipt(matching delivery: SyncConvergencePinnedTextTransferDelivery) throws -> Bool {
+        try transferReceipt(matching: delivery) != nil
+    }
+
+    private func transferReceipt(matching delivery: SyncConvergencePinnedTextTransferDelivery) throws -> IncorporatedPinnedTextTransfer? {
+        let id = delivery.id
+        let records = try fetch(IncorporatedPinnedTextTransfer.self, #Predicate { $0.transferID == id })
+        guard records.count <= 1 else { throw SyncConvergencePinnedTextTransferError.contradictoryReceipt }
+        guard let receipt = records.first else { return nil }
+        guard receipt.noteID == delivery.transfer.noteID,
+              receipt.originDeviceID == delivery.originDeviceID,
+              receipt.identityDigest == delivery.identityDigest,
+              receipt.bodyBatchID == delivery.bodyBatchID,
+              receipt.markBatchID == delivery.markBatchID else {
+            throw SyncConvergencePinnedTextTransferError.contradictoryReceipt
+        }
+        // Receipt and all component incorporation identities must exist together.
+        for batch in delivery.batches {
+            let digest = try SyncConvergenceCanonicalBatchDigest.digest(
+                for: batch, formatVersion: SyncConvergenceCanonicalBatchDigest.supportedFormatVersion
+            )
+            let root = try loadIncorporatedBatch(batchID: batch.id)
+            let tombstone = try loadTombstone(batchID: batch.id)
+            guard root != nil || tombstone != nil,
+                  root.map({ $0.canonicalPayloadDigest == digest && $0.originDeviceID == batch.originDeviceID
+                      && $0.canonicalPayloadDigestFormatVersion == SyncConvergenceCanonicalBatchDigest.supportedFormatVersion }) ?? true,
+                  tombstone.map({ $0.canonicalPayloadDigest == digest && $0.originDeviceID == batch.originDeviceID
+                      && $0.canonicalPayloadDigestFormatVersion == SyncConvergenceCanonicalBatchDigest.supportedFormatVersion }) ?? true else {
+                throw SyncConvergencePinnedTextTransferError.contradictoryReceipt
+            }
+        }
+        return receipt
+    }
+
+    @MainActor
+    func stageTransferReceipt(_ delivery: SyncConvergencePinnedTextTransferDelivery,
+                              staged: SyncConvergenceStagedPinnedTextTransferToken,
+                              conflictStore: SyncConflictStore,
+                              isTextApplicationUnsafe: @escaping (SyncConflictEntityType, UUID, SyncConflictField) -> Bool) throws {
+        guard staged.identityDigest == delivery.identityDigest,
+              staged.transactionID == ObjectIdentifier(self),
+              try transferReceipt(matching: delivery) == nil else {
+            throw SyncConvergencePinnedTextTransferError.contradictoryReceipt
+        }
+        let effects = try MyRAMSyncChangeApplier.stagePinnedTextTransferMarkers(
+            delivery.transfer, context: context, conflictStore: conflictStore,
+            isTextApplicationUnsafe: isTextApplicationUnsafe
+        )
+        guard effects.preservedConflicts.isEmpty, effects.removedConflictIDs.isEmpty,
+              effects.removedResolvedConflicts.isEmpty, effects.lifecycleResolutions.isEmpty,
+              effects.remoteBaselines.count == delivery.transfer.markerChanges.count else {
+            throw SyncConvergencePinnedTextTransferError.unsupportedMarkerEffects
+        }
+        let encoded = try JSONEncoder().encode(effects.remoteBaselines)
+        let noteID = delivery.transfer.noteID
+        guard let note = try fetchOne(Note.self, #Predicate { $0.id == noteID }) else {
+            throw SyncConvergencePinnedTextTransferError.unsafeNote
+        }
+        note.requiresAtomicPinnedTextBootstrap = true
+        context.insert(IncorporatedPinnedTextTransfer(
+            transferID: delivery.id, noteID: delivery.transfer.noteID,
+            originDeviceID: delivery.originDeviceID, identityDigest: delivery.identityDigest,
+            bodyBatchID: delivery.bodyBatchID, markBatchID: delivery.markBatchID,
+            pendingMarkerBaselines: encoded
+        ))
+    }
+
+    /// The external baseline store cannot participate in a SwiftData save. Its
+    /// pending work is durably retained until checked materialization succeeds.
+    /// This does not authorize ACK; existing component post-commit gates must
+    /// also complete, and only the whole transfer may be acknowledged.
+    @MainActor
+    func materializeTransferMarkerBaselines(_ delivery: SyncConvergencePinnedTextTransferDelivery,
+                                            conflictStore: SyncConflictStore) throws {
+        try requireCleanTransferContext()
+        guard let receipt = try transferReceipt(matching: delivery) else {
+            throw SyncConvergencePinnedTextTransferError.contradictoryReceipt
+        }
+        guard let encoded = receipt.pendingMarkerBaselines else { return }
+        let baselines = try JSONDecoder().decode([SyncRemoteTextBaseline].self, from: encoded)
+        guard baselines.count == delivery.transfer.markerChanges.count else {
+            throw SyncConvergencePinnedTextTransferError.contradictoryReceipt
+        }
+        var needed: [SyncRemoteTextBaseline] = []
+        for change in delivery.transfer.markerChanges {
+            let payload = try MyRAMSyncPayloadCoding.decodePinnedThought(from: change.payload)
+            let matching = baselines.filter { $0.entityID == payload.id }
+            guard matching.count == 1, let baseline = matching.first,
+                  baseline.entityType == .pinnedThought, baseline.field == .pinnedText,
+                  baseline.modifiedAt == payload.modifiedAt,
+                  baseline.originDeviceID == change.originDeviceID,
+                  baseline.richTextContentData == nil,
+                  NoteSequenceStateExactText.matches(baseline.text, payload.text),
+                  (baseline.isDeleted == true) == payload.isDeleted else {
+                throw SyncConvergencePinnedTextTransferError.contradictoryReceipt
+            }
+            if let current = try conflictStore.remoteBaselineChecked(entityType: .pinnedThought,
+                entityID: payload.id, field: .pinnedText) {
+                if current.modifiedAt > baseline.modifiedAt { continue }
+                if current.modifiedAt == baseline.modifiedAt {
+                    guard current == baseline, NoteSequenceStateExactText.matches(current.text, baseline.text) else {
+                        throw SyncConvergencePinnedTextTransferError.contradictoryReceipt
+                    }
+                    continue
+                }
+            }
+            needed.append(baseline)
+        }
+        if !needed.isEmpty {
+            try conflictStore.commitLegacyIncomingEffectsChecked(.init(remoteBaselines: needed))
+        }
+        receipt.pendingMarkerBaselines = nil
+        do { try save() }
+        catch { rollback(); throw error }
+    }
+
+    /// Receipt visibility is not sufficient: the external marker baseline and
+    /// every existing component post-commit obligation must also be complete.
+    @MainActor
+    func completedTransferAcknowledgement(_ delivery: SyncConvergencePinnedTextTransferDelivery)
+        throws -> SyncConvergencePinnedTextTransferAcknowledgement? {
+        try requireCleanTransferContext()
+        guard let receipt = try transferReceipt(matching: delivery),
+              receipt.pendingMarkerBaselines == nil else { return nil }
+        let store = SwiftDataSyncConvergencePostCommitStore(context: context)
+        for batch in delivery.batches {
+            switch try store.loadPostCommitStatus(forBatchID: batch.id) {
+            case .completed, .tombstone: break
+            case .pending: return nil
+            case .missing: throw SyncConvergencePinnedTextTransferError.contradictoryReceipt
+            }
+        }
+        return .init(delivery: delivery)
+    }
+
     func save() throws {
         try saveContext(context)
     }

@@ -50,6 +50,7 @@ struct MacNoteEditorView: View {
     let pinnedTextEnabled: Bool
     let mutatePinnedText: ((UUID, MacLegacyOutboundOwner.Mutation) async throws -> Void)?
     let pinSelection: ((UUID) throws -> MacPinSelectionAction)?
+    let unpin: ((UUID, MacLegacyOutboundOwner.PinPreimage) async throws -> Void)?
     let pinHasConflict: (UUID) -> Bool
 
     init(
@@ -69,6 +70,7 @@ struct MacNoteEditorView: View {
         pinnedTextEnabled: Bool = false,
         mutatePinnedText: ((UUID, MacLegacyOutboundOwner.Mutation) async throws -> Void)? = nil,
         pinSelection: ((UUID) throws -> MacPinSelectionAction)? = nil,
+        unpin: ((UUID, MacLegacyOutboundOwner.PinPreimage) async throws -> Void)? = nil,
         pinHasConflict: @escaping (UUID) -> Bool = { _ in false }
     ) {
         self.note = note
@@ -86,6 +88,7 @@ struct MacNoteEditorView: View {
         self.pinnedTextEnabled = pinnedTextEnabled
         self.mutatePinnedText = mutatePinnedText
         self.pinSelection = pinSelection
+        self.unpin = unpin
         self.pinHasConflict = pinHasConflict
     }
 
@@ -105,13 +108,15 @@ struct MacNoteEditorView: View {
 
             MacFormattingToolbar(controller: formattingController, enabled: note != nil && markdownEditorMode == .edit)
 
-            if let note, let mutatePinnedText, pinSelection != nil {
+            if let note, let mutatePinnedText {
                 MacPinnedTextSection(
                     note: note,
                     enabled: pinnedTextEnabled && markdownEditorMode == .edit,
                     hasSelection: formattingController.hasPinnableSelection,
                     mutate: mutatePinnedText,
                     pinSelection: beginPinSelection,
+                    transferEnabled: pinSelection != nil,
+                    unpin: unpin,
                     hasConflict: pinHasConflict,
                     isBusy: $pinnedTextBusy,
                     errorMessage: $pinnedTextError,
@@ -256,6 +261,8 @@ struct MacPinnedTextSection: View {
     let hasSelection: Bool
     let mutate: (UUID, MacLegacyOutboundOwner.Mutation) async throws -> Void
     let pinSelection: () -> Void
+    let transferEnabled: Bool
+    let unpin: ((UUID, MacLegacyOutboundOwner.PinPreimage) async throws -> Void)?
     let hasConflict: (UUID) -> Bool
     @Binding var isBusy: Bool
     @Binding var errorMessage: String?
@@ -268,7 +275,9 @@ struct MacPinnedTextSection: View {
 
     init(note: Note, enabled: Bool, hasSelection: Bool,
          mutate: @escaping (UUID, MacLegacyOutboundOwner.Mutation) async throws -> Void,
-         pinSelection: @escaping () -> Void, hasConflict: @escaping (UUID) -> Bool,
+         pinSelection: @escaping () -> Void, transferEnabled: Bool = true,
+         unpin: ((UUID, MacLegacyOutboundOwner.PinPreimage) async throws -> Void)? = nil,
+         hasConflict: @escaping (UUID) -> Bool,
          isBusy: Binding<Bool>, errorMessage: Binding<String?>, draft: Binding<String?>,
          expanded: Binding<Bool>) {
         self.note = note
@@ -276,6 +285,8 @@ struct MacPinnedTextSection: View {
         self.hasSelection = hasSelection
         self.mutate = mutate
         self.pinSelection = pinSelection
+        self.transferEnabled = transferEnabled
+        self.unpin = unpin
         self.hasConflict = hasConflict
         _isBusy = isBusy
         _errorMessage = errorMessage
@@ -305,7 +316,7 @@ struct MacPinnedTextSection: View {
                 .accessibilityIdentifier("mac-pinned-text-disclosure")
                 Spacer()
                 Button("Pin Selection", action: pinSelection)
-                    .disabled(!enabled || !hasSelection || isBusy || draft != nil)
+                    .disabled(!enabled || !transferEnabled || !hasSelection || isBusy || draft != nil)
                     .help("Select text in the note body, then pin it here or from the right-click menu.")
                     .accessibilityIdentifier("mac-pinned-text-pin-selection")
                 Button("Add") {
@@ -409,6 +420,9 @@ struct MacPinnedTextSection: View {
                 Button("Move Down") { run { try await mutate(note.id, .move(preimage, up: false)) } }
                     .disabled(index == count - 1)
                 Divider()
+                if let unpin {
+                    Button("Unpin") { run { try await unpin(note.id, preimage) } }
+                }
                 Button("Delete", role: .destructive) { run { try await mutate(note.id, .remove(preimage)) } }
             } label: {
                 if let icon = palette.menuIcon() {

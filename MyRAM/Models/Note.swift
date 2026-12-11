@@ -12,6 +12,10 @@ final class Note {
     var createdAt: Date
     var modifiedAt: Date
     var deletedAt: Date?
+    // Once body and pinned text have moved atomically, a body-only bootstrap
+    // must never again represent this note (including after delivery dequeue).
+    // Optional for stores written before atomic transfers existed.
+    var requiresAtomicPinnedTextBootstrap: Bool?
     var folder: Folder?
     @Relationship(deleteRule: .cascade, inverse: \NotePhotoAttachment.note)
     var photoAttachments: [NotePhotoAttachment] = []

@@ -155,25 +155,7 @@ struct MyRAMMacRootView: View {
                 onCreateNote: createNote
             )
         } detail: {
-            MacNoteEditorView(
-                note: selectedNote,
-                title: macTitleBinding,
-                attributedText: $attributedText,
-                markdownEditorMode: macModeBinding,
-                syncBridge: editorSyncBridge,
-                formattingController: formattingController,
-                loadError: loadError,
-                saveError: saveError,
-                onTextChanged: scheduleSave,
-                resignFocusToggleToken: macResignFocusToggleToken,
-                noteViewZoom: noteViewZoom,
-                pinnedTextEnabled: syncController.applicationSyncEnabled,
-                mutatePinnedText: performPinnedTextMutation,
-                pinSelection: pinSelectedBodyText,
-                pinHasConflict: { pinID in
-                    syncConflictStore.hasActiveConflict(entityType: .pinnedThought, entityID: pinID, field: .pinnedText)
-                }
-            )
+            selectedNoteEditor
         }
         .navigationSplitViewStyle(.balanced)
         #if DEBUG
@@ -187,6 +169,38 @@ struct MyRAMMacRootView: View {
         .onChange(of: columnVisibility) { _, newValue in
             handleColumnVisibilityChange(newValue)
         }
+    }
+
+    private var selectedNoteEditor: MacNoteEditorView {
+        let pinSelection: ((UUID) throws -> MacPinSelectionAction)?
+        let unpin: ((UUID, MacLegacyOutboundOwner.PinPreimage) async throws -> Void)?
+        if SyncPinnedTextTransferTransportCapability.isEnabled {
+            pinSelection = { noteID in try self.pinSelectedBodyText(noteID) }
+            unpin = { noteID, pin in try await self.unpinBodyText(noteID, pin) }
+        } else {
+            pinSelection = nil
+            unpin = nil
+        }
+        return MacNoteEditorView(
+            note: selectedNote,
+            title: macTitleBinding,
+            attributedText: $attributedText,
+            markdownEditorMode: macModeBinding,
+            syncBridge: editorSyncBridge,
+            formattingController: formattingController,
+            loadError: loadError,
+            saveError: saveError,
+            onTextChanged: scheduleSave,
+            resignFocusToggleToken: macResignFocusToggleToken,
+            noteViewZoom: noteViewZoom,
+            pinnedTextEnabled: syncController.applicationSyncEnabled,
+            mutatePinnedText: performPinnedTextMutation,
+            pinSelection: pinSelection,
+            unpin: unpin,
+            pinHasConflict: { pinID in
+                syncConflictStore.hasActiveConflict(entityType: .pinnedThought, entityID: pinID, field: .pinnedText)
+            }
+        )
     }
 
     #if DEBUG
@@ -654,6 +668,10 @@ struct MyRAMMacRootView: View {
 
         guard outcome == .reloaded else { return false }
         draftTitle = selectedNote?.title ?? ""
+        if selectedNote?.requiresAtomicPinnedTextBootstrap == true,
+           let view = editorSyncBridge.textView {
+            (view.delegate?.undoManager?(for: view) ?? view.undoManager)?.removeAllActions()
+        }
         editorRevision = UUID()
         saveError = nil
         return true
@@ -1024,30 +1042,58 @@ struct MyRAMMacRootView: View {
         guard selectedNoteID == noteID, markdownEditorMode == .edit,
               syncController.applicationSyncEnabled,
               let view = editorSyncBridge.textView,
+              !view.hasMarkedText(),
               let capturedText = formattingController.selectedTextForPin(noteID: noteID) else {
             throw PinnedTextActionError.missingSelection
         }
         let capturedRange = view.selectedRange()
         let capturedRevision = editorRevision
+        let capturedBody = NSAttributedString(attributedString: view.attributedString())
         return {
-            guard selectedNoteID == noteID, editorRevision == capturedRevision,
-                  markdownEditorMode == .edit, editorSyncBridge.textView === view,
-                  view.selectedRange() == capturedRange,
-                  formattingController.selectedTextForPin(noteID: noteID) == capturedText else {
-                throw PinnedTextActionError.staleEditor
-            }
-            guard await flushPendingSave() else { throw PinnedTextActionError.pendingSave }
-            guard selectedNoteID == noteID, editorRevision == capturedRevision, !hasUnsavedChanges,
-                  markdownEditorMode == .edit, editorSyncBridge.textView === view,
-                  view.selectedRange() == capturedRange,
-                  formattingController.selectedTextForPin(noteID: noteID) == capturedText else {
-                throw PinnedTextActionError.staleEditor
-            }
-            do {
-                try syncController.mutatePinnedText(noteID: noteID, .add(capturedText))
-            } catch {
-                throw PinnedTextActionError.mutationRejected
-            }
+            try await performPinnedTextTransfer(noteID: noteID, view: view, body: capturedBody,
+                revision: capturedRevision, request: .pinSelection(range: capturedRange, expectedText: capturedText),
+                selection: capturedRange, caret: capturedRange.location)
+        }
+    }
+
+    private func unpinBodyText(_ noteID: UUID, _ pin: MacLegacyOutboundOwner.PinPreimage) async throws {
+        guard selectedNoteID == noteID, markdownEditorMode == .edit,
+              let view = editorSyncBridge.textView, !view.hasMarkedText() else {
+            throw PinnedTextActionError.staleEditor
+        }
+        try await performPinnedTextTransfer(noteID: noteID, view: view,
+            body: NSAttributedString(attributedString: view.attributedString()), revision: editorRevision,
+            request: .unpin(pin), selection: nil, caret: nil)
+    }
+
+    private func performPinnedTextTransfer(noteID: UUID, view: NSTextView, body: NSAttributedString,
+                                           revision: UUID, request: MacLegacyOutboundOwner.TransferRequest,
+                                           selection: NSRange?, caret: Int?) async throws {
+        func stillOwnsEditor() -> Bool {
+            selectedNoteID == noteID && editorRevision == revision && markdownEditorMode == .edit &&
+                editorSyncBridge.textView === view && !view.hasMarkedText() &&
+                view.attributedString().isEqual(to: body) &&
+                (selection == nil || view.selectedRange() == selection)
+        }
+        guard stillOwnsEditor() else { throw PinnedTextActionError.staleEditor }
+        guard await flushPendingSave() else { throw PinnedTextActionError.pendingSave }
+        guard stillOwnsEditor(), !hasUnsavedChanges else { throw PinnedTextActionError.staleEditor }
+        do {
+            try await syncController.commitPinnedTextTransfer(noteID: noteID, expectedBody: body.string,
+                request: request, validateEditor: { stillOwnsEditor() && !hasUnsavedChanges },
+                didCommit: { committed in
+                    let rendered = MacNotePersistenceAdapter().attributedContent(for: committed)
+                    let display = MacStructuralFormattingAdapter.applyingDefaultBodyFontIfMissing(
+                        MacEditorTextColorPolicy.normalizedForDisplay(rendered))
+                    editorSyncBridge.publishCommittedTransfer(display, caret: caret ?? display.length)
+                    attributedText = display
+                    editorRevision = UUID()
+                    hasUnsavedChanges = false
+                    saveError = nil
+                    formattingController.refreshSelection()
+                })
+        } catch {
+            throw PinnedTextActionError.mutationRejected
         }
     }
 

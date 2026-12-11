@@ -22,6 +22,19 @@ final class UIKitEditorSyncBridge: ObservableObject {
         onMarkedTextEnded?()
     }
 
+    /// Replace the native buffer from an already committed local transfer.
+    /// Suppress ordinary body callbacks and native partial-transfer undo.
+    func publishCommittedTransfer(_ attributedText: NSAttributedString, caret: Int) {
+        guard let textView else { return }
+        let offset = textView.contentOffset
+        isApplyingRemoteSync = true
+        defer { isApplyingRemoteSync = false }
+        textView.textStorage.setAttributedString(attributedText)
+        textView.selectedRange = NSRange(location: min(max(caret, 0), textView.textStorage.length), length: 0)
+        textView.setContentOffset(clampedContentOffset(offset, in: textView), animated: false)
+        textView.undoManager?.removeAllActions()
+    }
+
     func apply(
         _ batch: AppliedEditorMutationBatch,
         selectedNoteID: UUID

@@ -10,6 +10,22 @@ final class MacEditorSyncBridge: ObservableObject {
 #endif
     private(set) var isApplyingRemoteSync = false
 
+    /// A committed local transfer is a complete authoritative replacement, not
+    /// an editable TextKit operation. Never let its storage notification publish
+    /// an ordinary local edit or leave an undo action that restores only the body.
+    func publishCommittedTransfer(_ attributedText: NSAttributedString, caret: Int) {
+        guard let textView, let storage = textView.textStorage else { return }
+        let scrollOrigin = textView.enclosingScrollView?.contentView.bounds.origin
+        isApplyingRemoteSync = true
+        defer { isApplyingRemoteSync = false }
+        storage.setAttributedString(attributedText)
+        textView.setSelectedRange(NSRange(location: min(max(caret, 0), storage.length), length: 0))
+        if let scrollOrigin { textView.enclosingScrollView?.contentView.setBoundsOrigin(scrollOrigin) }
+        let undo = textView.delegate?.undoManager?(for: textView) ?? textView.undoManager
+        undo?.removeAllActions()
+        publishAttributedText?(NSAttributedString(attributedString: attributedText))
+    }
+
     func applyBatch(
         _ actions: [MacSelectedEditorAction],
         selectedNoteID: UUID,

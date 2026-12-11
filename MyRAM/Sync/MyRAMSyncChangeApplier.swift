@@ -111,6 +111,150 @@ final class MyRAMSyncChangeApplier {
         return result
     }
 
+    enum PinnedTextTransferAdmissionError: Error, Equatable {
+        case autosaveEnabled
+        case missingNote
+        case conflictingMarker(UUID)
+        case staleMarker(UUID)
+        case destinationNotEstablished(UUID)
+    }
+
+    /// Stage only the marker side of a validated transfer in the convergence
+    /// transaction's context. The caller owns the body/mark effects, durable
+    /// receipt and these buffered effects in the same transaction. A throw
+    /// requires rollback of that entire transaction; this never saves or ACKs.
+    static func stagePinnedTextTransferMarkers(
+        _ transfer: MyRAMPinnedTextTransfer,
+        context: ModelContext,
+        conflictStore: SyncConflictStore,
+        isTextApplicationUnsafe: @escaping (SyncConflictEntityType, UUID, SyncConflictField) -> Bool = { _, _, _ in false }
+    ) throws -> LegacyIncomingBufferedEffects {
+        guard !context.autosaveEnabled else { throw PinnedTextTransferAdmissionError.autosaveEnabled }
+        let noteID = transfer.noteID
+        let notes = try context.fetch(FetchDescriptor<Note>(predicate: #Predicate { $0.id == noteID }))
+        guard notes.count == 1, let note = notes.first, note.deletedAt == nil else {
+            throw PinnedTextTransferAdmissionError.missingNote
+        }
+        let matches = NoteSequenceStateExactText.matches
+        let payloads = try transfer.markerChanges.map {
+            try MyRAMSyncPayloadCoding.decodePinnedThought(from: $0.payload)
+        }
+        func currentPin(_ id: UUID) throws -> PinnedThought? {
+            let pins = try context.fetch(FetchDescriptor<PinnedThought>(predicate: #Predicate { $0.id == id }))
+            guard pins.count <= 1 else { throw PinnedTextTransferAdmissionError.staleMarker(id) }
+            return pins.first
+        }
+        // Preflight the entire group, including every order update, before
+        // staging a deletion. A legacy terminal disposition is not proof that
+        // the text was incorporated at its intended destination.
+        for (index, payload) in payloads.enumerated() {
+            guard !conflictStore.hasActiveConflict(entityType: .pinnedThought, entityID: payload.id, field: .pinnedText),
+                  !isTextApplicationUnsafe(.pinnedThought, payload.id, .pinnedText) else {
+                throw PinnedTextTransferAdmissionError.conflictingMarker(payload.id)
+            }
+            let baseline = try conflictStore.remoteBaselineChecked(entityType: .pinnedThought,
+                entityID: payload.id, field: .pinnedText)
+            let pin = try currentPin(payload.id)
+            if index == 0 && !payload.isDeleted {
+                // A pin transfer creates a fresh marker. Duplicate transfers
+                // must be recognized by the durable incorporation receipt,
+                // not by guessing from a currently matching string.
+                guard pin == nil, baseline == nil else {
+                    throw PinnedTextTransferAdmissionError.staleMarker(payload.id)
+                }
+            } else {
+                guard let pin, pin.note?.id == noteID,
+                      matches(pin.text, payload.text), pin.modifiedAt <= payload.modifiedAt,
+                      baseline?.isDeleted != true,
+                      baseline.map({ $0.modifiedAt <= payload.modifiedAt }) ?? true else {
+                    throw PinnedTextTransferAdmissionError.staleMarker(payload.id)
+                }
+            }
+        }
+        // A deletion renumbers the remaining pins in the legacy applier. Do
+        // not let an incomplete transfer silently mutate an unrepresented row.
+        if payloads[0].isDeleted {
+            let remaining = note.pinnedThoughts.filter { $0.id != payloads[0].id }.sorted {
+                if $0.order != $1.order { return $0.order < $1.order }
+                if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+                return $0.id.uuidString < $1.id.uuidString
+            }
+            for (index, pin) in remaining.enumerated() {
+                let proposed = payloads.dropFirst().first { $0.id == pin.id }
+                guard proposed.map({ $0.order == index }) ?? (pin.order == index) else {
+                    throw PinnedTextTransferAdmissionError.destinationNotEstablished(pin.id)
+                }
+            }
+        }
+        let representedIDs = Set(payloads.map(\.id))
+        var unrepresentedOrders: [UUID: Int] = [:]
+        var seenPinIDs = Set<UUID>()
+        for pin in note.pinnedThoughts {
+            guard seenPinIDs.insert(pin.id).inserted else {
+                throw PinnedTextTransferAdmissionError.staleMarker(pin.id)
+            }
+            if !representedIDs.contains(pin.id) { unrepresentedOrders[pin.id] = pin.order }
+        }
+        let buffered = BufferedSyncConflictStore(base: conflictStore)
+        let applier = MyRAMSyncChangeApplier(context: context, conflictStore: buffered,
+            isTextApplicationUnsafe: isTextApplicationUnsafe)
+        let result = applier.apply(transfer.markerChanges, activeNoteID: nil, currentNoteID: nil, currentFolderID: nil)
+        guard result.outcomes.count == payloads.count,
+              Set(result.outcomes.map(\.changeID)) == Set(transfer.markerChanges.map(\.id)),
+              result.preservedConflicts.isEmpty,
+              buffered.effects.preservedConflicts.isEmpty else {
+            throw PinnedTextTransferAdmissionError.destinationNotEstablished(payloads[0].id)
+        }
+        for payload in payloads {
+            let pin = try currentPin(payload.id)
+            if payload.isDeleted {
+                guard pin == nil, !note.pinnedThoughts.contains(where: { $0.id == payload.id }) else {
+                    throw PinnedTextTransferAdmissionError.destinationNotEstablished(payload.id)
+                }
+            } else {
+                guard let pin, pin.note?.id == noteID, matches(pin.text, payload.text),
+                      pin.order == payload.order, pin.isCollapsed == payload.isCollapsed,
+                      pin.modifiedAt == payload.modifiedAt,
+                      note.pinnedThoughts.contains(where: { $0.id == payload.id }) else {
+                    throw PinnedTextTransferAdmissionError.destinationNotEstablished(payload.id)
+                }
+            }
+            guard buffered.effects.remoteBaselines.contains(where: {
+                $0.entityType == .pinnedThought && $0.entityID == payload.id && $0.field == .pinnedText
+                    && matches($0.text, payload.text) && $0.modifiedAt == payload.modifiedAt
+                    && ($0.isDeleted == true) == payload.isDeleted
+            }) else { throw PinnedTextTransferAdmissionError.destinationNotEstablished(payload.id) }
+        }
+        for (id, order) in unrepresentedOrders {
+            guard let pin = try currentPin(id), pin.note?.id == noteID, pin.order == order else {
+                throw PinnedTextTransferAdmissionError.destinationNotEstablished(id)
+            }
+        }
+        return buffered.effects
+    }
+
+    private func awaitsTransferMarkerBaselines(_ change: SyncChange) throws -> Bool {
+        var noteIDs = Set<UUID>()
+        switch change.entityType {
+        case .item:
+            let payload = try MyRAMSyncPayloadCoding.decodeNote(from: change.payload)
+            noteIDs.insert(payload.id)
+        case .marker:
+            let payload = try MyRAMSyncPayloadCoding.decodePinnedThought(from: change.payload)
+            if let noteID = payload.noteID { noteIDs.insert(noteID) }
+            if let existingNoteID = fetchPinnedThought(withID: payload.id)?.note?.id { noteIDs.insert(existingNoteID) }
+        default:
+            return false
+        }
+        for noteID in noteIDs {
+            let descriptor = FetchDescriptor<IncorporatedPinnedTextTransfer>(predicate: #Predicate {
+                $0.noteID == noteID
+            })
+            if try context.fetch(descriptor).contains(where: { $0.pendingMarkerBaselines != nil }) { return true }
+        }
+        return false
+    }
+
     private func dependencyDisposition(for change: SyncChange) -> MyRAMSyncChangeDisposition? {
         switch change.entityType {
         case .collection:
@@ -232,8 +376,31 @@ final class MyRAMSyncChangeApplier {
             return (MyRAMSyncApplyResult(), .rejectedInvalidState)
         }
 
+        // A transfer receipt is saved before its external marker baselines.
+        // Ordinary history must not resurrect a removed pin (or otherwise
+        // mutate this note) in that durable, restart-recoverable interval.
+        do {
+            if try awaitsTransferMarkerBaselines(change) {
+                return (MyRAMSyncApplyResult(), .deferredMissingDependency)
+            }
+        } catch {
+            return (MyRAMSyncApplyResult(), .rejectedInvalidState)
+        }
+
         if let dependencyDisposition = dependencyDisposition(for: change) {
             return (MyRAMSyncApplyResult(), dependencyDisposition)
+        }
+
+        // Once a note is protected, only its anchored lane may change the
+        // body. A nonstale legacy full-body snapshot may be retried when the
+        // corresponding anchored state arrives; it cannot rewrite that state
+        // or be acknowledged merely because its timestamp is newer.
+        if change.entityType == .item, change.operation == .upsert,
+           let payload = try? MyRAMSyncPayloadCoding.decodeNote(from: change.payload),
+           let note = fetchNote(withID: payload.id), note.requiresAtomicPinnedTextBootstrap == true,
+           note.modifiedAt <= payload.modifiedAt,
+           !NoteSequenceStateExactText.matches(note.content, payload.content) {
+            return (MyRAMSyncApplyResult(), .deferredMissingDependency)
         }
 
         switch change.entityType {
