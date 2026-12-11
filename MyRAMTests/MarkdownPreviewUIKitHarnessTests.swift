@@ -634,6 +634,16 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         }
         XCTAssertTrue(editor.text.isEmpty)
         XCTAssertTrue(editor.becomeFirstResponder())
+        let overflowID = "keyboard-control-overflow-toggle"
+        let overflow = try await requireElement(overflowID, in: surface)
+        XCTAssertNil(ownedElement("format-bold-toggle", in: surface))
+        XCTAssertTrue(overflow.accessibilityActivate())
+        _ = try await requireElement("keyboard-control-overflow-panel", in: surface)
+        _ = try await requireElement("format-bold-toggle", in: surface)
+        let collapse = try await requireElement(overflowID, in: surface)
+        XCTAssertTrue(collapse.accessibilityActivate())
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(ownedElement("keyboard-control-overflow-panel", in: surface))
         let source = "| Name | Value |\n| :--- | :--- |\n| Synthetic | 42 |"
         editor.insertText(source)
         XCTAssertEqual(editor.text, source)
@@ -657,12 +667,49 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         try await Task.sleep(for: .seconds(1))
         XCTAssertEqual(picker.selectedSegmentIndex, 1)
         XCTAssertFalse(editor.isFirstResponder)
+        for (id, label) in [("0-0", "Name"), ("0-1", "Value"), ("1-0", "Synthetic"), ("1-1", "42")] {
+            let cell = try await requireElement("markdown-preview-table-cell-" + id, in: surface)
+            XCTAssertEqual(cell.accessibilityLabel, label)
+        }
+        XCTAssertNil(ownedElement("markdown-preview-fallback", in: surface))
         picker.selectedSegmentIndex = 0
         picker.sendActions(for: .valueChanged)
         let reopened = try await awaitOwnedView(UITextView.self) {
             $0.window === window && $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable
         }
         XCTAssertEqual(reopened.text, source)
+    }
+
+    private func ownedElement(_ id: String, in surface: UIView) -> NSObject? {
+        var pending: [NSObject] = [surface]
+        var visited = Set<ObjectIdentifier>()
+        while let node = pending.popLast() {
+            guard visited.insert(ObjectIdentifier(node)).inserted else { continue }
+            if let view = node as? UIView {
+                guard !view.isHidden && view.alpha > 0 && view.window === surface.window else { continue }
+                pending.append(contentsOf: view.subviews)
+            }
+            if (node as? UIAccessibilityIdentification)?.accessibilityIdentifier == id { return node }
+            if let explicit = node.accessibilityElements as? [NSObject] {
+                pending.append(contentsOf: explicit)
+            } else {
+                let count = node.accessibilityElementCount()
+                if count > 0 && count != NSNotFound {
+                    for index in 0..<count {
+                        if let child = node.accessibilityElement(at: index) as? NSObject { pending.append(child) }
+                    }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func requireElement(_ id: String, in surface: UIView) async throws -> NSObject {
+        for _ in 0..<30 {
+            if let element = ownedElement(id, in: surface) { return element }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        return try XCTUnwrap(ownedElement(id, in: surface), "Missing visible app element " + id)
     }
 
     private func awaitOwnedView<T: UIView>(_ type: T.Type, where matches: (T) -> Bool) async throws -> T {
