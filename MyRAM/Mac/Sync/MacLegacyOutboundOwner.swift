@@ -24,6 +24,7 @@ final class MacLegacyOutboundOwner {
         let order: Int
         let isCollapsed: Bool
         let modifiedAt: Date
+        let formattingData: Data?
 
         init(_ pin: PinnedThought) {
             id = pin.id
@@ -31,7 +32,11 @@ final class MacLegacyOutboundOwner {
             order = pin.order
             isCollapsed = pin.isCollapsed
             modifiedAt = pin.modifiedAt
+            formattingData = pin.formattingData
         }
+
+        /// The formatting of exactly this preimage's text.
+        var formatting: PinnedTextFormatting? { PinnedTextFormatting.stored(formattingData, boundTo: text) }
     }
 
     enum Mutation {
@@ -191,7 +196,7 @@ final class MacLegacyOutboundOwner {
             guard !conflictStore.hasActiveConflict(entityType: .pinnedThought, entityID: pin.id, field: .pinnedText) else {
                 throw AdmissionError.activeConflict
             }
-            edit = .unpinAppend(text: preimage.text)
+            edit = .unpinAppend(text: preimage.text, formatting: pin.formatting)
         }
         let capture = try await SyncBatchAnchoredLocalCapture.capturePinnedTextBodyEdit(
             noteID: noteID, expectedBody: expectedBody, edit: edit,
@@ -226,7 +231,8 @@ final class MacLegacyOutboundOwner {
             return try mutate(noteID: noteID, .add(capture.transferredText), transfer: capture)
         case .unpin(let pin, let capture):
             guard case .noteBodyTextInsertedAnchored = capture.body.capturedChanges.first?.change,
-                  NoteSequenceStateExactText.matches(pin.text, capture.transferredText) else {
+                  NoteSequenceStateExactText.matches(pin.text, capture.transferredText),
+                  capture.transferredFormatting == pin.formatting else {
                 throw AdmissionError.invalidTransfer
             }
             return try mutate(noteID: noteID, .remove(pin), transfer: capture)
@@ -302,7 +308,7 @@ final class MacLegacyOutboundOwner {
             return pin
         }
 
-        func prepare(_ pin: PinnedThought?, text: String, order: Int,
+        func prepare(_ pin: PinnedThought?, text: String, formatting: PinnedTextFormatting?, order: Int,
                      collapsed: Bool, deleting: Bool = false) throws {
             let id = pin?.id ?? UUID()
             let createdAt = pin?.createdAt ?? .now
@@ -322,7 +328,8 @@ final class MacLegacyOutboundOwner {
             }
             let payload = MyRAMPinnedThoughtSyncPayload(id: id, noteID: noteID, text: text,
                 order: order, isCollapsed: collapsed, createdAt: createdAt, modifiedAt: timestamp,
-                isDeleted: deleting, baseText: predecessorPayload?.text ?? baseline?.text)
+                isDeleted: deleting, baseText: predecessorPayload?.text ?? baseline?.text,
+                formatting: formatting)
             let change = try MyRAMLegacySyncPayloadBuilder.change(entityType: .marker, entityID: id,
                 operation: deleting ? .delete : .upsert, payload: encodePayload(payload),
                 updatedAt: timestamp, originDeviceID: deviceID)
@@ -331,7 +338,7 @@ final class MacLegacyOutboundOwner {
 
         func renumber(_ pins: [PinnedThought]) throws {
             for (index, pin) in pins.enumerated() where pin.order != index {
-                try prepare(pin, text: pin.text, order: index, collapsed: pin.isCollapsed)
+                try prepare(pin, text: pin.text, formatting: pin.formatting, order: index, collapsed: pin.isCollapsed)
             }
         }
 
@@ -343,17 +350,21 @@ final class MacLegacyOutboundOwner {
             guard !pinText.isEmpty else { return false }
             let maxOrder = ordered.map(\.order).max() ?? -1
             guard maxOrder < Int.max else { throw AdmissionError.orderOverflow }
-            try prepare(nil, text: pinText, order: maxOrder + 1, collapsed: false)
+            // A move keeps the formatting of the moved characters; a manual
+            // add is plain text.
+            try prepare(nil, text: pinText, formatting: transfer?.transferredFormatting,
+                        order: maxOrder + 1, collapsed: false)
         case .edit(let preimage, let text):
             let pin = try checkedPin(preimage)
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard pin.text != trimmed else { return false }
-            try prepare(pin, text: trimmed, order: pin.order, collapsed: pin.isCollapsed)
+            // The pinned text editor edits plain text, so edited text is plain.
+            try prepare(pin, text: trimmed, formatting: nil, order: pin.order, collapsed: pin.isCollapsed)
         case .collapse(let preimage, let collapsed):
             let pin = try checkedPin(preimage)
             guard pin.isCollapsed != collapsed else { return false }
             touchFolder = false
-            try prepare(pin, text: pin.text, order: pin.order, collapsed: collapsed)
+            try prepare(pin, text: pin.text, formatting: pin.formatting, order: pin.order, collapsed: collapsed)
         case .move(let preimage, let up):
             let pin = try checkedPin(preimage)
             guard let index = ordered.firstIndex(where: { $0.id == pin.id }) else {
@@ -366,7 +377,8 @@ final class MacLegacyOutboundOwner {
             try renumber(moved)
         case .remove(let preimage):
             let pin = try checkedPin(preimage)
-            try prepare(pin, text: pin.text, order: pin.order, collapsed: pin.isCollapsed, deleting: true)
+            try prepare(pin, text: pin.text, formatting: pin.formatting, order: pin.order,
+                        collapsed: pin.isCollapsed, deleting: true)
             try renumber(ordered.filter { $0.id != pin.id })
         }
         // The original ordering contract allows equal orders. A swap of
@@ -406,7 +418,7 @@ final class MacLegacyOutboundOwner {
                         note.pinnedThoughts.append(pin)
                     }
                 }
-                if pin.text != payload.text { pin.text = payload.text }
+                pin.setText(payload.text, formatting: payload.formatting)
                 if pin.order != payload.order { pin.order = payload.order }
                 if pin.isCollapsed != payload.isCollapsed { pin.isCollapsed = payload.isCollapsed }
                 pin.modifiedAt = payload.modifiedAt
@@ -446,7 +458,8 @@ final class MacLegacyOutboundOwner {
             // the unsaved transaction (including any staged deletion). No second
             // save is allowed on the failure path.
             for (pin, value) in originalPinValues {
-                if pin.text != value.text { pin.text = value.text }
+                pin.setText(value.text, formatting: nil)
+                if pin.formattingData != value.formattingData { pin.formattingData = value.formattingData }
                 if pin.order != value.order { pin.order = value.order }
                 if pin.isCollapsed != value.isCollapsed { pin.isCollapsed = value.isCollapsed }
                 if pin.modifiedAt != value.modifiedAt { pin.modifiedAt = value.modifiedAt }
@@ -624,7 +637,7 @@ final class MacLegacyOutboundOwner {
                       let pins = baselines[noteID]?.pinnedText else { return nil }
                 let projection = SyncPeerBootstrapPinnedText(id: payload.id, text: payload.text,
                     order: payload.order, isCollapsed: payload.isCollapsed,
-                    createdAt: payload.createdAt, modifiedAt: payload.modifiedAt)
+                    createdAt: payload.createdAt, modifiedAt: payload.modifiedAt, formatting: payload.formatting)
                 return pins.contains(projection) ? change.id : nil
             case .item:
                 guard let payload = try? MyRAMSyncPayloadCoding.decodeNote(from: change.payload),
@@ -693,7 +706,7 @@ final class MacLegacyOutboundOwner {
             if change.operation == .delete { return pin == nil ? nil : change.id }
             let projection = SyncPeerBootstrapPinnedText(id: payload.id, text: payload.text,
                 order: payload.order, isCollapsed: payload.isCollapsed,
-                createdAt: payload.createdAt, modifiedAt: payload.modifiedAt)
+                createdAt: payload.createdAt, modifiedAt: payload.modifiedAt, formatting: payload.formatting)
             guard payload.modifiedAt == change.updatedAt, let pin,
                   SyncPeerBootstrapPinnedText(pin) == projection else { return change.id }
             return nil

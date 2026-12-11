@@ -215,7 +215,7 @@ final class MyRAMTests: XCTestCase {
             if !note.pinnedThoughts.contains(where: { $0.id == pin.id }) { note.pinnedThoughts.append(pin) }
             try context.save()
             let oldPin = MacLegacyOutboundOwner.PinPreimage(pin)
-            pin.text = "after"
+            pin.setText("after", formatting: nil)
             try context.save()
             do {
                 _ = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: original,
@@ -391,7 +391,7 @@ final class MyRAMTests: XCTestCase {
         let child = PinnedThought(text: "Retained old text", order: 0, note: note)
         child.modifiedAt = Date(timeIntervalSince1970: 90)
         let retained = MyRAMPinnedThoughtSyncPayload(thought: child)
-        child.text = "Legitimate newer text"
+        child.setText("Legitimate newer text", formatting: nil)
         child.modifiedAt = Date(timeIntervalSince1970: 110)
         context.insert(note); context.insert(child); try context.save()
         let applier = MyRAMSyncChangeApplier(context: context, conflictStore: store)
@@ -6926,7 +6926,7 @@ final class MyRAMTests: XCTestCase {
         let deletePayload = try MyRAMSyncPayloadCoding.encode(
             MyRAMPinnedThoughtSyncPayload(thought: thought, isDeleted: true)
         )
-        thought.text = "Local pinned"
+        thought.setText("Local pinned", formatting: nil)
         thought.modifiedAt = Date(timeIntervalSince1970: 100)
         let applier = MyRAMSyncChangeApplier(context: context, conflictStore: conflictStore)
 

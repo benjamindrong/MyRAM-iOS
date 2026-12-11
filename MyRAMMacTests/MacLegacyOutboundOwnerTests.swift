@@ -293,7 +293,7 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
             XCTAssertTrue(try owner.commitPreparedTransfer(noteID: noteID, .pinSelection(pin)))
             let first = try XCTUnwrap(owner.prepareTransferDelivery(noteID: noteID))
             let sourcePin = try XCTUnwrap(note.pinnedThoughts.first)
-            let unpin = try await captureTransfer(.unpinAppend(text: sourcePin.text), note: note, context: context, reserver: reserver)
+            let unpin = try await captureTransfer(.unpinAppend(text: sourcePin.text, formatting: nil), note: note, context: context, reserver: reserver)
             XCTAssertTrue(try owner.commitPreparedTransfer(noteID: noteID, .unpin(.init(sourcePin), unpin)))
             XCTAssertTrue(note.pinnedThoughts.isEmpty)
             XCTAssertEqual(note.content, unpin.body.finalState.visibleText)
@@ -861,7 +861,7 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
             XCTAssertTrue(try owner.mutate(noteID: note.id, .add("exact predecessor")))
             let first = try XCTUnwrap(owner.prepareDispatch(noteID: note.id).first)
             let pin = try XCTUnwrap(note.pinnedThoughts.first)
-            let capture = try await captureTransfer(.unpinAppend(text: pin.text), note: note, context: context, reserver: reserver)
+            let capture = try await captureTransfer(.unpinAppend(text: pin.text, formatting: nil), note: note, context: context, reserver: reserver)
             XCTAssertTrue(try owner.commitPreparedTransfer(noteID: note.id, .unpin(.init(pin), capture)))
             let snapshot = try owner.buildProtectedBootstrapSnapshot()
             XCTAssertNil(try owner.prepareTransferDelivery(noteID: note.id))
@@ -927,7 +927,7 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
             XCTAssertTrue(initial.outcomes.first?.shouldAcknowledge == true)
             XCTAssertEqual(receiverNote.pinnedThoughts.map(\.id), [sourcePin.id])
             try receiver.mainContext.save()
-            let capture = try await captureTransfer(.unpinAppend(text: sourcePin.text), note: note,
+            let capture = try await captureTransfer(.unpinAppend(text: sourcePin.text, formatting: nil), note: note,
                 context: sender.mainContext, reserver: reserver)
             XCTAssertTrue(try owner.commitPreparedTransfer(noteID: note.id, .unpin(.init(sourcePin), capture)))
             let incoming = try XCTUnwrap(owner.prepareTransferDelivery(noteID: note.id))
@@ -1008,7 +1008,7 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
             let initial = try NoteSequenceStateFullBodyIntegration.loadMutationSnapshot(for: receiverNote, in: receiver.mainContext)
             let sourcePin = try XCTUnwrap(pins(note).first)
             let preimage = MacLegacyOutboundOwner.PinPreimage(sourcePin)
-            let capture = try await captureTransfer(.unpinAppend(text: sourcePin.text), note: note, context: sender.mainContext, reserver: reserver)
+            let capture = try await captureTransfer(.unpinAppend(text: sourcePin.text, formatting: nil), note: note, context: sender.mainContext, reserver: reserver)
             XCTAssertTrue(try owner.commitPreparedTransfer(noteID: note.id, .unpin(preimage, capture)))
             let local = try XCTUnwrap(owner.pendingTransfer(noteID: note.id))
             // A transfer can carry an explicit structural mark operation even
@@ -1078,6 +1078,98 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
             XCTAssertEqual(try final.fetch(FetchDescriptor<IncorporatedSyncBatch>()).count, 2)
             XCTAssertEqual(try final.fetch(FetchDescriptor<IncorporatedPinnedTextTransfer>()).count, 1)
         }
+    }
+
+    func testPinnedTextFormattingSurvivesPinSynchronizationBootstrapAndUnpin() async throws {
+        try await withTransferFixture { sender, conflicts, directory, note, reserver in
+            let context = sender.mainContext
+            let owner = MacLegacyOutboundOwner(context: context, conflictStore: conflicts, deviceID: transferOrigin.uuidString)
+            // Bold the 🌱 (UTF-16 8..<10) inside the text that will move.
+            let plain = try NoteSequenceStateFullBodyIntegration.loadMutationSnapshot(for: note, in: context)
+            let bold = try SyncTextMarkOperation(operationID: await reserver.reserveOperationID(), logicalClock: 1,
+                key: .bold, assignment: .enabled,
+                startAnchor: plain.state.operationAnchor(atVisibleUTF16Offset: 8),
+                endAnchor: plain.state.operationAnchor(atVisibleUTF16Offset: 10))
+            _ = try NoteSequenceStateFullBodyIntegration.stageStructuralFormattingMutation(
+                of: note, expected: plain,
+                finalMarkState: plain.markState.merging(with: SyncTextMarkState(operations: [bold])), in: context)
+            try context.save()
+            let moved = "🌱\ne\u{301}"
+            let expected = try PinnedTextFormatting(text: moved, runs: [
+                .init(startUTF16Offset: 0, utf16Length: 2, assignments: [.init(key: .bold, value: .enabled)])
+            ])
+
+            let pinCapture = try await captureTransfer(.pinSelection(range: NSRange(location: 8, length: 5),
+                expectedText: moved), note: note, context: context, reserver: reserver)
+            XCTAssertTrue(try owner.commitPreparedTransfer(noteID: note.id, .pinSelection(pinCapture)))
+            let pin = try XCTUnwrap(pins(note).first)
+            XCTAssertEqual(pin.formatting, expected)
+
+            // Synchronization: the transfer's pin payload carries the formatting,
+            // and the receiver materializes the pin with it.
+            let pending = try XCTUnwrap(owner.pendingTransfer(noteID: note.id))
+            XCTAssertEqual(try MyRAMSyncPayloadCoding.decodePinnedThought(from: pending.markerChanges[0].payload).formatting,
+                           expected)
+            let (receiver, _, receiverConflicts) = try receiverFixture(directory: directory, source: note, body: plain.body)
+            guard case .incorporated = try incorporateTransfer(try delivery(pending), context: transferContext(receiver),
+                                                               conflicts: receiverConflicts) else {
+                return XCTFail("Expected the formatted transfer to incorporate")
+            }
+            let receivedNote = try XCTUnwrap(transferContext(receiver).fetch(FetchDescriptor<Note>()).first)
+            XCTAssertEqual(pins(receivedNote).map(\.formatting), [expected])
+
+            // Once delivered, bootstrap of a fresh peer carries the same formatting.
+            let outgoing = try XCTUnwrap(owner.prepareTransferDelivery(noteID: note.id))
+            XCTAssertTrue(try owner.acknowledgeTransfer(.init(delivery: outgoing)))
+            let snapshot = try owner.buildProtectedBootstrapSnapshot()
+            let projected = try XCTUnwrap(snapshot.notes.first { $0.id == note.id }?.pinnedText?.first)
+            XCTAssertEqual(projected.formatting, expected)
+
+            // Unpin restores the exact characters with their formatting.
+            let unpinCapture = try await captureTransfer(.unpinAppend(text: pin.text, formatting: pin.formatting),
+                note: note, context: context, reserver: reserver)
+            let plainUnpin = try await captureTransfer(.unpinAppend(text: pin.text, formatting: nil), note: note,
+                                                       context: context, reserver: reserver)
+            XCTAssertThrowsError(try owner.commitPreparedTransfer(noteID: note.id, .unpin(.init(pin), plainUnpin)),
+                                 "Unpin must restore the pin's own formatting")
+            XCTAssertTrue(try owner.commitPreparedTransfer(noteID: note.id, .unpin(.init(pin), unpinCapture)))
+            XCTAssertTrue(note.pinnedThoughts.isEmpty)
+            let restoredBody = note.content
+            XCTAssertTrue(restoredBody.hasSuffix("\n\n" + moved))
+            let start = restoredBody.utf16.count - moved.utf16.count
+            let restored = try NoteSequenceStateFullBodyIntegration.loadMutationSnapshot(for: note, in: context)
+            let spans = try restored.markState.visibleProjection(in: restored.state)
+            for offset in 0..<restoredBody.utf16.count {
+                let span = try XCTUnwrap(spans.first {
+                    $0.startUTF16Offset <= offset && offset < $0.startUTF16Offset + $0.utf16Length
+                })
+                XCTAssertEqual(span.assignments[.bold] ?? .clear, (start..<start + 2).contains(offset) ? .enabled : .clear,
+                               "Bold at \(offset)")
+            }
+        }
+    }
+
+    func testPinnedTextFormattingNeverOutlivesItsText() throws {
+        let pin = PinnedThought(text: "Beta ", order: 0)
+        let formatting = try PinnedTextFormatting(text: "Beta ", runs: [
+            .init(startUTF16Offset: 0, utf16Length: 2, assignments: [.init(key: .bold, value: .enabled)])
+        ])
+        pin.adoptFormatting(formatting)
+        XCTAssertEqual(pin.formatting, formatting)
+        pin.setText("Beta!", formatting: nil)
+        XCTAssertNil(pin.formatting)
+        XCTAssertNil(pin.formattingData)
+        // Returning to the original characters does not resurrect old formatting.
+        pin.setText("Beta ", formatting: nil)
+        XCTAssertNil(pin.formatting)
+        pin.setText("Beta ", formatting: formatting)
+        XCTAssertEqual(pin.formatting, formatting)
+        pin.adoptFormatting(try PinnedTextFormatting(text: "Other", runs: []))
+        XCTAssertNil(pin.formattingData, "Formatting for other text is not kept")
+        let payload = MyRAMPinnedThoughtSyncPayload(id: UUID(), noteID: UUID(), text: "Beta!", order: 0, isCollapsed: false,
+            createdAt: Date(), modifiedAt: Date(), isDeleted: false, baseText: nil, formatting: formatting)
+        XCTAssertThrowsError(try MyRAMSyncPayloadCoding.decodePinnedThought(from: MyRAMSyncPayloadCoding.encode(payload)),
+                             "A payload's formatting must describe its own text")
     }
 
     func testTransferAdmissionRejectsIncompleteOrMixedGroup() async throws {
@@ -1173,19 +1265,19 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
                 if !receiverNote.pinnedThoughts.contains(where: { $0.id == pin.id }) { receiverNote.pinnedThoughts.append(pin) }
             }
             try context.save()
-            let capture = try await captureTransfer(.unpinAppend(text: source.text), note: note, context: sender.mainContext, reserver: reserver)
+            let capture = try await captureTransfer(.unpinAppend(text: source.text, formatting: nil), note: note, context: sender.mainContext, reserver: reserver)
             XCTAssertTrue(try owner.commitPreparedTransfer(noteID: note.id, .unpin(preimage, capture)))
             let transfer = try XCTUnwrap(owner.pendingTransfer(noteID: note.id))
             let remaining = try XCTUnwrap(pins(receiverNote).last)
             let originalText = remaining.text
-            remaining.text = "locally edited remaining"
+            remaining.setText("locally edited remaining", formatting: nil)
             try context.save()
             XCTAssertThrowsError(try MyRAMSyncChangeApplier.stagePinnedTextTransferMarkers(transfer, context: context, conflictStore: receiverConflicts)) { error in
                 XCTAssertEqual(error as? MyRAMSyncChangeApplier.PinnedTextTransferAdmissionError, .staleMarker(remaining.id))
             }
             XCTAssertFalse(context.hasChanges)
             XCTAssertEqual(pins(receiverNote).map(\.text), ["moving", "locally edited remaining"])
-            remaining.text = originalText
+            remaining.setText(originalText, formatting: nil)
             try context.save()
             let effects = try MyRAMSyncChangeApplier.stagePinnedTextTransferMarkers(transfer, context: context, conflictStore: receiverConflicts)
             XCTAssertEqual(pins(receiverNote).map(\.text), ["remaining"])
@@ -1311,7 +1403,7 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
             }
             let preimage = MacLegacyOutboundOwner.PinPreimage(pin)
             let originalBody = note.content
-            let capture = try await captureTransfer(.unpinAppend(text: pinText), note: note, context: context, reserver: reserver)
+            let capture = try await captureTransfer(.unpinAppend(text: pinText, formatting: nil), note: note, context: context, reserver: reserver)
             XCTAssertTrue(try owner.commitPreparedTransfer(noteID: note.id, .unpin(preimage, capture)))
             XCTAssertTrue(note.content.utf16.elementsEqual((originalBody + "\n\n" + pinText).utf16))
             XCTAssertEqual(pins(note).map(\.text), ["second"])
@@ -1350,7 +1442,7 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
             let originalJournal = journal.encodedGroups
             let pinCapture = try await captureTransfer(.pinSelection(range: NSRange(location: 0, length: 6), expectedText: "before"),
                                                        note: note, context: context, reserver: reserver)
-            let unpinCapture = try await captureTransfer(.unpinAppend(text: pin.text), note: note, context: context, reserver: reserver)
+            let unpinCapture = try await captureTransfer(.unpinAppend(text: pin.text, formatting: nil), note: note, context: context, reserver: reserver)
             let mutations: [(MacLegacyOutboundOwner.TransferMutation, SyncBatchPinnedTextBodyCapture, Int)] = [
                 (.pinSelection(pinCapture), pinCapture, 2),
                 (.unpin(.init(pin), unpinCapture), unpinCapture, 0)
@@ -1397,7 +1489,7 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
             XCTAssertTrue(try owner.mutate(noteID: note.id, .add("first")))
             let pin = try XCTUnwrap(pins(note).first)
             let stalePin = MacLegacyOutboundOwner.PinPreimage(pin)
-            let unpin = try await captureTransfer(.unpinAppend(text: pin.text), note: note, context: context, reserver: reserver)
+            let unpin = try await captureTransfer(.unpinAppend(text: pin.text, formatting: nil), note: note, context: context, reserver: reserver)
             XCTAssertTrue(try owner.mutate(noteID: note.id, .edit(.init(pin), "edited")))
             XCTAssertThrowsError(try owner.commitPreparedTransfer(noteID: note.id, .unpin(stalePin, unpin))) {
                 XCTAssertEqual($0 as? MacLegacyOutboundOwner.AdmissionError, .stalePin)
@@ -1405,7 +1497,7 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
             let pinCapture = try await captureTransfer(.pinSelection(range: NSRange(location: 0, length: 6), expectedText: "before"),
                                                        note: note, context: context, reserver: reserver)
             // Commit an unrelated authoritative edit after operation IDs were reserved.
-            let edit = try await captureTransfer(.unpinAppend(text: "later edit"), note: note, context: context, reserver: reserver)
+            let edit = try await captureTransfer(.unpinAppend(text: "later edit", formatting: nil), note: note, context: context, reserver: reserver)
             try NoteSequenceStateFullBodyIntegration.stageSuppliedStateAndStructuralFormattingMutation(
                 of: note, expected: edit.snapshot, newBody: edit.body.finalState.visibleText,
                 finalState: edit.body.finalState, finalMarkState: edit.finalMarkState, in: context
@@ -1675,7 +1767,7 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
             let originalDate = note.modifiedAt
             let originalBody = try NoteSequenceStateFullBodyIntegration.loadMutationSnapshot(for: note, in: context)
             let originalCache = note.richTextContentData
-            let capture = try await captureTransfer(.unpinAppend(text: originalValues[0].text),
+            let capture = try await captureTransfer(.unpinAppend(text: originalValues[0].text, formatting: nil),
                 note: note, context: context, reserver: reserver)
             for action in ["move", "remove", "unpin"] {
                 var encoded = 0

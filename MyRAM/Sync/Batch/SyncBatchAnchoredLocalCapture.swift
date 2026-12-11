@@ -22,11 +22,15 @@ enum SyncBatchAnchoredLocalCaptureError: Error, Equatable {
 /// resulting strings indistinguishable.
 enum SyncBatchPinnedTextBodyEdit: Equatable, Sendable {
     case pinSelection(range: NSRange, expectedText: String)
-    case unpinAppend(text: String)
+    /// Restores the pinned text with the formatting that belongs to it.
+    case unpinAppend(text: String, formatting: PinnedTextFormatting?)
 }
 
 struct SyncBatchPinnedTextBodyCapture: Equatable, Sendable {
     let transferredText: String
+    /// The formatting moved with the text: captured from the body for Pin
+    /// Selection, or the pin's own formatting restored by Unpin.
+    let transferredFormatting: PinnedTextFormatting?
     // Keep the exact original text and mark revisions together with the result.
     // The eventual transfer transaction must stage against this snapshot, not
     // reload a new one after asynchronous ID reservation.
@@ -37,12 +41,14 @@ struct SyncBatchPinnedTextBodyCapture: Equatable, Sendable {
 
     fileprivate init(
         transferredText: String,
+        transferredFormatting: PinnedTextFormatting?,
         snapshot: NoteSequenceStateMutationSnapshot,
         body: SyncBatchAnchoredLocalCaptureResult,
         finalMarkState: SyncTextMarkState,
         markChange: SyncConvergenceCapturedLocalChange?
     ) {
         self.transferredText = transferredText
+        self.transferredFormatting = transferredFormatting
         self.snapshot = snapshot
         self.body = body
         self.finalMarkState = finalMarkState
@@ -104,6 +110,7 @@ enum SyncBatchAnchoredLocalCapture {
         }
         let baseHash = SyncBatchContentHash.sha256Hex(for: expectedBody)
         let sourceText: String
+        let sourceFormatting: PinnedTextFormatting?
         let finalBody: String
         let operation: SyncBatchChange
         switch edit {
@@ -121,17 +128,25 @@ enum SyncBatchAnchoredLocalCapture {
             guard !sourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw SyncBatchAnchoredLocalCaptureError.emptyTransferText
             }
+            // The formatting of the moved characters moves with them.
+            sourceFormatting = try PinnedTextFormatting.capture(
+                from: snapshot.markState.visibleProjection(in: snapshot.state), range: range, text: sourceText
+            )
             finalBody = String(expectedBody[..<swiftRange.lowerBound])
                 + String(expectedBody[swiftRange.upperBound...])
             operation = .noteBodyTextDeleted(.init(
                 noteID: noteID, utf16Offset: range.location, utf16Length: range.length,
                 expectedText: sourceText, modifiedAt: modifiedAt, baseContentHash: baseHash
             ))
-        case .unpinAppend(let text):
+        case .unpinAppend(let text, let formatting):
             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw SyncBatchAnchoredLocalCaptureError.emptyTransferText
             }
+            guard formatting.map({ $0.isBound(to: text) }) ?? true else {
+                throw SyncBatchAnchoredLocalCaptureError.staleTransferSelection
+            }
             sourceText = text
+            sourceFormatting = formatting
             // Retain the established paragraph separator, without trimming any
             // transferred or surrounding characters.
             let needsSeparator = !expectedBody.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -169,7 +184,7 @@ enum SyncBatchAnchoredLocalCapture {
                 )), evidence: nil
             )
         return SyncBatchPinnedTextBodyCapture(
-            transferredText: sourceText, snapshot: snapshot, body: body,
+            transferredText: sourceText, transferredFormatting: sourceFormatting, snapshot: snapshot, body: body,
             finalMarkState: formatting.finalMarkState, markChange: markChange
         )
     }
@@ -225,11 +240,18 @@ enum SyncBatchAnchoredLocalCapture {
                 let after = max(0, end - max(start, deletionEnd))
                 append(length: before + after, assignments: span.assignments)
             }
-        case .unpinAppend:
+        case .unpinAppend(let text, let formatting):
             for span in spans {
                 append(length: span.utf16Length, assignments: span.assignments)
             }
-            append(length: finalBody.utf16.count - snapshot.state.visibleUTF16Count, assignments: clear)
+            // The separator is plain; the restored text keeps its own formatting.
+            append(length: finalBody.utf16.count - snapshot.state.visibleUTF16Count - text.utf16.count,
+                   assignments: clear)
+            if let formatting {
+                for run in formatting.denseRuns() { append(length: run.utf16Length, assignments: run.assignments) }
+            } else {
+                append(length: text.utf16.count, assignments: clear)
+            }
         }
         guard offset == finalBody.utf16.count else {
             throw NoteStructuralFormattingEditPlannerError.projectionCoverageMismatch

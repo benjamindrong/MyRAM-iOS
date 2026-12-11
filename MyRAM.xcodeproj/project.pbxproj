@@ -89,6 +89,8 @@
 		BCA107010000000000000006 /* MacEditorSyncBridgeTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCA107020000000000000006 /* MacEditorSyncBridgeTests.swift */; };
 		BCA109010000000000000001 /* MacNotePersistenceAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCA109020000000000000001 /* MacNotePersistenceAdapter.swift */; };
 		BCA109010000000000000002 /* Note.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCE65D0B2EA5447D00F2D0AA /* Note.swift */; };
+		C22601000000000000000001 /* PinnedTextFormatting.swift in Sources */ = {isa = PBXBuildFile; fileRef = C22602000000000000000001 /* PinnedTextFormatting.swift */; };
+		C22601000000000000000002 /* PinnedTextFormatting.swift in Sources */ = {isa = PBXBuildFile; fileRef = C22602000000000000000001 /* PinnedTextFormatting.swift */; };
 		BCA109010000000000000003 /* Folder.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCE65D212EA6000000F2D0AA /* Folder.swift */; };
 		BCA109010000000000000004 /* PersistenceManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCE65D1B2EA569BD00F2D0AA /* PersistenceManager.swift */; };
 		BCA109010000000000000005 /* MacNotePersistenceAdapterTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCA109020000000000000002 /* MacNotePersistenceAdapterTests.swift */; };
@@ -570,6 +572,7 @@
 		BCB610012FEC610000610061 /* DebugDemoDataGenerator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DebugDemoDataGenerator.swift; sourceTree = "<group>"; };
 		BCCAFE012FEE000000000001 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		BCE65D0B2EA5447D00F2D0AA /* Note.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Note.swift; sourceTree = "<group>"; };
+		C22602000000000000000001 /* PinnedTextFormatting.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PinnedTextFormatting.swift; sourceTree = "<group>"; };
 		BCE65D102EA544FB00F2D0AA /* NotesViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotesViewModel.swift; sourceTree = "<group>"; };
 		BCE65D152EA5457600F2D0AA /* NotesListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotesListView.swift; sourceTree = "<group>"; };
 		BCE65D192EA545B000F2D0AA /* NoteEditorView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NoteEditorView.swift; sourceTree = "<group>"; };
@@ -1125,6 +1128,7 @@
 			children = (
 				BCE65D212EA6000000F2D0AA /* Folder.swift */,
 				BCE65D0B2EA5447D00F2D0AA /* Note.swift */,
+				C22602000000000000000001 /* PinnedTextFormatting.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -1643,6 +1647,7 @@
 				BC9F1BB02EA47D2E0045FD72 /* MyRAMApp.swift in Sources */,
 				BC7009FE2FBF928500F513B4 /* MyRAMSchema.swift in Sources */,
 				BCE65D0C2EA5447D00F2D0AA /* Note.swift in Sources */,
+				C22601000000000000000001 /* PinnedTextFormatting.swift in Sources */,
 				BC24E3052FDF8F94004694D1 /* MyRAMSyncChangeApplier.swift in Sources */,
 				C07100362FF1600000000001 /* MyRAMLegacySyncChangeValidator.swift in Sources */,
 				BC24E30B2FDF8F94004694D1 /* MyRAMSyncConflictService.swift in Sources */,
@@ -1814,6 +1819,7 @@
 				D22701000000000000000006 /* MacStructuralFormattingAdapter.swift in Sources */,
 				BCA164010000000000000003 /* MacEditorTextColorPolicy.swift in Sources */,
 				BCA109010000000000000002 /* Note.swift in Sources */,
+				C22601000000000000000002 /* PinnedTextFormatting.swift in Sources */,
 				BCA109010000000000000003 /* Folder.swift in Sources */,
 				BCA132010000000000000006 /* MyRAMSchema.swift in Sources */,
 				BCA109010000000000000004 /* PersistenceManager.swift in Sources */,

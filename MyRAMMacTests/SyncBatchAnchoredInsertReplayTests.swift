@@ -44,7 +44,7 @@ final class SyncBatchAnchoredInsertReplayTests: XCTestCase {
         XCTAssertTrue(pinned.transferredText.utf16.elementsEqual(selected.utf16))
         XCTAssertEqual(pinned.body.finalState.visibleText, "beforeafter")
         let unpinned = try await SyncBatchAnchoredLocalCapture.capturePinnedTextBodyEdit(
-            noteID: noteID, expectedBody: "beforeafter", edit: .unpinAppend(text: pinned.transferredText),
+            noteID: noteID, expectedBody: "beforeafter", edit: .unpinAppend(text: pinned.transferredText, formatting: nil),
             modifiedAt: modifiedAt, snapshot: snapshot(pinned.body.finalState, marks: pinned.finalMarkState), operationIDReserver: reserver
         )
         XCTAssertTrue(unpinned.body.finalState.visibleText.utf16.elementsEqual(("beforeafter\n\n" + selected).utf16))
@@ -55,7 +55,7 @@ final class SyncBatchAnchoredInsertReplayTests: XCTestCase {
         XCTAssertTrue(change.text.utf16.elementsEqual(("\n\n" + selected).utf16))
         XCTAssertNotEqual(change.payload.operationID, operation(1))
         let empty = try await SyncBatchAnchoredLocalCapture.capturePinnedTextBodyEdit(
-            noteID: noteID, expectedBody: "", edit: .unpinAppend(text: selected),
+            noteID: noteID, expectedBody: "", edit: .unpinAppend(text: selected, formatting: nil),
             modifiedAt: modifiedAt, snapshot: snapshot(.empty), operationIDReserver: reserver
         )
         XCTAssertTrue(empty.body.finalState.visibleText.utf16.elementsEqual(selected.utf16))
@@ -73,7 +73,7 @@ final class SyncBatchAnchoredInsertReplayTests: XCTestCase {
             (.pinSelection(range: NSRange(location: 3, length: 2), expectedText: "é"), .staleTransferSelection),
             (.pinSelection(range: NSRange(location: 0, length: 1), expectedText: "B"), .staleTransferSelection),
             (.pinSelection(range: NSRange(location: 5, length: 1), expectedText: " "), .emptyTransferText),
-            (.unpinAppend(text: "  \n"), .emptyTransferText)
+            (.unpinAppend(text: "  \n", formatting: nil), .emptyTransferText)
         ]
         for (edit, expectedError) in cases {
             do {
@@ -88,7 +88,7 @@ final class SyncBatchAnchoredInsertReplayTests: XCTestCase {
         }
         do {
             _ = try await SyncBatchAnchoredLocalCapture.capturePinnedTextBodyEdit(
-                noteID: noteID, expectedBody: "A🌱é B", edit: .unpinAppend(text: "retained"),
+                noteID: noteID, expectedBody: "A🌱é B", edit: .unpinAppend(text: "retained", formatting: nil),
                 modifiedAt: modifiedAt, snapshot: snapshot(original), operationIDReserver: reserver
             )
             XCTFail("Canonically equivalent but byte-distinct body was accepted")
@@ -98,6 +98,97 @@ final class SyncBatchAnchoredInsertReplayTests: XCTestCase {
         let reservations = await reserver.reservationCount
         XCTAssertEqual(reservations, 0)
         XCTAssertTrue(original.visibleText.utf16.elementsEqual("A🌱e\u{301} B".utf16))
+    }
+
+    func testPinnedTextFormattingMovesWithTheTextThroughPinAndUnpin() async throws {
+        // "Alpha Beta Gamma": bold "Be" inside the moved "Beta ", italic "Gamma" outside.
+        let original = try state(text: "Alpha Beta Gamma")
+        let marks = try SyncTextMarkState(operations: [
+            try SyncTextMarkOperation(
+                operationID: operation(2), logicalClock: 1, key: .bold, assignment: .enabled,
+                startAnchor: original.operationAnchor(atVisibleUTF16Offset: 6),
+                endAnchor: original.operationAnchor(atVisibleUTF16Offset: 8)
+            ),
+            try SyncTextMarkOperation(
+                operationID: operation(3), logicalClock: 1, key: .italic, assignment: .enabled,
+                startAnchor: original.operationAnchor(atVisibleUTF16Offset: 11),
+                endAnchor: original.operationAnchor(atVisibleUTF16Offset: 16)
+            )
+        ])
+        let reserver = TransferOperationReserver(deviceID: deviceID)
+        let pinned = try await SyncBatchAnchoredLocalCapture.capturePinnedTextBodyEdit(
+            noteID: noteID, expectedBody: original.visibleText,
+            edit: .pinSelection(range: NSRange(location: 6, length: 5), expectedText: "Beta "),
+            modifiedAt: modifiedAt, snapshot: snapshot(original, marks: marks), operationIDReserver: reserver
+        )
+        let formatting = try XCTUnwrap(pinned.transferredFormatting)
+        XCTAssertEqual(formatting, try PinnedTextFormatting(text: "Beta ", runs: [
+            .init(startUTF16Offset: 0, utf16Length: 2, assignments: [.init(key: .bold, value: .enabled)])
+        ]))
+        XCTAssertEqual(pinned.body.finalState.visibleText, "Alpha Gamma")
+        // The stored and synchronized form decodes to the same bound value.
+        XCTAssertEqual(try JSONDecoder().decode(PinnedTextFormatting.self, from: JSONEncoder().encode(formatting)),
+                       formatting)
+
+        let unpinned = try await SyncBatchAnchoredLocalCapture.capturePinnedTextBodyEdit(
+            noteID: noteID, expectedBody: "Alpha Gamma", edit: .unpinAppend(text: "Beta ", formatting: formatting),
+            modifiedAt: modifiedAt, snapshot: snapshot(pinned.body.finalState, marks: pinned.finalMarkState),
+            operationIDReserver: reserver
+        )
+        XCTAssertEqual(unpinned.body.finalState.visibleText, "Alpha Gamma\n\nBeta ")
+        XCTAssertEqual(unpinned.transferredFormatting, formatting)
+        let restored = try unpinned.finalMarkState.visibleProjection(in: unpinned.body.finalState)
+        for offset in 0..<18 {
+            let span = try XCTUnwrap(restored.first {
+                $0.startUTF16Offset <= offset && offset < $0.startUTF16Offset + $0.utf16Length
+            })
+            XCTAssertEqual(span.assignments[.bold] ?? .clear, (13..<15).contains(offset) ? .enabled : .clear,
+                           "Bold at \(offset)")
+            XCTAssertEqual(span.assignments[.italic] ?? .clear, (6..<11).contains(offset) ? .enabled : .clear,
+                           "Italic at \(offset)")
+        }
+        let markChange = try XCTUnwrap(unpinned.markChange, "Restoring formatting must be synchronized")
+        guard case .noteStructuralMarksChanged(let change) = markChange.change else {
+            return XCTFail("Expected structural mark change")
+        }
+        XCTAssertEqual(try pinned.finalMarkState.merging(with: SyncTextMarkState(operations: change.operations)),
+                       unpinned.finalMarkState)
+
+        // Formatting authored for other text is never applied to these characters.
+        do {
+            _ = try await SyncBatchAnchoredLocalCapture.capturePinnedTextBodyEdit(
+                noteID: noteID, expectedBody: "Alpha Gamma", edit: .unpinAppend(text: "Beta!", formatting: formatting),
+                modifiedAt: modifiedAt, snapshot: snapshot(pinned.body.finalState, marks: pinned.finalMarkState),
+                operationIDReserver: reserver
+            )
+            XCTFail("Unbound formatting was accepted")
+        } catch {
+            XCTAssertEqual(error as? SyncBatchAnchoredLocalCaptureError, .staleTransferSelection)
+        }
+    }
+
+    func testPinnedTextFormattingRejectsNonCanonicalOrOutOfBoundsRuns() throws {
+        let bold = [PinnedTextFormatting.Assignment(key: .bold, value: .enabled)]
+        let cases: [[PinnedTextFormatting.Run]] = [
+            [.init(startUTF16Offset: 0, utf16Length: 6, assignments: bold)],
+            [.init(startUTF16Offset: 0, utf16Length: 0, assignments: bold)],
+            [.init(startUTF16Offset: 0, utf16Length: 2, assignments: [])],
+            [.init(startUTF16Offset: 0, utf16Length: 2, assignments: bold),
+             .init(startUTF16Offset: 2, utf16Length: 2, assignments: bold)],
+            [.init(startUTF16Offset: 2, utf16Length: 2, assignments: bold),
+             .init(startUTF16Offset: 0, utf16Length: 1, assignments: bold)],
+            [.init(startUTF16Offset: 0, utf16Length: 2, assignments: [.init(key: .bold, value: .clear)])],
+            [.init(startUTF16Offset: 0, utf16Length: 2, assignments: [.init(key: .fontSize, value: .enabled)])],
+            [.init(startUTF16Offset: 0, utf16Length: 2, assignments: [
+                .init(key: .italic, value: .enabled), .init(key: .bold, value: .enabled)])],
+        ]
+        for runs in cases {
+            XCTAssertThrowsError(try PinnedTextFormatting(text: "Beta ", runs: runs), "\(runs)")
+        }
+        let valid = try PinnedTextFormatting(text: "Beta ", runs: [.init(startUTF16Offset: 0, utf16Length: 2, assignments: bold)])
+        XCTAssertTrue(valid.isBound(to: "Beta "))
+        XCTAssertFalse(valid.isBound(to: "Beta"))
+        XCTAssertNil(PinnedTextFormatting.stored(try JSONEncoder().encode(valid), boundTo: "Beta"))
     }
 
     func testPinnedTextCapturePreservesSurvivingOccurrenceMarksAndAppendsPlainText() async throws {
@@ -132,7 +223,7 @@ final class SyncBatchAnchoredInsertReplayTests: XCTestCase {
         }
 
         let unpinned = try await SyncBatchAnchoredLocalCapture.capturePinnedTextBodyEdit(
-            noteID: noteID, expectedBody: "same", edit: .unpinAppend(text: "🌱"),
+            noteID: noteID, expectedBody: "same", edit: .unpinAppend(text: "🌱", formatting: nil),
             modifiedAt: modifiedAt, snapshot: snapshot(pinned.body.finalState, marks: pinned.finalMarkState),
             operationIDReserver: reserver
         )
@@ -176,7 +267,7 @@ final class SyncBatchAnchoredInsertReplayTests: XCTestCase {
         for (snapshot, expected) in invalid {
             do {
                 _ = try await SyncBatchAnchoredLocalCapture.capturePinnedTextBodyEdit(
-                    noteID: noteID, expectedBody: original.visibleText, edit: .unpinAppend(text: "retained"),
+                    noteID: noteID, expectedBody: original.visibleText, edit: .unpinAppend(text: "retained", formatting: nil),
                     modifiedAt: modifiedAt, snapshot: snapshot, operationIDReserver: reserver
                 )
                 XCTFail("Accepted an invalid snapshot")

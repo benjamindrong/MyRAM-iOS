@@ -223,25 +223,30 @@ struct SyncPeerBootstrapPinnedText: Codable, Equatable, Sendable {
     let isCollapsed: Bool
     let createdAt: Date
     let modifiedAt: Date
+    /// Formatting of exactly `text`; absent when the pin is plain.
+    let formatting: PinnedTextFormatting?
 
-    init(id: UUID, text: String, order: Int, isCollapsed: Bool, createdAt: Date, modifiedAt: Date) {
+    init(id: UUID, text: String, order: Int, isCollapsed: Bool, createdAt: Date, modifiedAt: Date,
+         formatting: PinnedTextFormatting?) {
         self.id = id
         self.text = text
         self.order = order
         self.isCollapsed = isCollapsed
         self.createdAt = createdAt
         self.modifiedAt = modifiedAt
+        self.formatting = formatting
     }
 
     init(_ pin: PinnedThought) {
         self.init(id: pin.id, text: pin.text, order: pin.order, isCollapsed: pin.isCollapsed,
-                  createdAt: pin.createdAt, modifiedAt: pin.modifiedAt)
+                  createdAt: pin.createdAt, modifiedAt: pin.modifiedAt, formatting: pin.formatting)
     }
 
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.id == rhs.id && NoteSequenceStateExactText.matches(lhs.text, rhs.text)
             && lhs.order == rhs.order && lhs.isCollapsed == rhs.isCollapsed
             && lhs.createdAt == rhs.createdAt && lhs.modifiedAt == rhs.modifiedAt
+            && lhs.formatting == rhs.formatting
     }
 }
 
@@ -1138,6 +1143,7 @@ enum SyncPeerBootstrapSnapshotPersistence {
                         pin.isCollapsed = projection.isCollapsed
                         pin.createdAt = projection.createdAt
                         pin.modifiedAt = projection.modifiedAt
+                        pin.adoptFormatting(projection.formatting)
                         context.insert(pin)
                         pin.note = note
                         if !note.pinnedThoughts.contains(where: { $0.id == pin.id }) {

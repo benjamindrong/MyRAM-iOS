@@ -358,10 +358,23 @@ struct MyRAMMacRootView: View {
             return selectedNoteID == note.id && note.content == expected && body() == expected
                 && editorSyncBridge.textView?.string == expected && !hasUnsavedChanges
         }
-        // Formatting outside every moved range must survive each remote transfer.
-        func gammaBold() -> Bool {
+        // Formatting outside every moved range must survive each remote
+        // transfer, and formatting inside the moved text must move with it.
+        func gammaBold() -> Bool { bodyWordBold("Gamma") }
+        func betaBold() -> Bool { bodyWordBold("Beta") }
+        func pinBetaBold() -> Bool {
+            guard let pin = note()?.pinnedThoughts.first, let formatting = pin.formatting else { return false }
+            let range = (pin.text as NSString).range(of: "Beta")
+            guard range.location != NSNotFound else { return false }
+            return formatting.runs.contains {
+                $0.startUTF16Offset <= range.location
+                    && range.location + range.length <= $0.startUTF16Offset + $0.utf16Length
+                    && $0.assignments.contains(.init(key: .bold, value: .enabled))
+            }
+        }
+        func bodyWordBold(_ word: String) -> Bool {
             let text = attributedText.string as NSString
-            let range = text.range(of: "Gamma")
+            let range = text.range(of: word)
             guard range.location != NSNotFound else { return false }
             var bold = true
             attributedText.enumerateAttribute(.font, in: range) { value, _, _ in
@@ -388,6 +401,8 @@ struct MyRAMMacRootView: View {
             fields["pins"] = pins().joined(separator: "\u{1F}")
             fields["pin_count"] = String(pins().count)
             fields["gamma_bold"] = String(gammaBold())
+            fields["beta_bold"] = String(betaBold())
+            fields["pin_beta_bold"] = String(pinBetaBold())
             emit(event, fields)
         }
 
@@ -434,7 +449,10 @@ struct MyRAMMacRootView: View {
 
         editor.setSelectedRange((initial as NSString).range(of: "Gamma"))
         formattingController.perform(.bold)
-        try await wait("Mac formatting save") { settled(initial) && gammaBold() }
+        try await wait("Mac Gamma formatting save") { settled(initial) && gammaBold() }
+        editor.setSelectedRange((initial as NSString).range(of: "Beta"))
+        formattingController.perform(.bold)
+        try await wait("Mac Beta formatting save") { settled(initial) && gammaBold() && betaBold() }
         state("mac-bold-saved")
 
         let pinRange = (initial as NSString).range(of: macPin)
@@ -443,16 +461,20 @@ struct MyRAMMacRootView: View {
         let pinAction = try pinSelectedBodyText(fixture.id)
         try await pinAction()
         let afterMacPin = "Alpha Gamma"
-        try await wait("Mac Pin Selection commit") { settled(afterMacPin) && pins() == [macPin] && gammaBold() }
+        try await wait("Mac Pin Selection commit") {
+            settled(afterMacPin) && pins() == [macPin] && gammaBold() && pinBetaBold()
+        }
         state("mac-pinned")
 
         let afterUnpin = afterMacPin + "\n\n" + macPin
-        try await wait("iPhone Unpin convergence") { settled(afterUnpin) && pins().isEmpty && gammaBold() }
+        try await wait("iPhone Unpin convergence") {
+            settled(afterUnpin) && pins().isEmpty && gammaBold() && betaBold()
+        }
         state("iphone-unpin-received")
 
         try await wait("iPhone Pin Selection convergence") {
             guard pins().count == 1, let pin = pins().first, let current = note()?.content else { return false }
-            return settled(current) && removedOnce(afterUnpin, pin, current) && gammaBold()
+            return settled(current) && removedOnce(afterUnpin, pin, current) && gammaBold() && pinBetaBold()
         }
         state("iphone-pin-received")
 

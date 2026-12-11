@@ -629,6 +629,10 @@ final class MyRAMSyncChangeApplier {
         if previousNoteID != destinationNote?.id {
             thought.note?.pinnedThoughts.removeAll { $0.id == thought.id }
         }
+        // Formatting belongs to the exact text it was authored for, so after a
+        // merged text none is adopted. A sender without formatting support
+        // omits it; that is not a request to clear this text's formatting.
+        if let formatting = payload.formatting { thought.adoptFormatting(formatting) }
         thought.order = payload.order
         thought.isCollapsed = payload.isCollapsed
         thought.createdAt = payload.createdAt
@@ -1320,7 +1324,7 @@ final class MyRAMSyncChangeApplier {
 
         case .pinnedText:
             guard let thought = fetchPinnedThought(withID: conflict.entityID) else { return }
-            thought.text = text
+            thought.setText(text, formatting: nil)
             thought.modifiedAt = Date()
             thought.note?.modifiedAt = thought.modifiedAt
             saveResolvedTextBaseline(text, conflict: conflict)
@@ -1415,7 +1419,7 @@ final class MyRAMSyncChangeApplier {
             originDeviceID: originDeviceID
         ) {
         case .apply(let text):
-            thought.text = text
+            thought.setText(text, formatting: nil)
             savePinnedTextBaseline(thoughtID: thought.id, payload: payload, originDeviceID: originDeviceID)
             return false
         case .deferIncoming:

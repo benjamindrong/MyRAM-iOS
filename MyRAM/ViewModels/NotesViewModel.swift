@@ -1530,7 +1530,7 @@ final class NotesViewModel: ObservableObject {
         guard mayMutateNote(thought.note) else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard thought.text != trimmed else { return }
-        thought.text = trimmed
+        thought.setText(trimmed, formatting: nil)
         thought.modifiedAt = .now
         thought.note?.modifiedAt = .now
         thought.note?.folder?.modifiedAt = .now

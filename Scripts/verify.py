@@ -892,6 +892,12 @@ def assert_pin_roundtrip(events: list[dict], token: str) -> str:
     require(by["seed-received"]["body"] == PIN_INITIAL and pin_list(by["seed-received"]) == [], "Seed differs")
     for name in names[2:]:
         require(by[name].get("gamma_bold") == "true", f"Formatting outside the moved text was lost: {name}")
+    # Formatting inside the moved text travels with it: body -> Mac pin ->
+    # iPhone Unpin -> body -> iPhone pin.
+    require(by["mac-bold-saved"].get("beta_bold") == "true", "Mac formatting of the moved text was not saved")
+    require(by["mac-pinned"].get("pin_beta_bold") == "true", "Mac Pin Selection dropped the moved text's formatting")
+    require(by["iphone-unpin-received"].get("beta_bold") == "true", "iPhone Unpin did not restore the moved text's formatting")
+    require(by["iphone-pin-received"].get("pin_beta_bold") == "true", "iPhone Pin Selection dropped the moved text's formatting")
     require(by["mac-bold-saved"]["body"] == PIN_INITIAL and pin_list(by["mac-bold-saved"]) == [], "Bold save changed text")
     require(by["mac-pinned"]["body"] == PIN_AFTER_MAC and pin_list(by["mac-pinned"]) == [PIN_MAC],
             "Mac Pin Selection did not move the exact Unicode selection once")

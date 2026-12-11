@@ -81,7 +81,8 @@ class NativeVerifierTests(unittest.TestCase):
         final = "Alpha Gamma\n\n"
         def event(name, body, pins=()):
             return dict(event=name, title=f"Pin {token}", body=body, pins=sep.join(pins),
-                        pin_count=str(len(pins)), gamma_bold="true")
+                        pin_count=str(len(pins)), gamma_bold="true",
+                        beta_bold=str("Beta" in body).lower(), pin_beta_bold=str(bool(pins)).lower())
         drained = event("drained", final)
         drained["diagnostics"] = "\n".join(["unsent_count=0", "pending_incoming_count=0",
             "pending_local_obligation_count=0", "pending_incoming_transport_count=0",
@@ -100,6 +101,9 @@ class NativeVerifierTests(unittest.TestCase):
             events[:6] + [event("mac-deleted", final, ["x"])] + events[7:],
             events[:2] + [dict(events[2], gamma_bold="false")] + events[3:],
             events[:3] + [dict(events[3], pin_count="2")] + events[4:],
+            events[:3] + [dict(events[3], pin_beta_bold="false")] + events[4:],
+            events[:4] + [dict(events[4], beta_bold="false")] + events[5:],
+            events[:5] + [dict(events[5], pin_beta_bold="false")] + events[6:],
             events[:-1] + [dict(drained, diagnostics=drained["diagnostics"].replace(
                 "legacy_pending_count=0", "legacy_pending_count=1"))],
         )

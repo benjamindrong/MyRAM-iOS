@@ -1620,7 +1620,7 @@ final class MyRAMSyncControllerTests: XCTestCase {
             let id = UUID()
             let payload = MyRAMPinnedThoughtSyncPayload(id: id, noteID: fixture.note.id, text: "unrepresented \(index)",
                 order: index, isCollapsed: false, createdAt: projection.createdAt, modifiedAt: projection.modifiedAt,
-                isDeleted: false, baseText: nil)
+                isDeleted: false, baseText: nil, formatting: nil)
             return try MyRAMLegacySyncPayloadBuilder.change(entityType: .marker, entityID: id, operation: .upsert,
                 payload: MyRAMSyncPayloadCoding.encode(payload), updatedAt: payload.modifiedAt, originDeviceID: predecessor.originDeviceID)
         }
@@ -1708,7 +1708,7 @@ final class MyRAMSyncControllerTests: XCTestCase {
         let removed = try MyRAMSyncPayloadCoding.decodePinnedThought(from: predecessor.payload)
         let id = UUID()
         let unknownPayload = MyRAMPinnedThoughtSyncPayload(id: id, noteID: fixture.note.id, text: "unproven", order: 0,
-            isCollapsed: false, createdAt: removed.createdAt, modifiedAt: removed.modifiedAt, isDeleted: false, baseText: nil)
+            isCollapsed: false, createdAt: removed.createdAt, modifiedAt: removed.modifiedAt, isDeleted: false, baseText: nil, formatting: nil)
         let unknown = try MyRAMLegacySyncPayloadBuilder.change(entityType: .marker, entityID: id, operation: .upsert,
             payload: MyRAMSyncPayloadCoding.encode(unknownPayload), updatedAt: unknownPayload.modifiedAt, originDeviceID: predecessor.originDeviceID)
         let independent = Note(title: "Independent", content: "retained")
