@@ -211,7 +211,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
                 connectedPeerDeviceIDs: peers, activationEnabled: enabled)
         }
         let announcement = SyncPeerBootstrapCapabilityAnnouncement()
-        XCTAssertNil(announcement.pinnedTextTransferSchemaVersion)
+        XCTAssertEqual(announcement.pinnedTextTransferSchemaVersion, SyncPinnedTextTransferTransportCapability.schemaVersion)
         let oldBytes = Data("{\"version\":1,\"structuralMarkSchemaVersion\":1}".utf8)
         XCTAssertNil(try JSONDecoder().decode(SyncPeerBootstrapCapabilityAnnouncement.self,
             from: oldBytes).pinnedTextTransferSchemaVersion)
@@ -227,7 +227,8 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
         XCTAssertFalse(permits([peerID])) // A pre-session offer cannot bind.
         registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID)
         XCTAssertTrue(permits([peerID]))
-        XCTAssertFalse(permits([peerID], enabled: SyncPinnedTextTransferTransportCapability.isEnabled))
+        XCTAssertFalse(permits([peerID], enabled: false))
+        XCTAssertTrue(permits([peerID], enabled: SyncPinnedTextTransferTransportCapability.isEnabled))
         XCTAssertFalse(permits([peerID, otherID]))
         XCTAssertFalse(permits([otherID]))
         registry.recordPinnedTextTransferSchemaVersion(2, forPeerDeviceID: peerID)

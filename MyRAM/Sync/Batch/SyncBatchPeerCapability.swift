@@ -15,11 +15,13 @@ enum SyncStructuralMarkTransportCapability {
 }
 
 /// This capability requires both complete transfer messages and atomic pinned-text
-/// reconnect snapshots. Body-only bootstrap is not compatible; do not advertise
-/// or dispatch transfers until the bootstrap ownership boundary is implemented.
+/// reconnect snapshots. Body-only bootstrap is not compatible: a peer receives a
+/// transfer only after it explicitly advertises this schema in the current session
+/// (see `permitsPinnedTextTransfer`), and protected notes are never exposed to
+/// peers without it.
 enum SyncPinnedTextTransferTransportCapability {
     static let schemaVersion = 1
-    static let isEnabled = false
+    static let isEnabled = true
 }
 
 struct SyncBatchPeerCapability: Equatable, Sendable {

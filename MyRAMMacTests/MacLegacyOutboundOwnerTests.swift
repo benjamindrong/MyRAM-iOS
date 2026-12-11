@@ -552,9 +552,11 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
         }
     }
 
-    func testTransportDisabledRetainsWholeGroupAndRejectsGroupAck() async throws {
+    func testUnverifiedPeerRetainsWholeGroupAndRejectsGroupAck() async throws {
         try await withTransferFixture { sender, conflicts, _, note, reserver in
-            XCTAssertFalse(SyncPinnedTextTransferTransportCapability.isEnabled)
+            // Production activation never infers capability from a connection:
+            // a peer without a current-session announcement receives nothing.
+            XCTAssertTrue(SyncPinnedTextTransferTransportCapability.isEnabled)
             let context = sender.mainContext
             let owner = MacLegacyOutboundOwner(context: context, conflictStore: conflicts,
                 deviceID: transferOrigin.uuidString)
