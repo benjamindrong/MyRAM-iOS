@@ -107,7 +107,7 @@ installed=$(xcrun simctl get_app_container "$device" "$bundle" app)
 identity "$installed" > "$run/manifests/installed-identity.sha256"
 cmp -s "$run/manifests/build-identity.sha256" "$run/manifests/installed-identity.sha256"
 python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=150).returncode)' \
-  xcodebuild test-without-building -xctestrun "$unit_config" -destination "platform=iOS,id=$device" \
+  xcodebuild test-without-building -xctestrun "$unit_config" -destination "platform=iOS Simulator,id=$device" \
   -parallel-testing-enabled NO \
   -only-testing:MyRAMTests/MarkdownPreviewUIKitHarnessTests/testInstalledNotesListCreatesAndOpensNativeEditor \
   -only-testing:MyRAMTests/MarkdownPreviewUIKitHarnessTests/testNativeUndoSurvivesProductionResignationAndBothReconciliationPasses \
