@@ -105,9 +105,23 @@ xcrun simctl install "$device" "$app"
 installed=$(xcrun simctl get_app_container "$device" "$bundle" app)
 identity "$installed" > "$run/manifests/installed-identity.sha256"
 cmp -s "$run/manifests/build-identity.sha256" "$run/manifests/installed-identity.sha256"
-python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=100).returncode)' xcodebuild test-without-building -xctestrun "$unit_config" -destination "platform=iOS Simulator,id=$device" -parallel-testing-enabled NO -only-testing:MyRAMTests/MarkdownPreviewUIKitHarnessTests/testInstalledNotesListCreatesAndOpensNativeEditor -resultBundlePath "$run/raw/test.xcresult" > "$run/raw/test.log" 2>&1
+python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=150).returncode)' \
+  xcodebuild test-without-building -xctestrun "$unit_config" -destination "platform=iOS,id=$device" \
+  -parallel-testing-enabled NO \
+  -only-testing:MyRAMTests/MarkdownPreviewUIKitHarnessTests/testInstalledNotesListCreatesAndOpensNativeEditor \
+  -only-testing:MyRAMTests/MarkdownPreviewUIKitHarnessTests/testNativeUndoSurvivesProductionResignationAndBothReconciliationPasses \
+  -only-testing:MyRAMTests/MarkdownPreviewIntegrationTests \
+  -only-testing:MyRAMTests/MarkdownPreviewParserTests \
+  -resultBundlePath "$run/raw/test.xcresult" > "$run/raw/test.log" 2>&1
 xcrun xcresulttool get test-results summary --path "$run/raw/test.xcresult" > "$run/raw/test-summary.json"
-jq -e '.passedTests == 1 and .failedTests == 0 and .totalTestCount == 1' "$run/raw/test-summary.json"
+jq -e '.result == "Passed" and .passedTests > 1 and .failedTests == 0 and .passedTests == .totalTestCount' "$run/raw/test-summary.json"
+xcrun xcresulttool get test-results tests --path "$run/raw/test.xcresult" > "$run/raw/test-tree.json"
+for selector in testInstalledNotesListCreatesAndOpensNativeEditor \
+  testNativeUndoSurvivesProductionResignationAndBothReconciliationPasses \
+  testModeAfterSelectionChangeDifferentIDResetsToEdit testSearchInteractionPolicyHidesInPreview \
+  testTableProjectsAsOneOrderedStructuredBlockWithInlineSemantics testNestedUnorderedListInsideOrderedListUsesUnorderedStyle; do
+  grep -Fq "$selector" "$run/raw/test-tree.json"
+done
 xcrun xcresulttool export attachments --path "$run/raw/test.xcresult" --output-path "$run/raw/attachments" > "$run/raw/attachment-export.log" 2>&1
 attachments=("$run/raw/attachments/"*.png)
 [[ "${#attachments[@]}" == 2 ]]
