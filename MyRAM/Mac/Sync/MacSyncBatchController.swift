@@ -1774,8 +1774,10 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
                 return
             }
             if protectedWire {
+                // Sequence coverage no longer implies equal pins: only the peer's
+                // exact committed projection proves it holds these marker states.
                 try legacyOutboundOwner.retireCoveredLegacyMarkerHistory(snapshot: state.snapshot,
-                    protectedNoteIDs: protectedCoverage)
+                    protectedNoteIDs: fullLegacyCoverage)
             }
             outstandingBatchDeliveries.release(coveredBatchIDs)
             for batchID in coveredBatchIDs where !unsentBatches.contains(batchID) {

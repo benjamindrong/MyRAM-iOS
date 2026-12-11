@@ -2231,10 +2231,12 @@ final class MyRAMSyncController: NSObject, ObservableObject {
         bootstrapStateByPeerDeviceID[deviceID] = state
         if protectedWire, let owner = pinnedTextOutboundOwner {
             do {
-                try owner.retireCoveredLegacyMarkerHistory(snapshot: state.snapshot, protectedNoteIDs: protectedCoverage)
+                // Sequence coverage no longer implies equal pins: only the peer's
+                // exact committed projection proves it holds these marker states.
+                try owner.retireCoveredLegacyMarkerHistory(snapshot: state.snapshot, protectedNoteIDs: fullLegacyCoverage)
                 let queue = await syncEngine.queueSnapshot()
                 let covered = owner.coveredLegacyChangeIDs(in: queue.pendingChanges, snapshot: state.snapshot,
-                    protectedNoteIDs: protectedCoverage, fullNoteIDs: fullLegacyCoverage)
+                    protectedNoteIDs: fullLegacyCoverage, fullNoteIDs: fullLegacyCoverage)
                 try await retireCoveredLegacyChanges(covered)
             } catch {
                 lastErrorMessage = "Unable to durably retire covered legacy history."

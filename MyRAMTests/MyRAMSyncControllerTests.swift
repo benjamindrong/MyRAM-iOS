@@ -1684,7 +1684,9 @@ final class MyRAMSyncControllerTests: XCTestCase {
         let partial = SyncPeerBootstrapAcknowledgement(snapshotID: snapshot.id, coveredBatchIDs: [], coveredNoteIDs: coverage,
             coveredFormattingNoteIDs: coverage)
         await controller.handleBootstrapAcknowledgementForTesting(partial, from: peer, protectedWire: true)
-        XCTAssertEqual(persistence.loadSnapshotResult().snapshot.pendingChanges, [priorNote, other])
+        // Sequence coverage alone does not prove the peer holds the same pins:
+        // without its exact committed projection no marker history is retired.
+        XCTAssertEqual(persistence.loadSnapshotResult().snapshot.pendingChanges, [priorNote, predecessor, other])
         let complete = SyncPeerBootstrapAcknowledgement(snapshotID: snapshot.id, coveredBatchIDs: [], coveredNoteIDs: coverage,
             coveredFormattingNoteIDs: coverage, coveredLegacyNoteIDs: coverage)
         await controller.handleBootstrapAcknowledgementForTesting(complete, from: peer, protectedWire: true)

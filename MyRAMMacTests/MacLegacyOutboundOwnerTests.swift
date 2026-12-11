@@ -144,6 +144,10 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
     func testAtomicBootstrapPreservesCompletePinnedTextAndRejectsLegacyWire() async throws {
         try await withTransferFixture { sender, conflicts, directory, note, reserver in
             let context = sender.mainContext
+            let unrelated = Note(title: "Unrelated", content: "independent body")
+            try NoteSequenceStateFullBodyIntegration.insertNewNote(unrelated, preparedState:
+                NoteSequenceStateBootstrapPersistence.prepareInitialState(noteID: unrelated.id, body: unrelated.content), in: context)
+            try context.save()
             let legacy = try SyncPeerBootstrapSnapshotPersistence.build(from: context)
             let owner = MacLegacyOutboundOwner(context: context, conflictStore: conflicts, deviceID: transferOrigin.uuidString)
             let capture = try await captureTransfer(.pinSelection(range: NSRange(location: 0, length: 6), expectedText: "before"),
@@ -154,9 +158,11 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
             XCTAssertEqual(try owner.pendingCount(), 0)
             let reopened = try openContainer(directory)
             let reopenedContext = reopened.mainContext
-            XCTAssertThrowsError(try SyncPeerBootstrapSnapshotPersistence.build(from: reopenedContext)) { error in
-                XCTAssertEqual(error as? SyncPeerBootstrapError, .atomicPinnedTextBootstrapRequired(note.id))
-            }
+            // A body-only peer still bootstraps every unrelated note; the
+            // protected note is absent rather than reduced.
+            let bodyOnly = try SyncPeerBootstrapSnapshotPersistence.build(from: reopenedContext)
+            XCTAssertEqual(bodyOnly.notes.map(\.id), [unrelated.id])
+            XCTAssertNil(bodyOnly.pinnedTextSchemaVersion)
             let complete = try SyncPeerBootstrapSnapshotPersistence.build(from: reopenedContext, includePinnedText: true)
             let wirePayload = try JSONEncoder().encode(complete)
             XCTAssertEqual(try JSONDecoder().decode(SyncPeerBootstrapSnapshot.self, from: wirePayload), complete)
@@ -170,7 +176,7 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
             XCTAssertThrowsError(try MultipeerSyncMessageCoding.encode(kind: .bootstrapSnapshot, payload: wirePayload))
             XCTAssertThrowsError(try MultipeerSyncMessageCoding.decodeLegacyBootstrapSnapshot(wirePayload))
             XCTAssertEqual(try MultipeerSyncMessageCoding.decodeLegacyBootstrapSnapshot(JSONEncoder().encode(legacy)), legacy)
-            let projected = try XCTUnwrap(complete.notes.first)
+            let projected = try XCTUnwrap(complete.notes.first { $0.id == note.id })
             XCTAssertEqual(projected.pinnedText?.map(\.text), ["before"])
             XCTAssertEqual(projected.requiresAtomicPinnedTextBootstrap, true)
             XCTAssertEqual(complete.attachingHistoryCoverage(for: outgoing.batches).historyCoverage.count, 0)
@@ -183,7 +189,8 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
             XCTAssertThrowsError(try SyncPeerBootstrapSnapshotPersistence.apply(complete, to: targetContext,
                 structuralConflictStore: targetConflicts, saveContext: {
                     attempts += 1
-                    let staged = try XCTUnwrap(targetContext.fetch(FetchDescriptor<Note>()).first)
+                    let noteID = note.id
+                    let staged = try XCTUnwrap(targetContext.fetch(FetchDescriptor<Note>(predicate: #Predicate { $0.id == noteID })).first)
                     XCTAssertEqual(staged.content, projected.body)
                     XCTAssertEqual(staged.pinnedThoughts.map(\.text), ["before"])
                     XCTAssertEqual(staged.requiresAtomicPinnedTextBootstrap, true)
@@ -198,10 +205,10 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
             XCTAssertTrue(try fresh.fetch(FetchDescriptor<Note>()).isEmpty)
             XCTAssertTrue(try fresh.fetch(FetchDescriptor<PinnedThought>()).isEmpty)
             let result = try SyncPeerBootstrapSnapshotPersistence.apply(complete, to: fresh, structuralConflictStore: targetConflicts)
-            XCTAssertEqual(result.coveredNoteIDs, [note.id])
+            XCTAssertEqual(result.coveredNoteIDs, [note.id, unrelated.id])
             XCTAssertTrue(result.coveredBatchIDs.isEmpty)
             let restarted = try openContainer(targetURL)
-            let durable = try XCTUnwrap(restarted.mainContext.fetch(FetchDescriptor<Note>()).first)
+            let durable = try XCTUnwrap(restarted.mainContext.fetch(FetchDescriptor<Note>(predicate: #Predicate { $0.title == "Transfer" })).first)
             XCTAssertEqual(durable.content, capture.body.finalState.visibleText)
             XCTAssertEqual(durable.requiresAtomicPinnedTextBootstrap, true)
             XCTAssertEqual(durable.pinnedThoughts.map(SyncPeerBootstrapPinnedText.init), projected.pinnedText)
@@ -209,16 +216,22 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
                            capture.body.finalState)
             _ = try SyncPeerBootstrapSnapshotPersistence.apply(complete, to: restarted.mainContext, structuralConflictStore: targetConflicts)
             XCTAssertEqual(try restarted.mainContext.fetch(FetchDescriptor<PinnedThought>()).count, 1)
-            XCTAssertThrowsError(try SyncPeerBootstrapSnapshotPersistence.apply(legacy, to: restarted.mainContext,
-                structuralConflictStore: targetConflicts)) { error in
-                XCTAssertEqual(error as? SyncPeerBootstrapError, .atomicPinnedTextBootstrapRequired(note.id))
-            }
+            // A body-only snapshot isolates only the protected note.
+            let isolated = try SyncPeerBootstrapSnapshotPersistence.apply(legacy, to: restarted.mainContext,
+                structuralConflictStore: targetConflicts)
+            XCTAssertEqual(isolated.coveredNoteIDs, [unrelated.id])
+            XCTAssertEqual(durable.content, capture.body.finalState.visibleText)
+            XCTAssertEqual(try restarted.mainContext.fetch(FetchDescriptor<PinnedThought>()).count, 1)
         }
     }
 
-    func testAtomicBootstrapRejectsDivergentExistingPinsBeforeBodyMerge() async throws {
+    func testAtomicBootstrapIsolatesDivergentExistingPinsBeforeBodyMergeAndSyncsUnrelatedNotes() async throws {
         try await withTransferFixture { sender, conflicts, directory, note, reserver in
             let context = sender.mainContext
+            let unrelated = Note(title: "Unrelated", content: "independent body")
+            try NoteSequenceStateFullBodyIntegration.insertNewNote(unrelated, preparedState:
+                NoteSequenceStateBootstrapPersistence.prepareInitialState(noteID: unrelated.id, body: unrelated.content), in: context)
+            try context.save()
             let originalBody = note.content
             let (receiver, receiverNote, receiverConflicts) = try receiverFixture(directory: directory, source: note, body: originalBody)
             receiverNote.createdAt = note.createdAt
@@ -231,11 +244,14 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
             XCTAssertTrue(try owner.commitPreparedTransfer(noteID: note.id, .pinSelection(capture)))
             let snapshot = try SyncPeerBootstrapSnapshotPersistence.build(from: context, includePinnedText: true)
             var saves = 0
-            XCTAssertThrowsError(try SyncPeerBootstrapSnapshotPersistence.apply(snapshot, to: receiver.mainContext,
-                structuralConflictStore: receiverConflicts, saveContext: { saves += 1 })) { error in
-                XCTAssertEqual(error as? SyncPeerBootstrapError, .conflictingPinnedTextSnapshot(note.id))
-            }
-            XCTAssertEqual(saves, 0)
+            let result = try SyncPeerBootstrapSnapshotPersistence.apply(snapshot, to: receiver.mainContext,
+                structuralConflictStore: receiverConflicts, saveContext: {
+                    saves += 1
+                    try receiver.mainContext.save()
+                })
+            XCTAssertEqual(saves, 1)
+            XCTAssertEqual(result.coveredNoteIDs, [unrelated.id])
+            XCTAssertEqual(result.insertedNoteIDs, [unrelated.id])
             XCTAssertFalse(receiver.mainContext.hasChanges)
             XCTAssertEqual(receiverNote.content, originalBody)
             XCTAssertTrue(receiverNote.pinnedThoughts.isEmpty)
@@ -405,8 +421,9 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
             XCTAssertTrue(try owner.commitPreparedTransfer(noteID: note.id, .pinSelection(capture)))
             let complete = try XCTUnwrap(owner.prepareTransferDelivery(noteID: note.id))
             let postState = try SyncPeerBootstrapSnapshotPersistence.build(from: sender.mainContext, includePinnedText: true)
-            XCTAssertThrowsError(try SyncPeerBootstrapSnapshotPersistence.apply(postState,
-                to: receiver.mainContext, structuralConflictStore: receiverConflicts))
+            XCTAssertTrue(try SyncPeerBootstrapSnapshotPersistence.apply(postState,
+                to: receiver.mainContext, structuralConflictStore: receiverConflicts).coveredNoteIDs.isEmpty)
+            XCTAssertEqual(receiverNote.content, original)
             let before = try owner.buildProtectedBootstrapSnapshot()
             let admitted = try SyncPeerBootstrapSnapshotPersistence.apply(before,
                 to: receiver.mainContext, structuralConflictStore: receiverConflicts)
@@ -815,9 +832,7 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
             XCTAssertEqual(received.content, capture.body.finalState.visibleText)
             XCTAssertEqual(received.pinnedThoughts.map(\.text), ["before"])
             XCTAssertEqual(received.requiresAtomicPinnedTextBootstrap, true)
-            XCTAssertThrowsError(try SyncPeerBootstrapSnapshotPersistence.build(from: fresh)) { error in
-                XCTAssertEqual(error as? SyncPeerBootstrapError, .atomicPinnedTextBootstrapRequired(note.id))
-            }
+            XCTAssertTrue(try SyncPeerBootstrapSnapshotPersistence.build(from: fresh).notes.isEmpty)
             let receipt = try XCTUnwrap(fresh.fetch(FetchDescriptor<IncorporatedPinnedTextTransfer>()).first)
             XCTAssertNotNil(receipt.pendingMarkerBaselines)
             XCTAssertEqual(receipt.identityDigest, incoming.identityDigest)
@@ -851,6 +866,122 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
             let baseline = try XCTUnwrap(receiverConflicts.remoteBaselineChecked(entityType: .pinnedThought, entityID: payload.id, field: .pinnedText))
             XCTAssertEqual(baseline.text, "before")
             XCTAssertEqual(baseline.modifiedAt, payload.modifiedAt)
+        }
+    }
+
+    /// Two peers sharing a protected note after a completed transfer and two
+    /// acknowledged ordinary pins.
+    private func protectedPeerPair(sender: ModelContainer, conflicts: SyncConflictStore, directory: URL, note: Note,
+                                   reserver: AtomicTransferReserver) async throws
+        -> (owner: MacLegacyOutboundOwner, receiver: ModelContainer, receiverConflicts: SyncConflictStore) {
+        let owner = MacLegacyOutboundOwner(context: sender.mainContext, conflictStore: conflicts, deviceID: transferOrigin.uuidString)
+        let capture = try await captureTransfer(.pinSelection(range: NSRange(location: 0, length: 6), expectedText: "before"),
+            note: note, context: sender.mainContext, reserver: reserver)
+        XCTAssertTrue(try owner.commitPreparedTransfer(noteID: note.id, .pinSelection(capture)))
+        let outgoing = try XCTUnwrap(owner.prepareTransferDelivery(noteID: note.id))
+        XCTAssertTrue(try owner.acknowledgeTransfer(.init(delivery: outgoing)))
+        for text in ["second", "third"] {
+            XCTAssertTrue(try owner.mutate(noteID: note.id, .add(text)))
+            let dispatched = try owner.prepareDispatch(noteID: note.id)
+            XCTAssertEqual(try owner.acknowledge(Set(dispatched.map(\.id))), dispatched.count)
+        }
+        XCTAssertEqual(try owner.pendingCount(), 0)
+        let receiverURL = directory.appendingPathComponent("protected-peer")
+        try FileManager.default.createDirectory(at: receiverURL, withIntermediateDirectories: true)
+        let receiver = try openContainer(receiverURL)
+        let receiverConflicts = makeConflictStore(receiverURL)
+        let shared = try owner.buildProtectedBootstrapSnapshot()
+        XCTAssertEqual(try SyncPeerBootstrapSnapshotPersistence.apply(shared, to: receiver.mainContext,
+            structuralConflictStore: receiverConflicts).coveredLegacyNoteIDs, [note.id])
+        return (owner, receiver, receiverConflicts)
+    }
+
+    private func pinProjection(_ container: ModelContainer, noteID: UUID) throws -> [SyncPeerBootstrapPinnedText] {
+        let note = try XCTUnwrap(transferContext(container).fetch(FetchDescriptor<Note>(predicate: #Predicate { $0.id == noteID })).first)
+        return note.pinnedThoughts.map(SyncPeerBootstrapPinnedText.init).sorted { $0.id.uuidString < $1.id.uuidString }
+    }
+
+    private func sequenceRecord(_ container: ModelContainer, noteID: UUID) throws -> Data? {
+        try transferContext(container).fetch(FetchDescriptor<NoteSequenceStateRecord>(
+            predicate: #Predicate { $0.noteID == noteID })).first?.statePayloadData
+    }
+
+    func testProtectedBootstrapAdmitsOfflinePinEditDeleteAndReorderInBothDirectionsWithoutReplacingPins() async throws {
+        try await withTransferFixture { sender, conflicts, directory, note, reserver in
+            let (owner, receiver, receiverConflicts) = try await protectedPeerPair(sender: sender, conflicts: conflicts,
+                directory: directory, note: note, reserver: reserver)
+            let sharedPins = try pinProjection(receiver, noteID: note.id)
+            XCTAssertEqual(sharedPins.count, 3)
+            // Offline on the sender: edit, delete and reorder pinned text.
+            XCTAssertTrue(try owner.mutate(noteID: note.id, .edit(.init(pins(note)[1]), "second edited offline")))
+            XCTAssertTrue(try owner.mutate(noteID: note.id, .remove(.init(pins(note)[2]))))
+            XCTAssertTrue(try owner.mutate(noteID: note.id, .move(.init(pins(note)[0]), up: false)))
+            let pending = try owner.pendingCount()
+            XCTAssertGreaterThan(pending, 0)
+            let offline = try owner.buildProtectedBootstrapSnapshot()
+            let admitted = try SyncPeerBootstrapSnapshotPersistence.apply(offline, to: receiver.mainContext,
+                structuralConflictStore: receiverConflicts)
+            XCTAssertEqual(admitted.coveredNoteIDs, [note.id])
+            XCTAssertEqual(admitted.coveredFormattingNoteIDs, [note.id])
+            // Bootstrap never replaces pins; the ordinary marker history does.
+            XCTAssertTrue(admitted.coveredLegacyNoteIDs.isEmpty)
+            XCTAssertEqual(try pinProjection(receiver, noteID: note.id), sharedPins)
+            // Without exact pin coverage no offline marker group is retired.
+            XCTAssertEqual(try owner.retireCoveredLegacyMarkerHistory(snapshot: offline,
+                protectedNoteIDs: admitted.coveredLegacyNoteIDs), 0)
+            XCTAssertEqual(try owner.pendingCount(), pending)
+
+            // Offline on the receiver as well: the sender still covers it.
+            let receiverNote = try XCTUnwrap(receiver.mainContext.fetch(FetchDescriptor<Note>()).first)
+            let receiverOwner = MacLegacyOutboundOwner(context: receiver.mainContext, conflictStore: receiverConflicts,
+                deviceID: UUID().uuidString)
+            XCTAssertTrue(try receiverOwner.mutate(noteID: note.id, .remove(.init(pins(receiverNote)[1]))))
+            let senderPins = try pinProjection(sender, noteID: note.id)
+            let reverse = try SyncPeerBootstrapSnapshotPersistence.apply(receiverOwner.buildProtectedBootstrapSnapshot(),
+                to: sender.mainContext, structuralConflictStore: conflicts)
+            XCTAssertEqual(reverse.coveredNoteIDs, [note.id])
+            XCTAssertTrue(reverse.coveredLegacyNoteIDs.isEmpty)
+            XCTAssertEqual(try pinProjection(sender, noteID: note.id), senderPins)
+        }
+    }
+
+    func testProtectedBootstrapAdmitsConcurrentPendingTransfersWithoutBodyOrPinMutation() async throws {
+        try await withTransferFixture { sender, conflicts, directory, note, reserver in
+            let (owner, receiver, receiverConflicts) = try await protectedPeerPair(sender: sender, conflicts: conflicts,
+                directory: directory, note: note, reserver: reserver)
+            // Offline on the sender: Unpin a pinned text.
+            let unpinned = pins(note)[1]
+            let unpin = try await captureTransfer(.unpinAppend(text: unpinned.text, formatting: nil), note: note,
+                context: sender.mainContext, reserver: reserver)
+            XCTAssertTrue(try owner.commitPreparedTransfer(noteID: note.id, .unpin(.init(unpinned), unpin)))
+            // Offline on the receiver: Pin Selection on the same note.
+            let receiverNote = try XCTUnwrap(receiver.mainContext.fetch(FetchDescriptor<Note>()).first)
+            let receiverOwner = MacLegacyOutboundOwner(context: receiver.mainContext, conflictStore: receiverConflicts,
+                deviceID: "22600000-0000-0000-0000-000000000002")
+            let range = (receiverNote.content as NSString).range(of: "after")
+            let pin = try await captureTransfer(.pinSelection(range: range, expectedText: "after"), note: receiverNote,
+                context: receiver.mainContext,
+                reserver: AtomicTransferReserver(deviceID: UUID(uuidString: "22600000-0000-0000-0000-000000000002")!))
+            XCTAssertTrue(try receiverOwner.commitPreparedTransfer(noteID: note.id, .pinSelection(pin)))
+
+            let senderBody = try sequenceRecord(sender, noteID: note.id)
+            let senderPins = try pinProjection(sender, noteID: note.id)
+            let receiverBody = try sequenceRecord(receiver, noteID: note.id)
+            let receiverPins = try pinProjection(receiver, noteID: note.id)
+            // Each snapshot is the peer's frozen pre-transfer baseline, which the
+            // other peer already contains. Neither peer may wait for the other.
+            let toReceiver = try SyncPeerBootstrapSnapshotPersistence.apply(owner.buildProtectedBootstrapSnapshot(),
+                to: receiver.mainContext, structuralConflictStore: receiverConflicts)
+            let toSender = try SyncPeerBootstrapSnapshotPersistence.apply(receiverOwner.buildProtectedBootstrapSnapshot(),
+                to: sender.mainContext, structuralConflictStore: conflicts)
+            XCTAssertEqual(toReceiver.coveredNoteIDs, [note.id])
+            XCTAssertEqual(toSender.coveredNoteIDs, [note.id])
+            XCTAssertEqual(try sequenceRecord(sender, noteID: note.id), senderBody)
+            XCTAssertEqual(try sequenceRecord(receiver, noteID: note.id), receiverBody)
+            XCTAssertEqual(try pinProjection(sender, noteID: note.id), senderPins)
+            XCTAssertEqual(try pinProjection(receiver, noteID: note.id), receiverPins)
+            XCTAssertNotNil(try owner.pendingTransfer(noteID: note.id))
+            XCTAssertNotNil(try receiverOwner.pendingTransfer(noteID: note.id))
         }
     }
 
@@ -1927,8 +2058,12 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
 }
 
 private actor AtomicTransferReserver: SyncOperationIDReserving {
-    private let deviceID = UUID(uuidString: "22600000-0000-0000-0000-000000000001")!
+    private let deviceID: UUID
     private var counter: UInt64 = 0
+
+    init(deviceID: UUID = UUID(uuidString: "22600000-0000-0000-0000-000000000001")!) {
+        self.deviceID = deviceID
+    }
 
     func reserveOperationID() async throws -> SyncOperationID {
         counter += 1
