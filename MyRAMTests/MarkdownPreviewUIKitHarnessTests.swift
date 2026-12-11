@@ -621,6 +621,57 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         XCTAssertEqual(invocationCount, 1)
     }
 
+    func testInstalledNotesListCreatesAndOpensNativeEditor() async throws {
+        let window = try await awaitOwnedView(UIWindow.self) { $0.isKeyWindow }
+        let create = try await awaitOwnedView(UIButton.self) {
+            $0.window === window && $0.accessibilityIdentifier == "notes-topbar-new-note" && $0.isEnabled
+        }
+        let surface = try XCTUnwrap(window.rootViewController?.view)
+        let before = try renderedOwnedSurface(surface, window: window)
+        create.sendActions(for: .primaryActionTriggered)
+        let editor = try await awaitOwnedView(UITextView.self) {
+            $0.window === window && $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable
+        }
+        XCTAssertTrue(editor.text.isEmpty)
+        XCTAssertTrue(editor.becomeFirstResponder())
+        editor.insertText("Synthetic installed navigation")
+        XCTAssertEqual(editor.text, "Synthetic installed navigation")
+        try await Task.sleep(for: .milliseconds(250))
+        let after = try renderedOwnedSurface(surface, window: window)
+        XCTAssertNotEqual(before, after)
+        for (name, png) in [("notes-list", before), ("native-note-editor", after)] {
+            let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
+    private func awaitOwnedView<T: UIView>(_ type: T.Type, where matches: (T) -> Bool) async throws -> T {
+        for _ in 0..<150 {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            var pending: [UIView] = scenes.flatMap(\.windows).filter { !$0.isHidden }
+            while let view = pending.popLast() {
+                if view.isHidden { continue }
+                if let candidate = view as? T, matches(candidate) { return candidate }
+                pending.append(contentsOf: view.subviews)
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw NSError(domain: "Expected visible native view " + String(describing: type), code: 1)
+    }
+
+    private func renderedOwnedSurface(_ surface: UIView, window: UIWindow) throws -> Data {
+        guard surface.window === window, !window.isHidden else {
+            throw NSError(domain: "Detached MyRAM surface", code: 2)
+        }
+        let renderer = UIGraphicsImageRenderer(bounds: surface.bounds)
+        let image = renderer.image { _ in
+            surface.drawHierarchy(in: surface.bounds, afterScreenUpdates: true)
+        }
+        return try XCTUnwrap(image.pngData())
+    }
+
     func testOwnedEditorLayerChangesAfterTextInsertion() throws {
         let editor = EditorTextViewFactory.makeEditorTextView(
             backgroundColor: .white, textColor: .black, tintColor: nil

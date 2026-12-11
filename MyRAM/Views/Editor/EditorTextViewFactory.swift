@@ -42,6 +42,7 @@ enum EditorTextViewFactory {
         textView.keyboardDismissMode = .interactive
         // Catalyst keeps its legacy desktop scroll feel; real iPhone/iPad keeps the existing mobile bounce.
         textView.alwaysBounceVertical = MyRAMPlatform.isRealIOSOrIPadOS
+        textView.accessibilityIdentifier = "note-editor-native-input"
         return textView
     }
 

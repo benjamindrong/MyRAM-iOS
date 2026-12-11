@@ -1383,9 +1383,10 @@ struct NotesListView: View {
             .opacity((canPerformCombinedUndo || canPerformCombinedRedo) ? 1 : 0.4)
             .disabled(!canPerformCombinedUndo && !canPerformCombinedRedo)
         case .newNote:
-            compactActionButton(systemImage: "square.and.pencil", identifier: "notes-topbar-new-note") {
+            NewNoteActionButton(iconSize: topBarIconSize) {
                 selectedNote = vm.createNewNote()
             }
+            .frame(width: topBarControlSize, height: topBarControlSize)
         case .newFolder:
             compactActionButton(systemImage: "folder.badge.plus", identifier: "notes-topbar-new-folder") {
                 newFolderName = ""
@@ -2869,5 +2870,34 @@ private struct RecentlyDeletedView: View {
         }
         .onAppear(perform: onAppear)
         .onChange(of: includesRetainedExpired) { _, _ in onAppear() }
+    }
+}
+
+/// Keeps the compact toolbar's action available as a native accessible control.
+private struct NewNoteActionButton: UIViewRepresentable {
+    let iconSize: CGFloat
+    let onCreate: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIButton {
+        let button = UIButton(type: .system, primaryAction: UIAction { [weak coordinator = context.coordinator] _ in
+            coordinator?.onCreate()
+        })
+        button.accessibilityIdentifier = "notes-topbar-new-note"
+        button.accessibilityLabel = "New Note"
+        button.tintColor = .label
+        button.setImage(UIImage(systemName: "square.and.pencil",
+                                withConfiguration: UIImage.SymbolConfiguration(pointSize: iconSize, weight: .semibold)),
+                        for: .normal)
+        return button
+    }
+
+    func updateUIView(_ button: UIButton, context: Context) {
+        context.coordinator.onCreate = onCreate
+    }
+
+    final class Coordinator {
+        var onCreate: () -> Void = {}
     }
 }
