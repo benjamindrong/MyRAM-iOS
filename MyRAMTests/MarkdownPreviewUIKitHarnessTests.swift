@@ -634,16 +634,6 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         }
         XCTAssertTrue(editor.text.isEmpty)
         XCTAssertTrue(editor.becomeFirstResponder())
-        let overflowID = "keyboard-control-overflow-toggle"
-        let overflow = try await requireElement(overflowID, in: surface)
-        XCTAssertNil(ownedElement("format-bold-toggle", in: surface))
-        XCTAssertTrue(overflow.accessibilityActivate())
-        _ = try await requireElement("keyboard-control-overflow-panel", in: surface)
-        _ = try await requireElement("format-bold-toggle", in: surface)
-        let collapse = try await requireElement(overflowID, in: surface)
-        XCTAssertTrue(collapse.accessibilityActivate())
-        try await Task.sleep(for: .milliseconds(300))
-        XCTAssertNil(ownedElement("keyboard-control-overflow-panel", in: surface))
         let source = "| Name | Value |\n| :--- | :--- |\n| Synthetic | 42 |"
         editor.insertText(source)
         XCTAssertEqual(editor.text, source)
@@ -657,6 +647,64 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
             add(attachment)
         }
 
+        let picker = try await awaitOwnedView(UISegmentedControl.self) { control in
+            control.window === window && control.numberOfSegments == 2 &&
+                control.titleForSegment(at: 0) == "Edit" && control.titleForSegment(at: 1) == "Preview"
+        }
+        XCTAssertEqual(picker.selectedSegmentIndex, 0)
+        picker.selectedSegmentIndex = 1
+        picker.sendActions(for: .valueChanged)
+        try await Task.sleep(for: .seconds(1))
+        XCTAssertEqual(picker.selectedSegmentIndex, 1)
+        XCTAssertFalse(editor.isFirstResponder)
+        picker.selectedSegmentIndex = 0
+        picker.sendActions(for: .valueChanged)
+        let reopened = try await awaitOwnedView(UITextView.self) {
+            $0.window === window && $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable
+        }
+        XCTAssertEqual(reopened.text, source)
+    }
+
+    func testInstalledFormattingOverflow() async throws {
+        let window = try await awaitOwnedView(UIWindow.self) { $0.isKeyWindow }
+        let create = try await awaitOwnedView(UIButton.self) {
+            $0.window === window && $0.accessibilityIdentifier == "notes-topbar-new-note" && $0.isEnabled
+        }
+        let surface = try XCTUnwrap(window.rootViewController?.view)
+        create.sendActions(for: .primaryActionTriggered)
+        let editor = try await awaitOwnedView(UITextView.self) {
+            $0.window === window && $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable
+        }
+        XCTAssertTrue(editor.text.isEmpty)
+        XCTAssertTrue(editor.becomeFirstResponder())
+        let overflowID = "keyboard-control-overflow-toggle"
+        let overflow = try await requireElement(overflowID, in: surface)
+        XCTAssertNil(ownedElement("format-bold-toggle", in: surface))
+        XCTAssertTrue(overflow.accessibilityActivate())
+        _ = try await requireElement("keyboard-control-overflow-panel", in: surface)
+        _ = try await requireElement("format-bold-toggle", in: surface)
+        let collapse = try await requireElement(overflowID, in: surface)
+        XCTAssertTrue(collapse.accessibilityActivate())
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertNil(ownedElement("keyboard-control-overflow-panel", in: surface))
+    }
+
+    func testInstalledRenderedPreview() async throws {
+        let window = try await awaitOwnedView(UIWindow.self) { $0.isKeyWindow }
+        let create = try await awaitOwnedView(UIButton.self) {
+            $0.window === window && $0.accessibilityIdentifier == "notes-topbar-new-note" && $0.isEnabled
+        }
+        let surface = try XCTUnwrap(window.rootViewController?.view)
+        create.sendActions(for: .primaryActionTriggered)
+        let editor = try await awaitOwnedView(UITextView.self) {
+            $0.window === window && $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable
+        }
+        XCTAssertTrue(editor.text.isEmpty)
+        XCTAssertTrue(editor.becomeFirstResponder())
+        let source = "| Name | Value |\n| :--- | :--- |\n| Synthetic | 42 |"
+        editor.insertText(source)
+        XCTAssertEqual(editor.text, source)
+        try await Task.sleep(for: .milliseconds(250))
         let picker = try await awaitOwnedView(UISegmentedControl.self) { control in
             control.window === window && control.numberOfSegments == 2 &&
                 control.titleForSegment(at: 0) == "Edit" && control.titleForSegment(at: 1) == "Preview"

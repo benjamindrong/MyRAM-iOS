@@ -106,6 +106,12 @@ xcrun simctl install "$device" "$app"
 installed=$(xcrun simctl get_app_container "$device" "$bundle" app)
 identity "$installed" > "$run/manifests/installed-identity.sha256"
 cmp -s "$run/manifests/build-identity.sha256" "$run/manifests/installed-identity.sha256"
+scenario_status=0
+for scenario in testInstalledFormattingOverflow testInstalledRenderedPreview; do
+  xcodebuild test-without-building -xctestrun "$unit_config" -destination "platform=iOS Simulator,id=$device" \
+    -parallel-testing-enabled NO "-only-testing:MyRAMTests/MarkdownPreviewUIKitHarnessTests/$scenario" \
+    -resultBundlePath "$run/raw/$scenario.xcresult" > "$run/raw/$scenario.log" 2>&1 || scenario_status=1
+done
 python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=150).returncode)' \
   xcodebuild test-without-building -xctestrun "$unit_config" -destination "platform=iOS Simulator,id=$device" \
   -parallel-testing-enabled NO \
@@ -131,3 +137,5 @@ for image in "${attachments[@]}"; do
 done
 ! cmp -s "${attachments[0]}" "${attachments[1]}"
 (cd "$run" && shasum -a 256 raw/attachments/* > manifests/PNG-SHA256SUMS && shasum -a 256 -c manifests/PNG-SHA256SUMS)
+
+exit "$scenario_status"
