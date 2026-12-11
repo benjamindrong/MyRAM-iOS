@@ -17,6 +17,24 @@ final class MyRAMUITests: XCTestCase {
         continueAfterFailure = false
     }
 
+    func testPinnedTextSectionKeepsDistinctControlAndRowIdentifiers() throws {
+        let app = makeApp()
+        app.launch()
+        openNewNote(in: app)
+        let body = findElement("note-editor-body", in: app)
+        XCTAssertTrue(body.waitForExistence(timeout: Timeout.standard))
+        body.tap()
+        body.typeText("Alpha 🌱 Beta ")
+        pinCurrentLineAtEnd(of: body, in: app)
+        let state = waitForPinnedState(in: app, body: body, timeout: Timeout.standard) { _, pins in pins.count == 1 }
+        XCTAssertEqual(state?.1, ["Alpha 🌱 Beta "], "Pinned text rows must expose their exact text")
+        XCTAssertTrue(app.buttons["pinned-thoughts-add"].exists)
+        let toggle = app.buttons["pinned-thoughts-toggle"]
+        XCTAssertEqual(toggle.value as? String, "expanded")
+        toggle.tap()
+        XCTAssertEqual(toggle.value as? String, "collapsed")
+    }
+
     func testReadOnlyDiagnosticsContainCapturedStateOnFirstPresentation() throws {
         let app = makeApp()
         app.launch()
@@ -772,9 +790,12 @@ final class MyRAMUITests: XCTestCase {
         }
         let toggle = app.buttons["pinned-thoughts-toggle"]
         guard toggle.exists else { return nil }
-        let rows = app.descendants(matching: .any).matching(identifier: "pinned-thought-row")
-        if rows.count == 0 { toggle.tap() }
-        return rows.allElementsBoundByIndex.map { $0.label }
+        if toggle.value as? String == "collapsed" {
+            toggle.tap()
+            return nil
+        }
+        return app.descendants(matching: .any).matching(identifier: "pinned-thought-row")
+            .allElementsBoundByIndex.map { $0.label }
     }
 
     private func waitForPinnedState(in app: XCUIApplication, body: XCUIElement, timeout: TimeInterval = 180,

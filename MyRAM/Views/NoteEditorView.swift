@@ -823,6 +823,7 @@ struct NoteEditorView: View {
                     .buttonStyle(.plain)
                     .foregroundStyle(.primary)
                     .modifier(ChromeControlPlate(style: editorChromeStyle, cornerRadius: 8))
+                    .accessibilityValue(arePinnedThoughtsExpanded ? "expanded" : "collapsed")
                     .accessibilityIdentifier("pinned-thoughts-toggle")
 
                     Spacer()
@@ -885,6 +886,9 @@ struct NoteEditorView: View {
             }
             .padding(10)
             .modifier(ChromePinnedPanel(style: editorChromeStyle))
+            // Contain, rather than relabel, the controls and rows inside the
+            // section so each keeps its own identifier.
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("pinned-thoughts-section")
             .onPreferenceChange(ReorderItemFramePreferenceKey.self) { frames in
                 reorderItemFrames = frames
