@@ -743,9 +743,11 @@ final class MyRAMUITests: XCTestCase {
         let done = app.buttons["Done"]
         XCTAssertTrue(done.waitForExistence(timeout: 10))
         done.tap()
-        XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(
+        let paired = XCTWaiter.wait(for: [XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "exists == true AND value == %@", pair),
-            object: status)], timeout: 30), .completed, "Exact candidate pair required")
+            object: status)], timeout: 30)
+        XCTAssertEqual(paired, .completed,
+                       "Exact candidate pair required; expected \(pair), observed \(String(describing: status.value))")
     }
 
     /// The iPhone's durable queues, including the pinned-text journal, are empty
