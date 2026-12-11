@@ -7,6 +7,7 @@ enum EditorSelectionProfiling {
         category: .pointsOfInterest
     )
 
+#if DEBUG
     static let disablesFormattingUpdates = isEnabled("MYR_PROFILE_DISABLE_FORMATTING_UPDATES")
     static let disablesSearchHighlights = isEnabled("MYR_PROFILE_DISABLE_SEARCH_HIGHLIGHTS")
     static let disablesChecklistRendering = isEnabled("MYR_PROFILE_DISABLE_CHECKLIST_RENDERING")
@@ -24,4 +25,11 @@ enum EditorSelectionProfiling {
         }
         return ["1", "true", "yes", "on"].contains(value)
     }
+#else
+    static let disablesFormattingUpdates = false
+    static let disablesSearchHighlights = false
+    static let disablesChecklistRendering = false
+    static let disablesCustomGestures = false
+    static let forcesTextKit1 = false
+#endif
 }
