@@ -633,17 +633,20 @@ enum SyncPeerBootstrapSnapshotPersistence {
         // not trust an older registered Note accessor for the durable fence.
         let committed = ModelContext(context.container)
         committed.autosaveEnabled = false
-        let committedNotes = try committed.fetch(FetchDescriptor<Note>())
-        if !includePinnedText, let fenced = committedNotes.first(where: { $0.requiresAtomicPinnedTextBootstrap == true }) {
-            throw SyncPeerBootstrapError.atomicPinnedTextBootstrapRequired(fenced.id)
-        }
+        // A body-only peer can never receive a protected note through any lane,
+        // so its body-only snapshot omits exactly those notes. Unrelated notes
+        // remain bootstrappable; omitted notes have no coverage and their
+        // history stays withheld by the controllers' pinned-text fence.
+        let fencedNoteIDs = includePinnedText ? [] : Set(try committed.fetch(FetchDescriptor<Note>())
+            .filter { $0.requiresAtomicPinnedTextBootstrap == true }.map(\.id))
         let readContext = includePinnedText ? committed : context
         let folders = try readContext.fetch(FetchDescriptor<Folder>())
-        let notes = try readContext.fetch(FetchDescriptor<Note>())
+        let notes = try readContext.fetch(FetchDescriptor<Note>()).filter { !fencedNoteIDs.contains($0.id) }
         let records = try readContext.fetch(FetchDescriptor<NoteSequenceStateRecord>())
         let recordsByNoteID = Dictionary(grouping: records, by: \.noteID)
 
         let noteSnapshots = try notes.map { note -> SyncPeerBootstrapNoteSnapshot in
+            // The read context may hold a protection the committed read did not.
             if !includePinnedText && note.requiresAtomicPinnedTextBootstrap == true {
                 throw SyncPeerBootstrapError.atomicPinnedTextBootstrapRequired(note.id)
             }
@@ -806,14 +809,26 @@ enum SyncPeerBootstrapSnapshotPersistence {
         note.pinnedThoughts.map(SyncPeerBootstrapPinnedText.init).sorted { $0.id.uuidString < $1.id.uuidString }
     }
 
+    /// Per-note pinned-text admission. A note that cannot be admitted is isolated:
+    /// it is neither mutated nor covered, and every unrelated note proceeds.
+    private struct PinnedTextAdmission {
+        /// Never mutated or covered by this snapshot.
+        var isolatedNoteIDs: Set<UUID> = []
+        /// Existing notes whose pins differ from the peer's projection. Pins are
+        /// never replaced by bootstrap; they reconcile through ordinary marker
+        /// history once both sides hold a common body baseline. Such a note may be
+        /// covered only when the snapshot adds no body content the local note
+        /// lacks, so a transferred body change can never arrive without its pin.
+        var pinDivergentNoteIDs: Set<UUID> = []
+    }
+
     // Preflight before inserting even a folder or staging an anchored merge.
-    // An existing marker divergence requires whole-transfer reconciliation;
-    // neither a snapshot's absence nor a matching visible string is authority
-    // to independently remove, replace, or reconstruct an existing pin.
-    private static func requireSafePinnedTextAdmission(
+    // Neither a snapshot's absence nor a matching visible string is authority to
+    // remove, replace, or reconstruct an existing pin.
+    private static func pinnedTextAdmission(
         _ snapshot: SyncPeerBootstrapSnapshot, notesByID: [UUID: Note], context: ModelContext,
         conflictStore: SyncConflictStore?
-    ) throws {
+    ) throws -> PinnedTextAdmission {
         let committed = ModelContext(context.container)
         committed.autosaveEnabled = false
         let receipts = try committed.fetch(FetchDescriptor<IncorporatedPinnedTextTransfer>())
@@ -821,15 +836,16 @@ enum SyncPeerBootstrapSnapshotPersistence {
         guard snapshot.historyCoverage.allSatisfy({ !transferBatchIDs.contains($0.batchID) }) else {
             throw SyncPeerBootstrapError.incompatiblePinnedTextBootstrapSchema
         }
+        var admission = PinnedTextAdmission()
         let committedNotesByID = Dictionary(grouping: try committed.fetch(FetchDescriptor<Note>()), by: \.id)
         if snapshot.pinnedTextSchemaVersion == nil {
             for remote in snapshot.notes {
                 if notesByID[remote.id]?.requiresAtomicPinnedTextBootstrap == true ||
                     committedNotesByID[remote.id]?.contains(where: { $0.requiresAtomicPinnedTextBootstrap == true }) == true {
-                    throw SyncPeerBootstrapError.atomicPinnedTextBootstrapRequired(remote.id)
+                    admission.isolatedNoteIDs.insert(remote.id)
                 }
             }
-            return
+            return admission
         }
         guard let conflictStore else {
             throw SyncPeerBootstrapError.incompatiblePinnedTextBootstrapSchema
@@ -839,6 +855,8 @@ enum SyncPeerBootstrapSnapshotPersistence {
         let committedPinsByID = Dictionary(grouping: try committed.fetch(FetchDescriptor<PinnedThought>()), by: \.id)
         for remote in snapshot.notes {
             let committedNotes = committedNotesByID[remote.id] ?? []
+            // A registered note that disagrees with its committed row is a local
+            // integrity failure, not peer divergence.
             guard committedNotes.count <= 1,
                   (notesByID[remote.id] == nil) == committedNotes.isEmpty else {
                 throw SyncPeerBootstrapError.conflictingPinnedTextSnapshot(remote.id)
@@ -852,29 +870,46 @@ enum SyncPeerBootstrapSnapshotPersistence {
             }
             if let local = notesByID[remote.id] {
                 guard let pins = remote.pinnedText else {
-                    if local.requiresAtomicPinnedTextBootstrap == true {
-                        throw SyncPeerBootstrapError.atomicPinnedTextBootstrapRequired(remote.id)
-                    }
+                    if local.requiresAtomicPinnedTextBootstrap == true { admission.isolatedNoteIDs.insert(remote.id) }
                     continue
                 }
-                guard pinProjection(local) == pins.sorted(by: { $0.id.uuidString < $1.id.uuidString }),
-                      pins.allSatisfy({ pinsByID[$0.id]?.count == 1 && pinsByID[$0.id]?.first?.note?.id == local.id }) else {
-                    throw SyncPeerBootstrapError.conflictingPinnedTextSnapshot(remote.id)
+                // A remote pin identity owned by another local note is not a
+                // divergence that ordinary marker history can reconcile.
+                guard pins.allSatisfy({ pin in
+                    (pinsByID[pin.id] ?? []).allSatisfy { $0.note?.id == local.id }
+                        && (committedPinsByID[pin.id] ?? []).allSatisfy { $0.note?.id == local.id }
+                }) else {
+                    admission.isolatedNoteIDs.insert(remote.id)
+                    continue
+                }
+                if pinProjection(local) != pins.sorted(by: { $0.id.uuidString < $1.id.uuidString }) {
+                    admission.pinDivergentNoteIDs.insert(remote.id)
                 }
             } else if let pins = remote.pinnedText {
                 // A fresh note may only introduce fresh marker identities. A
                 // known prior deletion or conflict is not a fresh destination.
                 for pin in pins {
-                    guard pinsByID[pin.id] == nil, committedPinsByID[pin.id] == nil else {
-                        throw SyncPeerBootstrapError.conflictingPinnedTextSnapshot(remote.id)
-                    }
-                    guard !conflictStore.hasActiveConflict(entityType: .pinnedThought, entityID: pin.id, field: .pinnedText),
-                          try conflictStore.remoteBaselineChecked(entityType: .pinnedThought, entityID: pin.id, field: .pinnedText) == nil else {
-                        throw SyncPeerBootstrapError.conflictingPinnedTextSnapshot(remote.id)
+                    guard pinsByID[pin.id] == nil, committedPinsByID[pin.id] == nil,
+                          !conflictStore.hasActiveConflict(entityType: .pinnedThought, entityID: pin.id, field: .pinnedText),
+                          try conflictStore.remoteBaselineChecked(entityType: .pinnedThought, entityID: pin.id,
+                                                                  field: .pinnedText) == nil else {
+                        admission.isolatedNoteIDs.insert(remote.id)
+                        break
                     }
                 }
             }
         }
+        return admission
+    }
+
+    /// True only when merging the peer's sequence state would add nothing to the
+    /// local state: the peer is at, or behind, the local body lineage.
+    private static func localSequenceContains(_ remote: SyncTextSequenceState, record: NoteSequenceStateRecord,
+                                              noteID: UUID) -> Bool {
+        guard let local = try? NoteSequenceStatePersistenceCodec.decodeStructurallyValidatedState(
+            record: record, noteID: noteID),
+              let merged = try? local.mergingRetainedLineage(with: remote) else { return false }
+        return merged == local
     }
 
     static func apply(
@@ -898,8 +933,8 @@ enum SyncPeerBootstrapSnapshotPersistence {
         var foldersByID = Dictionary(uniqueKeysWithValues: existingFolders.map { ($0.id, $0) })
         let notesByID = Dictionary(uniqueKeysWithValues: existingNotes.map { ($0.id, $0) })
         let recordsByNoteID = Dictionary(grouping: existingRecords, by: \.noteID)
-        try requireSafePinnedTextAdmission(snapshot, notesByID: notesByID, context: context,
-                                           conflictStore: structuralConflictStore)
+        let admission = try pinnedTextAdmission(snapshot, notesByID: notesByID, context: context,
+                                                conflictStore: structuralConflictStore)
         var fullyCoveredNoteIDs: Set<SyncBatchNoteID> = []
         var sequenceBaselineCoveredNoteIDs: Set<SyncBatchNoteID> = []
         var formattingBaselineCoveredNoteIDs: Set<SyncBatchNoteID> = []
@@ -935,8 +970,15 @@ enum SyncPeerBootstrapSnapshotPersistence {
                 foldersByID[folderSnapshot.id]?.parentFolder = folderSnapshot.parentFolderID.flatMap { foldersByID[$0] }
             }
 
-            for noteSnapshot in snapshot.notes {
+            for noteSnapshot in snapshot.notes where !admission.isolatedNoteIDs.contains(noteSnapshot.id) {
                 let snapshotRecord = makeRecord(from: noteSnapshot)
+                if admission.pinDivergentNoteIDs.contains(noteSnapshot.id) {
+                    guard let records = recordsByNoteID[noteSnapshot.id], records.count == 1,
+                          let record = records.first,
+                          let remoteState = try? NoteSequenceStatePersistenceCodec.decodeStructurallyValidatedState(
+                            record: snapshotRecord, noteID: noteSnapshot.id),
+                          localSequenceContains(remoteState, record: record, noteID: noteSnapshot.id) else { continue }
+                }
                 if let note = notesByID[noteSnapshot.id] {
                     guard note.createdAt == noteSnapshot.createdAt else {
                         throw SyncPeerBootstrapError.conflictingNoteIdentity(noteSnapshot.id)
