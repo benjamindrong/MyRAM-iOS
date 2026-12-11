@@ -290,12 +290,16 @@ final class MyRAMUITests: XCTestCase {
             value == afterUnpin && pins.isEmpty
         }, "Unpin must restore the exact text once and remove the pin")
 
+        // Pin the restored last line. The Mac deletes that pin as soon as it
+        // arrives, so this side may observe either the committed pin or the
+        // delete; both prove the line left the body exactly once, and the Mac
+        // independently proves the exact moved text.
         pinCurrentLineAtEnd(of: body, in: app)
+        let afterPhonePin = afterMacPin + "\n\n"
         let pinned = waitForPinnedState(in: app, body: body, timeout: 30) { value, pins in
-            pins.count == 1 && value != afterUnpin
+            value == afterPhonePin && (pins == [macPin] || pins.isEmpty)
         }
-        let (afterPhonePin, phonePins) = try XCTUnwrap(pinned, "Pin Selection did not move the current line")
-        XCTAssertEqual(phonePins.count, 1)
+        let (_, phonePins) = try XCTUnwrap(pinned, "Pin Selection did not move the current line exactly once")
         attachPinnedState("physical-pin-iphone-pinned", token: token, body: afterPhonePin, pins: phonePins)
 
         // Mac: Delete removes the pin without restoring its text.
