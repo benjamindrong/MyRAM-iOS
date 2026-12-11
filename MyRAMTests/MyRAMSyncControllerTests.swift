@@ -2001,13 +2001,13 @@ final class MyRAMSyncControllerTests: XCTestCase {
             from: mac, announcement: .init(pinnedTextTransferSchemaVersion: SyncPinnedTextTransferTransportCapability.schemaVersion,
                                            verificationCandidate: "first-process"), receivedOn: first)
         XCTAssertNil(controller.connectedVerificationPair)
-        XCTAssertFalse(controller.hasCurrentSessionPinnedTextTransferSupportForTesting(peerDeviceID: deviceID.uuidString))
+        XCTAssertFalse(controller.hasCurrentSessionPinnedTextTransferSupportForTesting(peer: mac))
 
         await controller.handleBootstrapCapabilityAnnouncementForTesting(
             from: mac, announcement: .init(verificationCandidate: "second-process"), receivedOn: second)
         XCTAssertEqual(controller.connectedVerificationPair,
                        "local-candidate|second-process|\(deviceID.uuidString)")
-        XCTAssertTrue(controller.hasCurrentSessionPinnedTextTransferSupportForTesting(peerDeviceID: deviceID.uuidString))
+        XCTAssertTrue(controller.hasCurrentSessionPinnedTextTransferSupportForTesting(peer: mac))
     }
 
     func testProductionControllerNeverRecordsAnnouncedVerificationCandidate() async throws {

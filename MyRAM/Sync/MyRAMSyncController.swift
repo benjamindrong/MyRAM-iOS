@@ -737,8 +737,10 @@ final class MyRAMSyncController: NSObject, ObservableObject {
             connection: currentSession ? connectionLedger.connection(for: peerID) : nil)
     }
 
-    func hasCurrentSessionPinnedTextTransferSupportForTesting(peerDeviceID: String) -> Bool {
-        peerCapabilityRegistry.hasCurrentSessionPinnedTextTransferSupport(forPeerDeviceID: peerDeviceID)
+    func hasCurrentSessionPinnedTextTransferSupportForTesting(peer peerID: MCPeerID) -> Bool {
+        peerCapabilityRegistry.hasCurrentSessionPinnedTextTransferSupport(
+            forPeerDeviceID: MyRAMPeerIdentity(peerID: peerID).deviceID,
+            currentConnection: connectionLedger.connection(for: peerID))
     }
 
     func recordPeerConnectionStateForTesting(_ state: MCSessionState, for peerID: MCPeerID) {
@@ -2333,7 +2335,7 @@ final class MyRAMSyncController: NSObject, ObservableObject {
         // processed after a reconnect; it describes the earlier process.
         if let connection, connectionLedger.isCurrent(connection, for: peerID), transport.hasConnectedPeer(peerID) {
             peerCapabilityRegistry.recordPinnedTextTransferSchemaVersion(
-                announcement.pinnedTextTransferSchemaVersion, forPeerDeviceID: deviceID
+                announcement.pinnedTextTransferSchemaVersion, forPeerDeviceID: deviceID, connection: connection
             )
             if verificationCandidate != nil, let candidate = announcement.verificationCandidate {
                 currentSessionVerificationCandidateByPeerDeviceID[deviceID] = (peerID, candidate, connection)
@@ -2771,6 +2773,7 @@ extension MyRAMSyncController: MCSessionDelegate {
         return peerCapabilityRegistry.permitsPinnedTextTransfer(
             forPeerDeviceID: MyRAMPeerIdentity(peerID: peerID).deviceID,
             connectedPeerDeviceIDs: connectedPeers.map { MyRAMPeerIdentity(peerID: $0).deviceID },
+            currentConnection: connectionLedger.connection(for: peerID),
             activationEnabled: canUsePinnedTextTransfer
         )
     }

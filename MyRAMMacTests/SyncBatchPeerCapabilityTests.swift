@@ -206,9 +206,14 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
         let peerID = UUID().uuidString
         let otherID = UUID().uuidString
         var registry = SyncBatchPeerCapabilityRegistry()
+        let ledger = SyncPeerConnectionLedger()
+        let mcPeer = MCPeerID(displayName: "iPhone|\(peerID)")
+        ledger.recordState(.connected, for: mcPeer)
+        var connection = try XCTUnwrap(ledger.connection(for: mcPeer))
         func permits(_ peers: [String], enabled: Bool = true) -> Bool {
             registry.permitsPinnedTextTransfer(forPeerDeviceID: peerID,
-                connectedPeerDeviceIDs: peers, activationEnabled: enabled)
+                connectedPeerDeviceIDs: peers, currentConnection: ledger.connection(for: mcPeer),
+                activationEnabled: enabled)
         }
         let announcement = SyncPeerBootstrapCapabilityAnnouncement()
         XCTAssertEqual(announcement.pinnedTextTransferSchemaVersion, SyncPinnedTextTransferTransportCapability.schemaVersion)
@@ -220,29 +225,40 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
             from: JSONEncoder().encode(explicit)), explicit)
         registry.recordDiscoveryValue("1,2", forPeerDeviceID: peerID)
         registry.recordStructuralMarkDiscoveryValue("1", forPeerDeviceID: peerID)
-        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID)
+        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID, connection: connection)
         XCTAssertFalse(permits([peerID])) // No current session.
         registry.bindCurrentSessionV2Support(forPeerDeviceID: peerID)
         registry.recordBootstrapV1Announcement(forPeerDeviceID: peerID)
         XCTAssertFalse(permits([peerID])) // A pre-session offer cannot bind.
-        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID)
+        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID, connection: connection)
         XCTAssertTrue(permits([peerID]))
         XCTAssertFalse(permits([peerID], enabled: false))
         XCTAssertTrue(permits([peerID], enabled: SyncPinnedTextTransferTransportCapability.isEnabled))
         XCTAssertFalse(permits([peerID, otherID]))
         XCTAssertFalse(permits([otherID]))
-        registry.recordPinnedTextTransferSchemaVersion(2, forPeerDeviceID: peerID)
+        registry.recordPinnedTextTransferSchemaVersion(2, forPeerDeviceID: peerID, connection: connection)
         XCTAssertFalse(permits([peerID]))
-        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID)
+        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID, connection: connection)
         XCTAssertTrue(permits([peerID]))
         registry.clearCurrentSessionEvidence(forPeerDeviceID: peerID)
         registry.bindCurrentSessionV2Support(forPeerDeviceID: peerID)
         registry.recordBootstrapV1Announcement(forPeerDeviceID: peerID)
         XCTAssertFalse(permits([peerID])) // Reconnect needs fresh explicit evidence.
-        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID)
+        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID, connection: connection)
         XCTAssertTrue(permits([peerID]))
-        registry.recordPinnedTextTransferSchemaVersion(nil, forPeerDeviceID: peerID)
+        registry.recordPinnedTextTransferSchemaVersion(nil, forPeerDeviceID: peerID, connection: connection)
         XCTAssertFalse(permits([peerID]))
+        // Evidence from an earlier connection never authorizes a later one,
+        // even when the device's session evidence was not cleared between them.
+        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID, connection: connection)
+        XCTAssertTrue(permits([peerID]))
+        ledger.recordState(.notConnected, for: mcPeer)
+        XCTAssertFalse(permits([peerID]))
+        ledger.recordState(.connected, for: mcPeer)
+        XCTAssertFalse(permits([peerID]))
+        connection = try XCTUnwrap(ledger.connection(for: mcPeer))
+        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID, connection: connection)
+        XCTAssertTrue(permits([peerID]))
     }
 
     func testStructuralMarkCapabilityRebindsSameStableDeviceWithoutRediscovery() {

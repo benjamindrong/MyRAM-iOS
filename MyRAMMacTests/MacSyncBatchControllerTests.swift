@@ -2519,6 +2519,34 @@ final class MacSyncBatchControllerTests: XCTestCase {
         )
     }
 
+    // A reconnecting iPhone may reuse its MCPeerID. Pinned-text capability
+    // announced on an earlier connection never authorizes the later one.
+    func testMacPinnedTextCapabilityIgnoresAnnouncementFromEarlierConnectionOfSamePeer() async throws {
+        let fixture = try makeMYR233BootstrapFixture(unsentBatches: [], localBatches: [], peerDeviceID: UUID().uuidString)
+        defer {
+            fixture.controller.stopNetworking()
+            try? FileManager.default.removeItem(at: fixture.directory)
+        }
+        fixture.controller.setBootstrapRetryDelayNanosecondsForTesting([60_000_000_000])
+        await fixture.controller.connectPinnedTextTransferPeerForTesting(fixture.peer)
+        XCTAssertTrue(fixture.controller.permitsPinnedTextTransferForTesting(with: fixture.peer))
+        let first = try XCTUnwrap(fixture.controller.peerConnectionForTesting(fixture.peer))
+
+        fixture.controller.recordPeerConnectionStateForTesting(.notConnected, for: fixture.peer)
+        fixture.controller.recordPeerConnectionStateForTesting(.connected, for: fixture.peer)
+        let second = try XCTUnwrap(fixture.controller.peerConnectionForTesting(fixture.peer))
+        XCTAssertNotEqual(first, second)
+        XCTAssertFalse(fixture.controller.permitsPinnedTextTransferForTesting(with: fixture.peer))
+
+        await fixture.controller.handleBootstrapCapabilityAnnouncementForTesting(
+            from: fixture.peer, announcement: .init(), receivedOn: first)
+        XCTAssertFalse(fixture.controller.permitsPinnedTextTransferForTesting(with: fixture.peer))
+
+        await fixture.controller.handleBootstrapCapabilityAnnouncementForTesting(
+            from: fixture.peer, announcement: .init(), receivedOn: second)
+        XCTAssertTrue(fixture.controller.permitsPinnedTextTransferForTesting(with: fixture.peer))
+    }
+
     func testMYR226MacFirstTransferRefreshesAlreadyConnectedBootstrap() async throws {
         let peerDeviceID = UUID().uuidString
         let fixture = try makeMYR233BootstrapFixture(unsentBatches: [], localBatches: [], peerDeviceID: peerDeviceID)

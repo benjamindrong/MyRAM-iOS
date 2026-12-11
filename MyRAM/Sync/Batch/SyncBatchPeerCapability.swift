@@ -279,7 +279,10 @@ struct SyncBatchPeerCapabilityRegistry: Sendable {
     private var connectedSessionPeerDeviceIDs: Set<String> = []
     private var currentSessionV2PeerDeviceIDs: Set<String> = []
     private var currentSessionStructuralMarkPeerDeviceIDs: Set<String> = []
-    private var currentSessionPinnedTextTransferPeerDeviceIDs: Set<String> = []
+    /// Bound to the connection the announcement arrived on: a reconnect of the
+    /// same device is a new process until it announces again.
+    private var currentSessionPinnedTextTransferConnectionByPeerDeviceID:
+        [String: SyncPeerConnectionLedger.Connection] = [:]
     private var structuralMarkDiscoveryEvidenceByPeerDeviceID:
         [String: StructuralMarkCapabilityEvidence] = [:]
     private var structuralMarkBootstrapEvidenceByPeerDeviceID:
@@ -314,18 +317,24 @@ struct SyncBatchPeerCapabilityRegistry: Sendable {
     }
 
     mutating func recordPinnedTextTransferSchemaVersion(
-        _ version: Int?, forPeerDeviceID peerDeviceID: String
+        _ version: Int?,
+        forPeerDeviceID peerDeviceID: String,
+        connection: SyncPeerConnectionLedger.Connection
     ) {
         guard connectedSessionPeerDeviceIDs.contains(peerDeviceID) else { return }
         if version == SyncPinnedTextTransferTransportCapability.schemaVersion {
-            currentSessionPinnedTextTransferPeerDeviceIDs.insert(peerDeviceID)
+            currentSessionPinnedTextTransferConnectionByPeerDeviceID[peerDeviceID] = connection
         } else {
-            currentSessionPinnedTextTransferPeerDeviceIDs.remove(peerDeviceID)
+            currentSessionPinnedTextTransferConnectionByPeerDeviceID.removeValue(forKey: peerDeviceID)
         }
     }
 
-    func hasCurrentSessionPinnedTextTransferSupport(forPeerDeviceID peerDeviceID: String) -> Bool {
-        currentSessionPinnedTextTransferPeerDeviceIDs.contains(peerDeviceID)
+    func hasCurrentSessionPinnedTextTransferSupport(
+        forPeerDeviceID peerDeviceID: String,
+        currentConnection: SyncPeerConnectionLedger.Connection?
+    ) -> Bool {
+        guard let currentConnection else { return false }
+        return currentSessionPinnedTextTransferConnectionByPeerDeviceID[peerDeviceID] == currentConnection
     }
 
     /// Neither discovery nor retained evidence from a previous session permits
@@ -333,13 +342,15 @@ struct SyncBatchPeerCapabilityRegistry: Sendable {
     func permitsPinnedTextTransfer(
         forPeerDeviceID peerDeviceID: String,
         connectedPeerDeviceIDs: [String],
+        currentConnection: SyncPeerConnectionLedger.Connection?,
         activationEnabled: Bool
     ) -> Bool {
         activationEnabled && SyncBatchAnchoredPayloadCapability.isEnabled
             && SyncStructuralMarkTransportCapability.isEnabled
             && connectedPeerDeviceIDs == [peerDeviceID]
             && UUID(uuidString: peerDeviceID) != nil
-            && currentSessionPinnedTextTransferPeerDeviceIDs.contains(peerDeviceID)
+            && hasCurrentSessionPinnedTextTransferSupport(
+                forPeerDeviceID: peerDeviceID, currentConnection: currentConnection)
             && hasExplicitCurrentSessionV2Support(forPeerDeviceID: peerDeviceID)
             && hasExplicitCurrentSessionStructuralMarkSupport(forPeerDeviceID: peerDeviceID)
             && bootstrapSessionEvidenceByPeerDeviceID[peerDeviceID] == .v1Supported
@@ -419,7 +430,7 @@ struct SyncBatchPeerCapabilityRegistry: Sendable {
         connectedSessionPeerDeviceIDs.remove(peerDeviceID)
         currentSessionV2PeerDeviceIDs.remove(peerDeviceID)
         currentSessionStructuralMarkPeerDeviceIDs.remove(peerDeviceID)
-        currentSessionPinnedTextTransferPeerDeviceIDs.remove(peerDeviceID)
+        currentSessionPinnedTextTransferConnectionByPeerDeviceID.removeValue(forKey: peerDeviceID)
         bootstrapDiscoveryEvidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)
         bootstrapSessionEvidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)
     }
@@ -429,7 +440,7 @@ struct SyncBatchPeerCapabilityRegistry: Sendable {
         connectedSessionPeerDeviceIDs.remove(peerDeviceID)
         currentSessionV2PeerDeviceIDs.remove(peerDeviceID)
         currentSessionStructuralMarkPeerDeviceIDs.remove(peerDeviceID)
-        currentSessionPinnedTextTransferPeerDeviceIDs.remove(peerDeviceID)
+        currentSessionPinnedTextTransferConnectionByPeerDeviceID.removeValue(forKey: peerDeviceID)
         structuralMarkDiscoveryEvidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)
         structuralMarkBootstrapEvidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)
         bootstrapDiscoveryEvidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)
