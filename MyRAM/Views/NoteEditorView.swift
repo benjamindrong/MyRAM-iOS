@@ -730,7 +730,7 @@ struct NoteEditorView: View {
         return AnyView(
             VStack(spacing: 8) {
                 if showingFormattingControls {
-                    overflowFormattingControls
+                    NativeFormattingPanel { overflowFormattingControls }
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
@@ -2055,7 +2055,7 @@ struct NoteEditorView: View {
                 checklistToggleToken += 1
             }
 
-            Button {
+            NativeEditorButton(identifier: "keyboard-control-overflow-toggle", title: showingFormattingControls ? "Hide Formatting" : "Show Formatting") {
                 captureSelectionToggleToken += 1
                 withAnimation(.easeInOut(duration: 0.2)) {
                     showingFormattingControls.toggle()
@@ -2066,8 +2066,7 @@ struct NoteEditorView: View {
                     .frame(width: 26, height: 26)
                     .modifier(ChromeControlPlate(style: editorChromeStyle, cornerRadius: 7))
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("keyboard-control-overflow-toggle")
+            .frame(width: 26, height: 26)
         }
 #endif
     }
@@ -2304,15 +2303,14 @@ struct NoteEditorView: View {
         isStrikethroughLabel: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
+        NativeEditorButton(identifier: identifier, title: label, selected: isActive, action: action) {
             Text(label)
                 .font(.headline.weight(.semibold))
                 .strikethrough(isStrikethroughLabel)
                 .frame(width: 34, height: 34)
                 .modifier(ChromeControlPlate(style: editorChromeStyle, isActive: isActive))
         }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(identifier)
+        .frame(width: 34, height: 34)
     }
 
     private var textColorSwatches: [TextColorSwatch] {
@@ -4994,4 +4992,69 @@ func chromeAccentPinnedShineGradient(for colorScheme: ColorScheme) -> LinearGrad
         startPoint: .topLeading,
         endPoint: .bottomTrailing
     )
+}
+
+/// A real control with SwiftUI chrome and a stable UIKit primary action.
+struct NativeEditorButton<Label: View>: UIViewRepresentable {
+    let identifier: String
+    let title: String
+    var selected = false
+    let action: () -> Void
+    @ViewBuilder let label: () -> Label
+    @Environment(\.isEnabled) private var enabled
+
+    init(identifier: String, title: String, selected: Bool = false,
+         action: @escaping () -> Void, @ViewBuilder label: @escaping () -> Label) {
+        self.identifier = identifier
+        self.title = title
+        self.selected = selected
+        self.action = action
+        self.label = label
+    }
+
+    final class Coordinator {
+        var action: (() -> Void)?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIButton {
+        let button = UIButton(type: .custom, primaryAction: UIAction { [weak coordinator = context.coordinator] _ in
+            coordinator?.action?()
+        })
+        return button
+    }
+
+    func updateUIView(_ button: UIButton, context: Context) {
+        context.coordinator.action = action
+        button.isEnabled = enabled
+        button.isSelected = selected
+        button.accessibilityIdentifier = identifier
+        button.accessibilityLabel = title
+        let configuration = UIHostingConfiguration { label() }.margins(.all, 0)
+        if let content = button.subviews.first(where: { $0 is UIContentView }) as? UIContentView {
+            content.configuration = configuration
+        } else {
+            let content = configuration.makeContentView()
+            content.isUserInteractionEnabled = false
+            content.accessibilityElementsHidden = true
+            content.frame = button.bounds
+            content.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            button.addSubview(content)
+        }
+    }
+}
+
+private struct NativeFormattingPanel<Content: View>: UIViewRepresentable {
+    @ViewBuilder let content: () -> Content
+
+    func makeUIView(context: Context) -> UIView & UIContentView {
+        let panel = UIHostingConfiguration { content() }.margins(.all, 0).makeContentView()
+        panel.accessibilityIdentifier = "keyboard-control-overflow-panel"
+        return panel
+    }
+
+    func updateUIView(_ panel: UIView & UIContentView, context: Context) {
+        panel.configuration = UIHostingConfiguration { content() }.margins(.all, 0)
+    }
 }

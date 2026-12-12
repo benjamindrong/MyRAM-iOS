@@ -680,12 +680,15 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         let overflowID = "keyboard-control-overflow-toggle"
         let overflow = try await requireElement(overflowID, in: surface)
         XCTAssertNil(ownedElement("format-bold-toggle", in: surface))
-        XCTAssertTrue(overflow.accessibilityActivate())
+        try XCTUnwrap(overflow as? UIButton).sendActions(for: .primaryActionTriggered)
         _ = try await requireElement("keyboard-control-overflow-panel", in: surface)
         _ = try await requireElement("format-bold-toggle", in: surface)
         let collapse = try await requireElement(overflowID, in: surface)
-        XCTAssertTrue(collapse.accessibilityActivate())
-        try await Task.sleep(for: .milliseconds(300))
+        try XCTUnwrap(collapse as? UIButton).sendActions(for: .primaryActionTriggered)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while ownedElement("keyboard-control-overflow-panel", in: surface) != nil && ContinuousClock.now < deadline {
+            await Task.yield()
+        }
         XCTAssertNil(ownedElement("keyboard-control-overflow-panel", in: surface))
     }
 

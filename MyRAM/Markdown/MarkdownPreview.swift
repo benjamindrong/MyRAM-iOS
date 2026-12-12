@@ -595,6 +595,10 @@ private struct MarkdownTableView: View {
         in row: MarkdownPreviewTableRow
     ) -> some View {
         Group {
+#if os(iOS)
+            NativeTableCell(content: cell.content, header: row.isHeader,
+                            identifier: "markdown-preview-table-cell-\(row.index)-\(cell.columnIndex)")
+#else
             if row.isHeader {
                 Text(cell.content)
                     .font(.body)
@@ -603,6 +607,7 @@ private struct MarkdownTableView: View {
                 Text(cell.content)
                     .font(.body)
             }
+        #endif
         }
         .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
         .padding(.horizontal, 8)
@@ -645,3 +650,28 @@ struct MarkdownPreviewReminder: View {
 #endif
     }
 }
+
+#if os(iOS)
+import UIKit
+
+private struct NativeTableCell: UIViewRepresentable {
+    let content: AttributedString
+    let header: Bool
+    let identifier: String
+
+    func makeUIView(context: Context) -> UILabel {
+        let label = UILabel()
+        label.numberOfLines = 0
+        label.adjustsFontForContentSizeCategory = true
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return label
+    }
+
+    func updateUIView(_ label: UILabel, context: Context) {
+        label.font = .preferredFont(forTextStyle: header ? .headline : .body)
+        label.attributedText = NSAttributedString(content)
+        label.accessibilityIdentifier = identifier
+        label.accessibilityLabel = String(content.characters)
+    }
+}
+#endif
