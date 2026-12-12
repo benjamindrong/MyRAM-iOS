@@ -711,6 +711,9 @@ private struct NativePreviewText: UIViewRepresentable {
         var styled = content
         for run in content.runs {
             let intent = run.inlinePresentationIntent ?? []
+            // Resolve Markdown styling once. Otherwise UITextView can apply the
+            // original inline intent again and replace the combined heading traits.
+            styled[run.range].inlinePresentationIntent = nil
             var base = font
             if intent.contains(.code) {
                 base = .monospacedSystemFont(ofSize: font.pointSize, weight: .regular)
