@@ -739,8 +739,13 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
 
     private func press(_ identifier: String, label: String? = nil, line: UInt = #line) async throws {
         let button = try await awaitOwnedView(UIButton.self, line: line) {
-            $0.accessibilityIdentifier == identifier && $0.isEnabled && $0.window != nil &&
-            (label == nil || $0.accessibilityLabel == label)
+            guard $0.accessibilityIdentifier == identifier, $0.isEnabled, $0.isUserInteractionEnabled,
+                  label == nil || $0.accessibilityLabel == label,
+                  let window = $0.window, window.isKeyWindow, !$0.bounds.isEmpty,
+                  var owner = window.rootViewController else { return false }
+            while let presented = owner.presentedViewController { owner = presented }
+            return !owner.isBeingPresented && !owner.isBeingDismissed && owner.transitionCoordinator == nil
+                && $0.isDescendant(of: owner.view)
         }
         button.sendActions(for: .primaryActionTriggered)
     }
@@ -753,13 +758,18 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
     }
 
     private func submitName(_ name: String, placeholder: String, previous: String = "") async throws {
-        let field = try await awaitOwnedView(UITextField.self) { $0.placeholder == placeholder && $0.isFirstResponder }
+        let field = try await awaitOwnedView(UITextField.self) {
+            $0.placeholder == placeholder && $0.isEnabled && $0.window?.isKeyWindow == true
+        }
         var presenter = field.window?.rootViewController
         while let next = presenter?.presentedViewController { presenter = next }
         let alert = try XCTUnwrap(presenter as? UIAlertController)
         let creating = placeholder == "Folder Name" && previous.isEmpty
         XCTAssertEqual(alert.title, placeholder == "Title" ? "Edit Title" : (creating ? "New Folder" : "Rename Folder"))
         XCTAssertTrue(alert.textFields?.first === field)
+        try await waitUntil { !alert.isBeingPresented && alert.transitionCoordinator == nil }
+        if !field.isFirstResponder { XCTAssertTrue(field.becomeFirstResponder()) }
+        XCTAssertTrue(field.isFirstResponder)
         XCTAssertEqual(field.text, previous)
         field.selectAll(nil)
         field.insertText(name)
