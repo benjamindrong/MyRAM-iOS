@@ -335,9 +335,9 @@ struct NotesListView: View {
                                 }
                                 .accessibilityIdentifier("startup-review-protected-notes")
                             } else {
-                                Button("Retry Sync") {
+                                NativeEditorButton(identifier: "startup-retry-sync", title: "Retry Sync") {
                                     Task { @MainActor in await state.bootstrapAfterRecovery() }
-                                }
+                                } label: { Text("Retry Sync") }
                                 .accessibilityIdentifier("startup-retry-sync")
                             }
                         }

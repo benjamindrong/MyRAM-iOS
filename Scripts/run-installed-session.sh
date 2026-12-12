@@ -6,6 +6,13 @@ if [[ "${1:-}" == --help ]]; then
   exit 0
 fi
 [[ $# == 1 && "$1" =~ ^[[:xdigit:]]{8}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{4}-[[:xdigit:]]{12}$ ]]
+# Bash can read a long file incrementally. Execute the complete immutable Git blob.
+if [[ "$0" != myram-installed-worker ]]; then
+  revision=$(jq -er .candidate "$NATIVE_UI_RUN/manifests/ownership.json")
+  [[ "$revision" =~ ^[0-9a-f]{40}$ && "$(git rev-parse HEAD)" == "$revision" ]]
+  worker=$(git show "$revision:Scripts/run-installed-session.sh")
+  exec /bin/bash -c "$worker" myram-installed-worker "$1"
+fi
 device=$1
 source_root=$(git rev-parse --show-toplevel)
 candidate=$(git rev-parse HEAD)
@@ -106,13 +113,53 @@ xcrun simctl install "$device" "$app"
 installed=$(xcrun simctl get_app_container "$device" "$bundle" app)
 identity "$installed" > "$run/manifests/installed-identity.sha256"
 cmp -s "$run/manifests/build-identity.sha256" "$run/manifests/installed-identity.sha256"
+# Stage only an exclusively-created fixture in this run's verified disposable container.
+journal_fixture() {
+  local container
+  container=$(xcrun simctl get_app_container "$device" "$bundle" data) || return 1
+  python3 - "$container" "$device" "$bundle" "$1" <<'PYJOURNAL'
+from pathlib import Path
+import sys, plistlib
+container, device, bundle, mode = sys.argv[1:]
+root = Path(container).resolve(strict=True)
+expected = Path.home() / "Library/Developer/CoreSimulator/Devices" / device / "data/Containers/Data/Application"
+assert root.parent == expected.resolve(strict=True)
+metadata = plistlib.loads((root / ".com.apple.mobile_container_manager.metadata.plist").read_bytes())
+assert metadata["MCMMetadataIdentifier"] == bundle
+directory = root / "Library/Application Support/MyRAM"
+assert directory.resolve() == directory
+journal = directory / "pending-sync-recovery-journal.json"
+payload = b'{"syntheticInterruptedJournal":true}'
+if mode == "stage":
+    directory.mkdir(parents=True, exist_ok=True)
+    with journal.open("xb") as stream:
+        stream.write(payload)
+else:
+    assert not journal.is_symlink() and journal.read_bytes() == payload
+    if mode == "recover":
+        journal.unlink()
+print(mode, "verified isolated journal")
+PYJOURNAL
+}
 scenario_status=0
-for scenario in testInstalledFolderRename testInstalledListDiagnostics testInstalledEditorDiagnostics \
-  testInstalledKeyboardDismissal testInstalledOfflineWrite testInstalledOfflineRead \
+for scenario in testInstalledKeyboardDismissal testInstalledOfflineWrite testInstalledOfflineRead testInstalledOfflineRecovered \
+  testInstalledHeadingAndList testInstalledNestedList testInstalledPreviewSearchAndSelection testInstalledRapidToggle \
+  testInstalledFolderRename testInstalledListDiagnostics testInstalledEditorDiagnostics \
   testInstalledFormattingOverflow testInstalledRenderedPreview; do
-  xcodebuild test-without-building -xctestrun "$unit_config" -destination "platform=iOS Simulator,id=$device" \
+  case "$scenario" in
+    testInstalledOfflineWrite) journal_fixture stage >> "$run/raw/journal.log" ;;
+    testInstalledOfflineRead) journal_fixture check >> "$run/raw/journal.log" ;;
+    testInstalledOfflineRecovered) journal_fixture recover >> "$run/raw/journal.log" ;;
+  esac
+  python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=180).returncode)' \
+    xcodebuild test-without-building -xctestrun "$unit_config" -destination "platform=iOS Simulator,id=$device" \
     -parallel-testing-enabled NO "-only-testing:MyRAMTests/MarkdownPreviewUIKitHarnessTests/$scenario" \
     -resultBundlePath "$run/raw/$scenario.xcresult" > "$run/raw/$scenario.log" 2>&1 || scenario_status=1
+  if ! xcrun xcresulttool get test-results tests --path "$run/raw/$scenario.xcresult" > "$run/raw/$scenario.json" ||
+     ! jq -e --arg name "$scenario()" '[.. | objects | select(.nodeType? == "Test Case")] |
+       length == 1 and .[0].name == $name and .[0].result == "Passed"' "$run/raw/$scenario.json" >/dev/null; then
+    scenario_status=1
+  fi
 done
 python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=150).returncode)' \
   xcodebuild test-without-building -xctestrun "$unit_config" -destination "platform=iOS Simulator,id=$device" \

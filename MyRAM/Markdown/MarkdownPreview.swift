@@ -499,12 +499,17 @@ private struct MarkdownBlockView: View {
             Text(block.content)
                 .font(.body)
         case .heading(let level):
+#if os(iOS)
+            NativePreviewText(content: block.content, style: level == 1 ? .title1 : level == 2 ? .title2 : level == 3 ? .title3 : .headline,
+                              identifier: "markdown-preview-heading", bold: true)
+#else
             Text(block.content)
                 .font(headingFont(level: level))
                 .fontWeight(.bold)
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel(String(block.content.characters))
                 .accessibilityIdentifier("markdown-preview-heading")
+#endif
         case .orderedListItem(let metadata):
             HStack(alignment: .top, spacing: 6) {
                 if case .ordered(let ordinal) = metadata.style {
@@ -513,8 +518,13 @@ private struct MarkdownBlockView: View {
                         .foregroundStyle(.secondary)
                         .frame(minWidth: 20, alignment: .trailing)
                 }
+#if os(iOS)
+                NativePreviewText(content: block.content, style: .body,
+                                  identifier: "markdown-preview-ordered-list-item", spoken: orderedAccessibilityLabel(metadata: metadata))
+#else
                 Text(block.content)
                     .font(.body)
+#endif
             }
             .padding(.leading, CGFloat(max(0, metadata.depth - 1)) * 16)
             .accessibilityElement(children: .combine)
@@ -526,8 +536,13 @@ private struct MarkdownBlockView: View {
                     .font(.body)
                     .foregroundStyle(.secondary)
                     .frame(width: 12, alignment: .center)
+#if os(iOS)
+                NativePreviewText(content: block.content, style: .body,
+                                  identifier: "markdown-preview-unordered-list-item", spoken: "• \(String(block.content.characters))")
+#else
                 Text(block.content)
                     .font(.body)
+#endif
             }
             .padding(.leading, CGFloat(max(0, metadata.depth - 1)) * 16)
             .accessibilityElement(children: .combine)
@@ -596,7 +611,7 @@ private struct MarkdownTableView: View {
     ) -> some View {
         Group {
 #if os(iOS)
-            NativeTableCell(content: cell.content, header: row.isHeader,
+            NativePreviewText(content: cell.content, style: row.isHeader ? .headline : .body,
                             identifier: "markdown-preview-table-cell-\(row.index)-\(cell.columnIndex)")
 #else
             if row.isHeader {
@@ -607,7 +622,7 @@ private struct MarkdownTableView: View {
                 Text(cell.content)
                     .font(.body)
             }
-        #endif
+#endif
         }
         .frame(maxWidth: .infinity, minHeight: 28, alignment: .leading)
         .padding(.horizontal, 8)
@@ -654,10 +669,12 @@ struct MarkdownPreviewReminder: View {
 #if os(iOS)
 import UIKit
 
-private struct NativeTableCell: UIViewRepresentable {
+private struct NativePreviewText: UIViewRepresentable {
     let content: AttributedString
-    let header: Bool
+    let style: UIFont.TextStyle
     let identifier: String
+    var spoken: String? = nil
+    var bold = false
 
     func makeUIView(context: Context) -> UILabel {
         let label = UILabel()
@@ -668,10 +685,11 @@ private struct NativeTableCell: UIViewRepresentable {
     }
 
     func updateUIView(_ label: UILabel, context: Context) {
-        label.font = .preferredFont(forTextStyle: header ? .headline : .body)
+        let font = UIFont.preferredFont(forTextStyle: style)
+        label.font = bold ? UIFont(descriptor: font.fontDescriptor.withSymbolicTraits(.traitBold) ?? font.fontDescriptor, size: 0) : font
         label.attributedText = NSAttributedString(content)
         label.accessibilityIdentifier = identifier
-        label.accessibilityLabel = String(content.characters)
+        label.accessibilityLabel = spoken ?? String(content.characters)
     }
 }
 #endif

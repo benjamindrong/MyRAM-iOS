@@ -1419,19 +1419,25 @@ struct NoteEditorView: View {
         }
     }
 
+    private var topBarLabels: [String: String] {
+        ["topbar-new-note": "New Note", "topbar-new-folder": "New Folder",
+         "topbar-export-note": "Share Note", "topbar-export-markdown": "Export Markdown",
+         "topbar-search-note": "Search Note"]
+    }
+
     private func topBarActionButton(
         systemImage: String,
         identifier: String,
         isDisabled: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
+        NativeEditorButton(identifier: identifier, title: topBarLabels[identifier] ?? systemImage, action: action) {
             Image(systemName: systemImage)
                 .font(.system(size: 15, weight: .semibold))
                 .frame(width: 28, height: 28)
                 .modifier(ChromeControlPlate(style: editorChromeStyle))
         }
-        .buttonStyle(.plain)
+        .frame(width: 28, height: 28)
         .foregroundStyle(.primary)
         .opacity(isDisabled ? 0.4 : 1)
         .disabled(isDisabled)
