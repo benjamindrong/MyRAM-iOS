@@ -353,12 +353,15 @@ final class MYR229MacQueueDrainRegressionTests: XCTestCase {
             foundPeer: peer,
             withDiscoveryInfo: SyncBatchPeerCapabilityCodec.productionDiscoveryInfo
         )
-        await waitUntil {
-            controller.effectivePeerCapability(
-                forPeerDeviceID: "myr-229-mac"
-            ).supportsV2
-        }
+        // Discovery authorizes nothing; the connected peer's announcement on
+        // its live connection resolves v2 and bootstrap and starts bootstrap.
+        XCTAssertFalse(controller.hasExplicitPeerV2Support(forPeerDeviceID: "myr-229-mac"))
         controller.session(controller.retainedSessionForInvitationTests, peer: peer, didChange: .connected)
+        await controller.handleBootstrapCapabilityAnnouncementForTesting(
+            from: peer,
+            announcement: .init(pinnedTextTransferSchemaVersion: nil),
+            receivedOn: controller.peerConnectionForTesting(peer))
+        XCTAssertTrue(controller.hasExplicitPeerV2Support(forPeerDeviceID: "myr-229-mac"))
         await fulfillment(of: [bootstrapSent], timeout: 1)
         let snapshotID = try XCTUnwrap(bootstrapSnapshotID)
         await controller.handleBootstrapAcknowledgementForTesting(

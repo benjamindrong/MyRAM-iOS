@@ -51,40 +51,56 @@ struct SyncBatchPeerCapability: Equatable, Sendable {
         schemas.contains(.v2)
     }
 
-    fileprivate func intersecting(
-        _ other: SyncBatchPeerCapability
-    ) -> SyncBatchPeerCapability {
-        SyncBatchPeerCapability(
-            uncheckedSchemas: schemas.intersection(other.schemas)
-        )
+}
+
+/// The stable device identity carried in an MCPeerID display name
+/// ("<name>|<device ID>"). Both platform peer identities parse it here.
+struct SyncPeerDisplayName: Sendable {
+    let displayName: String
+    let deviceID: String
+
+    init(peerID: MCPeerID) {
+        let parts = peerID.displayName.split(separator: "|", maxSplits: 1).map(String.init)
+        displayName = parts.first ?? peerID.displayName
+        deviceID = parts.count > 1 ? parts[1] : peerID.displayName
     }
 }
 
-/// Identifies the live connection a session message arrived on. The controllers
-/// reuse one MCSession, and a relaunched peer keeps its archived MCPeerID, so
-/// neither object identifies a connection. MultipeerConnectivity delivers a
-/// session's delegate callbacks serially in transport order: each peer state
-/// change is recorded synchronously there, and each received message captures
-/// the connection that was current when it arrived. A message is current only
-/// while that exact connection still is.
+/// Identifies each stable device's live connection. The controllers reuse one
+/// MCSession, and a relaunched peer may keep its archived MCPeerID or present a
+/// new one, so neither object identifies a connection. MultipeerConnectivity
+/// delivers a session's delegate callbacks serially in transport order: each
+/// peer state change is recorded synchronously there, and each received message
+/// captures the connection that was current when it arrived. A message, and any
+/// capability it announced, is current only while that exact connection is the
+/// device's live connection. A newer connection of the same device supersedes
+/// an older one; the older one's late disconnect cannot end the newer.
 final class SyncPeerConnectionLedger: @unchecked Sendable {
     struct Connection: Equatable, Sendable {
         fileprivate let generation: UInt64
     }
 
+    private struct Entry {
+        let peerID: MCPeerID
+        let connection: Connection
+    }
+
     private let lock = NSLock()
     private var generation: UInt64 = 0
-    private var connectionByPeerID: [MCPeerID: Connection] = [:]
+    private var entryByDeviceID: [String: Entry] = [:]
 
     /// Call synchronously from `session(_:peer:didChange:)`.
     func recordState(_ state: MCSessionState, for peerID: MCPeerID) {
+        let deviceID = SyncPeerDisplayName(peerID: peerID).deviceID
         lock.lock(); defer { lock.unlock() }
         switch state {
         case .connected:
             generation &+= 1
-            connectionByPeerID[peerID] = Connection(generation: generation)
+            entryByDeviceID[deviceID] = Entry(peerID: peerID, connection: Connection(generation: generation))
         case .notConnected:
-            connectionByPeerID.removeValue(forKey: peerID)
+            if entryByDeviceID[deviceID]?.peerID == peerID {
+                entryByDeviceID.removeValue(forKey: deviceID)
+            }
         default:
             break
         }
@@ -93,13 +109,30 @@ final class SyncPeerConnectionLedger: @unchecked Sendable {
     /// Call synchronously from `session(_:didReceive:fromPeer:)`, and when deciding
     /// whether a previously captured connection is still the live one.
     func connection(for peerID: MCPeerID) -> Connection? {
+        let deviceID = SyncPeerDisplayName(peerID: peerID).deviceID
         lock.lock(); defer { lock.unlock() }
-        return connectionByPeerID[peerID]
+        guard let entry = entryByDeviceID[deviceID], entry.peerID == peerID else { return nil }
+        return entry.connection
+    }
+
+    func peerID(forPeerDeviceID peerDeviceID: String) -> MCPeerID? {
+        lock.lock(); defer { lock.unlock() }
+        return entryByDeviceID[peerDeviceID]?.peerID
+    }
+
+    func connection(forPeerDeviceID peerDeviceID: String) -> Connection? {
+        lock.lock(); defer { lock.unlock() }
+        return entryByDeviceID[peerDeviceID]?.connection
     }
 
     func isCurrent(_ connection: Connection?, for peerID: MCPeerID) -> Bool {
         guard let connection else { return false }
         return self.connection(for: peerID) == connection
+    }
+
+    func isCurrent(_ connection: Connection?, forPeerDeviceID peerDeviceID: String) -> Bool {
+        guard let connection else { return false }
+        return self.connection(forPeerDeviceID: peerDeviceID) == connection
     }
 }
 
@@ -237,309 +270,124 @@ enum SyncBatchPeerCapabilityCodec {
     }
 }
 
+/// Capabilities a peer announced on its live connection; the only authority for
+/// batch schema, bootstrap, structural-mark and pinned-text paths. Discovery
+/// info and invitation context are still advertised for routing and older
+/// peers, but are never recorded here: the browser can report a relaunched
+/// peer's cached record from an earlier process, and a retained value from an
+/// earlier session describes that session's process. Evidence is bound to the
+/// connection it arrived on and stops counting the moment that connection is no
+/// longer the device's live one, before any disconnect cleanup runs.
 struct SyncBatchPeerCapabilityRegistry: Sendable {
-    enum BootstrapCapabilityEvidence: Equatable, Sendable {
-        case explicitlyUnsupported
-        case v1Supported
-    }
-
     enum BootstrapSessionEvidence: Equatable, Sendable {
         case fallbackUnsupported
         case v1Supported
     }
 
-    enum EvidenceSource: Hashable, Sendable {
-        case discoveryInformation
-        case invitationContext
-    }
+    private struct ConnectionEvidence: Sendable {
+        let connection: SyncPeerConnectionLedger.Connection
+        /// Nil when the connection did not announce before the fallback deadline.
+        let announcement: SyncPeerBootstrapCapabilityAnnouncement?
 
-    enum StructuralMarkCapabilityEvidence: Equatable, Sendable {
-        case explicitlyUnsupported
-        case v1Supported
-
-        var supportsV1: Bool { self == .v1Supported }
-    }
-
-    enum NormalizedEvidence: Equatable, Sendable {
-        case valid(SyncBatchPeerCapability)
-        case fallbackV1
-
-        var capability: SyncBatchPeerCapability {
-            switch self {
-            case .valid(let capability):
-                capability
-            case .fallbackV1:
-                .v1Only
-            }
+        var bootstrap: BootstrapSessionEvidence { announcement == nil ? .fallbackUnsupported : .v1Supported }
+        var batchCapability: SyncBatchPeerCapability { announcement?.batchCapability ?? .v1Only }
+        var supportsStructuralMarkV1: Bool {
+            announcement?.structuralMarkSchemaVersion == SyncStructuralMarkTransportSchemaVersion.v1.rawValue
+        }
+        var supportsPinnedTextTransfer: Bool {
+            announcement?.pinnedTextTransferSchemaVersion == SyncPinnedTextTransferTransportCapability.schemaVersion
         }
     }
 
-    private var evidenceByPeerDeviceID:
-        [String: [EvidenceSource: NormalizedEvidence]] = [:]
-    private var connectedSessionPeerDeviceIDs: Set<String> = []
-    private var currentSessionV2PeerDeviceIDs: Set<String> = []
-    private var currentSessionStructuralMarkPeerDeviceIDs: Set<String> = []
-    /// Bound to the connection the announcement arrived on: a reconnect of the
-    /// same device is a new process until it announces again.
-    private var currentSessionPinnedTextTransferConnectionByPeerDeviceID:
-        [String: SyncPeerConnectionLedger.Connection] = [:]
-    private var structuralMarkDiscoveryEvidenceByPeerDeviceID:
-        [String: StructuralMarkCapabilityEvidence] = [:]
-    private var structuralMarkBootstrapEvidenceByPeerDeviceID:
-        [String: StructuralMarkCapabilityEvidence] = [:]
-    private var bootstrapDiscoveryEvidenceByPeerDeviceID:
-        [String: BootstrapCapabilityEvidence] = [:]
-    private var bootstrapSessionEvidenceByPeerDeviceID:
-        [String: BootstrapSessionEvidence] = [:]
+    private let connectionLedger: SyncPeerConnectionLedger
+    private var evidenceByPeerDeviceID: [String: ConnectionEvidence] = [:]
 
-    mutating func recordStructuralMarkDiscoveryValue(
-        _ value: String?,
-        forPeerDeviceID peerDeviceID: String
-    ) {
-        structuralMarkDiscoveryEvidenceByPeerDeviceID[peerDeviceID] =
-            value == SyncBatchPeerCapabilityCodec.structuralMarkDiscoveryInfoValue
-                ? .v1Supported
-                : .explicitlyUnsupported
-        guard connectedSessionPeerDeviceIDs.contains(peerDeviceID) else { return }
-        recomputeCurrentSessionStructuralMarkSupport(forPeerDeviceID: peerDeviceID)
+    init(connectionLedger: SyncPeerConnectionLedger) {
+        self.connectionLedger = connectionLedger
     }
 
-    mutating func recordBootstrapStructuralMarkSchemaVersion(
-        _ version: Int?,
-        forPeerDeviceID peerDeviceID: String
-    ) {
-        structuralMarkBootstrapEvidenceByPeerDeviceID[peerDeviceID] =
-            version == SyncStructuralMarkTransportSchemaVersion.v1.rawValue
-                ? .v1Supported
-                : .explicitlyUnsupported
-        guard connectedSessionPeerDeviceIDs.contains(peerDeviceID) else { return }
-        recomputeCurrentSessionStructuralMarkSupport(forPeerDeviceID: peerDeviceID)
-    }
-
-    mutating func recordPinnedTextTransferSchemaVersion(
-        _ version: Int?,
+    /// Records an announcement that arrived on `connection`. Returns false, and
+    /// records nothing, unless that connection is the device's live one.
+    @discardableResult
+    mutating func recordCurrentConnectionAnnouncement(
+        _ announcement: SyncPeerBootstrapCapabilityAnnouncement,
         forPeerDeviceID peerDeviceID: String,
         connection: SyncPeerConnectionLedger.Connection
-    ) {
-        guard connectedSessionPeerDeviceIDs.contains(peerDeviceID) else { return }
-        if version == SyncPinnedTextTransferTransportCapability.schemaVersion {
-            currentSessionPinnedTextTransferConnectionByPeerDeviceID[peerDeviceID] = connection
-        } else {
-            currentSessionPinnedTextTransferConnectionByPeerDeviceID.removeValue(forKey: peerDeviceID)
-        }
-    }
-
-    func hasCurrentSessionPinnedTextTransferSupport(
-        forPeerDeviceID peerDeviceID: String,
-        currentConnection: SyncPeerConnectionLedger.Connection?
     ) -> Bool {
-        guard let currentConnection else { return false }
-        return currentSessionPinnedTextTransferConnectionByPeerDeviceID[peerDeviceID] == currentConnection
+        guard announcement.version == SyncPeerBootstrapCapabilityAnnouncement.currentVersion,
+              connectionLedger.isCurrent(connection, forPeerDeviceID: peerDeviceID) else { return false }
+        evidenceByPeerDeviceID[peerDeviceID] = ConnectionEvidence(connection: connection, announcement: announcement)
+        return true
     }
 
-    /// Neither discovery nor retained evidence from a previous session permits
-    /// this wire family. Reuse the existing single-peer anchored/mark policy.
+    /// The live connection did not announce in time: treat it as a v1-only peer
+    /// without bootstrap until it announces.
+    mutating func recordBootstrapSessionFallbackUnsupported(
+        forPeerDeviceID peerDeviceID: String
+    ) {
+        guard let connection = connectionLedger.connection(forPeerDeviceID: peerDeviceID),
+              liveEvidence(forPeerDeviceID: peerDeviceID) == nil else { return }
+        evidenceByPeerDeviceID[peerDeviceID] = ConnectionEvidence(connection: connection, announcement: nil)
+    }
+
+    /// Disconnect cleanup can run after a reconnect's announcement was recorded;
+    /// it removes only evidence whose connection has ended.
+    mutating func clearEndedConnectionEvidence(forPeerDeviceID peerDeviceID: String) {
+        guard liveEvidence(forPeerDeviceID: peerDeviceID) == nil else { return }
+        evidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)
+    }
+
+    /// What the device's live connection announced, if it has.
+    func currentConnectionAnnouncement(
+        forPeerDeviceID peerDeviceID: String
+    ) -> SyncPeerBootstrapCapabilityAnnouncement? {
+        liveEvidence(forPeerDeviceID: peerDeviceID)?.announcement
+    }
+
+    /// The batch schemas the live connection announced; v1 only otherwise.
+    func effectiveCapability(forPeerDeviceID peerDeviceID: String) -> SyncBatchPeerCapability {
+        liveEvidence(forPeerDeviceID: peerDeviceID)?.batchCapability ?? .v1Only
+    }
+
+    func hasExplicitCurrentSessionV2Support(forPeerDeviceID peerDeviceID: String) -> Bool {
+        liveEvidence(forPeerDeviceID: peerDeviceID)?.batchCapability.supportsV2 == true
+    }
+
+    func hasExplicitCurrentSessionStructuralMarkSupport(forPeerDeviceID peerDeviceID: String) -> Bool {
+        liveEvidence(forPeerDeviceID: peerDeviceID)?.supportsStructuralMarkV1 == true
+    }
+
+    func hasExplicitCurrentSessionBootstrapV1Support(forPeerDeviceID peerDeviceID: String) -> Bool {
+        liveEvidence(forPeerDeviceID: peerDeviceID)?.bootstrap == .v1Supported
+    }
+
+    func isBootstrapCapabilityResolved(forPeerDeviceID peerDeviceID: String) -> Bool {
+        liveEvidence(forPeerDeviceID: peerDeviceID) != nil
+    }
+
+    func hasCurrentSessionPinnedTextTransferSupport(forPeerDeviceID peerDeviceID: String) -> Bool {
+        liveEvidence(forPeerDeviceID: peerDeviceID)?.supportsPinnedTextTransfer == true
+    }
+
+    /// Reuse the existing single-peer anchored/mark policy.
     func permitsPinnedTextTransfer(
         forPeerDeviceID peerDeviceID: String,
         connectedPeerDeviceIDs: [String],
-        currentConnection: SyncPeerConnectionLedger.Connection?,
         activationEnabled: Bool
     ) -> Bool {
         activationEnabled && SyncBatchAnchoredPayloadCapability.isEnabled
             && SyncStructuralMarkTransportCapability.isEnabled
             && connectedPeerDeviceIDs == [peerDeviceID]
             && UUID(uuidString: peerDeviceID) != nil
-            && hasCurrentSessionPinnedTextTransferSupport(
-                forPeerDeviceID: peerDeviceID, currentConnection: currentConnection)
+            && hasCurrentSessionPinnedTextTransferSupport(forPeerDeviceID: peerDeviceID)
             && hasExplicitCurrentSessionV2Support(forPeerDeviceID: peerDeviceID)
             && hasExplicitCurrentSessionStructuralMarkSupport(forPeerDeviceID: peerDeviceID)
-            && bootstrapSessionEvidenceByPeerDeviceID[peerDeviceID] == .v1Supported
+            && hasExplicitCurrentSessionBootstrapV1Support(forPeerDeviceID: peerDeviceID)
     }
 
-    mutating func recordBootstrapDiscoveryValue(
-        _ value: String?,
-        forPeerDeviceID peerDeviceID: String
-    ) {
-        bootstrapDiscoveryEvidenceByPeerDeviceID[peerDeviceID] =
-            value == SyncBatchPeerCapabilityCodec.bootstrapDiscoveryInfoValue
-                ? .v1Supported
-                : .explicitlyUnsupported
-    }
-
-    mutating func recordBootstrapV1Announcement(forPeerDeviceID peerDeviceID: String) {
-        bootstrapSessionEvidenceByPeerDeviceID[peerDeviceID] = .v1Supported
-    }
-
-    mutating func recordBootstrapSessionFallbackUnsupported(
-        forPeerDeviceID peerDeviceID: String
-    ) {
-        guard bootstrapSessionEvidenceByPeerDeviceID[peerDeviceID] != .v1Supported else {
-            return
-        }
-        bootstrapSessionEvidenceByPeerDeviceID[peerDeviceID] = .fallbackUnsupported
-    }
-
-    mutating func recordDiscoveryValue(
-        _ value: String?,
-        forPeerDeviceID peerDeviceID: String
-    ) {
-        let evidence: NormalizedEvidence
-        if let value,
-           let capability = try? SyncBatchPeerCapabilityCodec.decode(value) {
-            evidence = .valid(capability)
-        } else {
-            evidence = .fallbackV1
-        }
-        record(
-            evidence,
-            source: .discoveryInformation,
-            forPeerDeviceID: peerDeviceID
-        )
-    }
-
-    mutating func recordInvitationContext(
-        _ context: Data?,
-        forPeerDeviceID peerDeviceID: String
-    ) {
-        let evidence: NormalizedEvidence
-        if let context,
-           let capability = try? SyncBatchPeerCapabilityCodec
-            .decodeInvitationContext(context) {
-            evidence = .valid(capability)
-        } else {
-            evidence = .fallbackV1
-        }
-        record(
-            evidence,
-            source: .invitationContext,
-            forPeerDeviceID: peerDeviceID
-        )
-    }
-
-    mutating func bindCurrentSessionV2Support(
-        forPeerDeviceID peerDeviceID: String
-    ) {
-        connectedSessionPeerDeviceIDs.insert(peerDeviceID)
-        recomputeCurrentSessionV2Support(forPeerDeviceID: peerDeviceID)
-        recomputeCurrentSessionStructuralMarkSupport(forPeerDeviceID: peerDeviceID)
-    }
-
-    mutating func clearCurrentSessionEvidence(
-        forPeerDeviceID peerDeviceID: String
-    ) {
-        connectedSessionPeerDeviceIDs.remove(peerDeviceID)
-        currentSessionV2PeerDeviceIDs.remove(peerDeviceID)
-        currentSessionStructuralMarkPeerDeviceIDs.remove(peerDeviceID)
-        currentSessionPinnedTextTransferConnectionByPeerDeviceID.removeValue(forKey: peerDeviceID)
-        bootstrapDiscoveryEvidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)
-        bootstrapSessionEvidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)
-    }
-
-    mutating func clearEvidence(forPeerDeviceID peerDeviceID: String) {
-        evidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)
-        connectedSessionPeerDeviceIDs.remove(peerDeviceID)
-        currentSessionV2PeerDeviceIDs.remove(peerDeviceID)
-        currentSessionStructuralMarkPeerDeviceIDs.remove(peerDeviceID)
-        currentSessionPinnedTextTransferConnectionByPeerDeviceID.removeValue(forKey: peerDeviceID)
-        structuralMarkDiscoveryEvidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)
-        structuralMarkBootstrapEvidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)
-        bootstrapDiscoveryEvidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)
-        bootstrapSessionEvidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)
-    }
-
-    mutating func clearDiscoveryEvidence(forPeerDeviceID peerDeviceID: String) {
-        // Browser loss ends only the bootstrap discovery marker. Retained batch
-        // capability evidence remains authoritative for the same stable device
-        // so a later reconnect can rebind it without requiring rediscovery.
-        bootstrapDiscoveryEvidenceByPeerDeviceID.removeValue(forKey: peerDeviceID)
-    }
-
-    func effectiveCapability(
-        forPeerDeviceID peerDeviceID: String
-    ) -> SyncBatchPeerCapability {
+    private func liveEvidence(forPeerDeviceID peerDeviceID: String) -> ConnectionEvidence? {
         guard let evidence = evidenceByPeerDeviceID[peerDeviceID],
-              let first = evidence.values.first else {
-            return .v1Only
-        }
-
-        return evidence.values.dropFirst().reduce(first.capability) {
-            $0.intersecting($1.capability)
-        }
-    }
-
-    func hasExplicitCurrentSessionV2Support(
-        forPeerDeviceID peerDeviceID: String
-    ) -> Bool {
-        currentSessionV2PeerDeviceIDs.contains(peerDeviceID)
-    }
-
-    func hasExplicitCurrentSessionStructuralMarkSupport(
-        forPeerDeviceID peerDeviceID: String
-    ) -> Bool {
-        currentSessionStructuralMarkPeerDeviceIDs.contains(peerDeviceID)
-    }
-
-    mutating func hasExplicitCurrentSessionBootstrapV1Support(
-        forPeerDeviceID peerDeviceID: String
-    ) -> Bool {
-        if bootstrapSessionEvidenceByPeerDeviceID[peerDeviceID] == .v1Supported {
-            return true
-        }
-        guard bootstrapDiscoveryEvidenceByPeerDeviceID[peerDeviceID] == .v1Supported else {
-            return false
-        }
-
-        // All production callers reach this predicate from a connected-peer path.
-        // Bind the positive discovery marker to that MCSession before browser
-        // discovery can disappear independently of the live session.
-        bootstrapSessionEvidenceByPeerDeviceID[peerDeviceID] = .v1Supported
-        return true
-    }
-
-    func isBootstrapCapabilityResolved(forPeerDeviceID peerDeviceID: String) -> Bool {
-        bootstrapSessionEvidenceByPeerDeviceID[peerDeviceID] != nil
-            || bootstrapDiscoveryEvidenceByPeerDeviceID[peerDeviceID] != nil
-    }
-
-    func evidence(
-        from source: EvidenceSource,
-        forPeerDeviceID peerDeviceID: String
-    ) -> NormalizedEvidence? {
-        evidenceByPeerDeviceID[peerDeviceID]?[source]
-    }
-
-    private mutating func record(
-        _ evidence: NormalizedEvidence,
-        source: EvidenceSource,
-        forPeerDeviceID peerDeviceID: String
-    ) {
-        evidenceByPeerDeviceID[peerDeviceID, default: [:]][source] = evidence
-        guard connectedSessionPeerDeviceIDs.contains(peerDeviceID) else { return }
-        recomputeCurrentSessionV2Support(forPeerDeviceID: peerDeviceID)
-    }
-
-    private mutating func recomputeCurrentSessionV2Support(
-        forPeerDeviceID peerDeviceID: String
-    ) {
-        if effectiveCapability(forPeerDeviceID: peerDeviceID).supportsV2 {
-            currentSessionV2PeerDeviceIDs.insert(peerDeviceID)
-        } else {
-            currentSessionV2PeerDeviceIDs.remove(peerDeviceID)
-        }
-    }
-
-    private mutating func recomputeCurrentSessionStructuralMarkSupport(
-        forPeerDeviceID peerDeviceID: String
-    ) {
-        let evidence = [
-            structuralMarkDiscoveryEvidenceByPeerDeviceID[peerDeviceID],
-            structuralMarkBootstrapEvidenceByPeerDeviceID[peerDeviceID]
-        ].compactMap { $0 }
-        guard !evidence.isEmpty,
-              evidence.allSatisfy(\.supportsV1) else {
-            currentSessionStructuralMarkPeerDeviceIDs.remove(peerDeviceID)
-            return
-        }
-        currentSessionStructuralMarkPeerDeviceIDs.insert(peerDeviceID)
+              connectionLedger.isCurrent(evidence.connection, forPeerDeviceID: peerDeviceID) else { return nil }
+        return evidence
     }
 }

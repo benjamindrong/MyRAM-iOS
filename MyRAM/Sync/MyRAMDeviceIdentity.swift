@@ -44,9 +44,9 @@ struct MyRAMPeerIdentity {
     let deviceID: String
 
     init(peerID: MCPeerID) {
-        let parts = peerID.displayName.split(separator: "|", maxSplits: 1).map(String.init)
-        displayName = parts.first ?? peerID.displayName
-        deviceID = parts.count > 1 ? parts[1] : peerID.displayName
+        let parsed = SyncPeerDisplayName(peerID: peerID)
+        displayName = parsed.displayName
+        deviceID = parsed.deviceID
         MyRAMSyncBenchmarkTelemetry.shared.record(
             .peerObserved,
             peerDeviceID: deviceID

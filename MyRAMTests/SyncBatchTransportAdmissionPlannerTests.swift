@@ -487,7 +487,10 @@ final class MYR229QueueDrainRegressionTests: XCTestCase {
 final class MYR232DeliveryLifecycleTests: XCTestCase {
     private let peer = MCPeerID(displayName: "Remote|myr-232-peer")
 
-    func testPendingStructuralMarkBatchSurvivesRestartAndSendsAfterCapabilityAppears() async throws {
+    // A peer announces structural marks together with bootstrap v1, so a batch
+    // pending from before the restart waits for that bootstrap's barrier rather
+    // than being sent ahead of it; manifested history replays after the barrier.
+    func testPendingStructuralMarkBatchSurvivesRestartAndWaitsForAnnouncedBootstrap() async throws {
         let unsentURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("MYR227-v3-restart-\(UUID().uuidString).json")
         let firstPendingURL = FileManager.default.temporaryDirectory
@@ -533,15 +536,19 @@ final class MYR232DeliveryLifecycleTests: XCTestCase {
             nil,
             forPeerDeviceID: "myr-232-peer"
         )
+        secondController.flushAllOutboundWork()
+        await Task.yield()
+        XCTAssertTrue(secondTransport.sentBatchIDs.isEmpty)
+
         secondController.recordStructuralMarkCapabilityForTesting(
             SyncBatchPeerCapabilityCodec.structuralMarkDiscoveryInfoValue,
             forPeerDeviceID: "myr-232-peer"
         )
-
         secondController.flushAllOutboundWork()
-        await waitUntil { secondTransport.sentBatchIDs == [batch.id] }
+        await Task.yield()
 
-        XCTAssertEqual(secondTransport.sentBatchIDs, [batch.id])
+        XCTAssertTrue(secondController.isBootstrapCapabilityResolvedForTesting(peerDeviceID: "myr-232-peer"))
+        XCTAssertTrue(secondTransport.sentBatchIDs.isEmpty)
         XCTAssertEqual(
             secondController.unsentBatchQueueSnapshot().pendingBatches,
             [batch]

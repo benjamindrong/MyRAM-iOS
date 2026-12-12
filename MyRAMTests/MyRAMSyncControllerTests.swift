@@ -1870,7 +1870,7 @@ final class MyRAMSyncControllerTests: XCTestCase {
     private func connectMYR226DispatchPeer(_ controller: MyRAMSyncController, transport: FakeMyRAMSyncTransport,
                                           peer: MCPeerID, deviceID: String) async {
         transport.connectedPeers = [peer]
-        controller.recordPinnedTextTransferPeerDiscoveryForTesting(deviceID: deviceID)
+        controller.announceProductionCapabilitiesWithoutPinnedTextForTesting(deviceID: deviceID)
         await controller.handleBootstrapCapabilityAnnouncementForTesting(from: peer,
             announcement: .init(pinnedTextTransferSchemaVersion: SyncPinnedTextTransferTransportCapability.schemaVersion), currentSession: true)
     }
@@ -1980,7 +1980,7 @@ final class MyRAMSyncControllerTests: XCTestCase {
         let mac = MCPeerID(displayName: "Mac|\(deviceID.uuidString)")
         transport.connectedPeers = [mac]
         controller.recordPeerConnectionStateForTesting(.connected, for: mac)
-        controller.recordPinnedTextTransferPeerDiscoveryForTesting(deviceID: deviceID.uuidString)
+        controller.announceProductionCapabilitiesWithoutPinnedTextForTesting(deviceID: deviceID.uuidString)
         let first = try XCTUnwrap(controller.peerConnectionForTesting(mac))
         await controller.handleBootstrapCapabilityAnnouncementForTesting(
             from: mac, announcement: .init(verificationCandidate: "first-process"), receivedOn: first)

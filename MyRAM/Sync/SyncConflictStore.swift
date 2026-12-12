@@ -838,6 +838,12 @@ final class SyncConflictStore: SyncConflictStoring, SyncConflictLegacyInspecting
         }
     }
 
+    func pinnedTextDeletionBaselinesChecked() throws -> [SyncRemoteTextBaseline] {
+        try loadBaselinesChecked().filter {
+            $0.entityType == .pinnedThought && $0.field == .pinnedText && $0.isDeleted == true
+        }
+    }
+
     func commitLegacyIncomingEffectsChecked(_ effects: LegacyIncomingBufferedEffects) throws {
         try textConflictStore.commitChecked(SyncTextConflictCommitEffects(
             preservedConflicts: effects.preservedConflicts
