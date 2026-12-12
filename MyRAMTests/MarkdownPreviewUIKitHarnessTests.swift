@@ -790,6 +790,21 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
     }
 
     func testInstalledFolderRename() async throws {
+        // Use the supported wide layout to expose the direct action on compact phones.
+        let window = try await awaitOwnedView(UIWindow.self) { $0.isKeyWindow }
+        let scene = try XCTUnwrap(window.windowScene)
+        let original = scene.interfaceOrientation
+        if original.isPortrait {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) { error in
+                XCTFail("Cannot present wide notes toolbar: \(error)")
+            }
+        }
+        defer {
+            if original.isPortrait {
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: original == .portrait ? .portrait : .portraitUpsideDown))
+            }
+        }
+        try await waitUntil { window.bounds.width > window.bounds.height }
         let name = "Synthetic folder"
         try await press("notes-topbar-new-folder")
         try await submitName(name, placeholder: "Folder Name")
@@ -904,6 +919,12 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
 
     func testInstalledCapturedRead() async throws {
         try await verifyDivergenceWarning()
+        // Pinned rows and folders can put the new note outside List's realized cells.
+        let search = try await awaitOwnedView(UITextField.self) { $0.placeholder == "Search Notes" }
+        XCTAssertTrue(search.becomeFirstResponder())
+        search.insertText("Synthetic offline note")
+        XCTAssertEqual(search.text, "Synthetic offline note")
+        XCTAssertTrue(search.resignFirstResponder())
         try await verifySavedOfflineText(recovered: true)
     }
 
