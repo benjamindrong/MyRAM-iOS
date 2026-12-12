@@ -83,7 +83,7 @@ python3 Scripts/configure-myram-verification.py --root "$work/source" --profile 
   --manifest-output "$run/manifests/verification-identity.json" > "$run/raw/configuration.log" 2>&1
 git diff --binary > "$run/raw/identity-overlay.patch"
 derived="$work/derived"
-xcodebuild -project MyRAM.xcodeproj -scheme MyRAM -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$derived" -resultBundlePath "$run/raw/build.xcresult" -disableAutomaticPackageResolution -skipPackageUpdates CODE_SIGNING_ALLOWED=NO build-for-testing > "$run/raw/build.log" 2>&1
+xcodebuild -project MyRAM.xcodeproj -scheme MyRAM -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$derived" -resultBundlePath "$run/raw/build.xcresult" -disableAutomaticPackageResolution -skipPackageUpdates CODE_SIGNING_ALLOWED=NO 'OTHER_SWIFT_FLAGS=$(inherited) -D MYRAM_INSTALLED_VERIFICATION' build-for-testing > "$run/raw/build.log" 2>&1
 app="$derived/Build/Products/Debug-iphonesimulator/MyRAM.app"
 products="$derived/Build/Products"
 unit_config="$products/OwnedEditorOnly.xctestrun"
@@ -99,6 +99,11 @@ unit = data['MyRAMTests']
 assert not unit.get('IsUITestBundle', False)
 assert not any('Runner.app' in path or 'MyRAMUITests' in path for path in unit['DependentProductPaths'])
 destination.write_bytes(plistlib.dumps({'MyRAMTests': unit, '__xctestrun_metadata__': data['__xctestrun_metadata__']}))
+for store in ("offline", "captured"):
+    unit.setdefault("EnvironmentVariables", {})["MYRAM_INSTALLED_STORE"] = store
+    (products / (store + ".xctestrun")).write_bytes(plistlib.dumps({
+        "MyRAMTests": unit, "__xctestrun_metadata__": data["__xctestrun_metadata__"]
+    }))
 PYCONFIG
 cp "$unit_config" "$run/raw/"
 if xcrun simctl get_app_container "$device" "$bundle" app > "$run/raw/preinstall.log" 2>&1; then exit 1; fi
@@ -117,17 +122,41 @@ cmp -s "$run/manifests/build-identity.sha256" "$run/manifests/installed-identity
 journal_fixture() {
   local container
   container=$(xcrun simctl get_app_container "$device" "$bundle" data) || return 1
-  python3 - "$container" "$device" "$bundle" "$1" <<'PYJOURNAL'
+  python3 - "$container" "$device" "$bundle" "$1" "$run/manifests/verification-identity.json" <<'PYJOURNAL'
 from pathlib import Path
 import sys, plistlib
-container, device, bundle, mode = sys.argv[1:]
+import json
+container, device, bundle, mode, identity = sys.argv[1:]
 root = Path(container).resolve(strict=True)
 expected = Path.home() / "Library/Developer/CoreSimulator/Devices" / device / "data/Containers/Data/Application"
 assert root.parent == expected.resolve(strict=True)
 metadata = plistlib.loads((root / ".com.apple.mobile_container_manager.metadata.plist").read_bytes())
 assert metadata["MCMMetadataIdentifier"] == bundle
-directory = root / "Library/Application Support/MyRAM"
+storage = json.loads(Path(identity).read_bytes())["storage"]["verification_root"]
+assert storage and Path(storage).name == storage and storage not in (".", "..", "MyRAM")
+directory = root / "Library/Application Support" / storage
 assert directory.resolve() == directory
+if mode == "captured":
+    import hashlib, sqlite3
+    source = Path("/Users/Shared/Dev/Evidence/MyRAM/MYR-238/MYR238-ColdCapture-20261031T173436040581Z-16437")
+    assert source.resolve(strict=True) == Path("/Volumes/DevArchive/Evidence") / source.relative_to("/Users/Shared/Dev/Evidence")
+    index = (source / "raw/group-file-index.json").read_bytes()
+    assert hashlib.sha256(index).hexdigest() == "167697597fe08806887db8055e3de0a9c80d6d89ca5a2a72d1477cdb4ce8feba"
+    entries = {item["path"]: item for item in json.loads(index)}
+    for suffix in ("", "-wal", "-shm"):
+        name = "Library/Application Support/MyRAM_Main.store" + suffix
+        original = source / "raw/group-container" / name
+        assert not original.is_symlink()
+        data = original.read_bytes()
+        assert hashlib.sha256(data).hexdigest() == entries[name]["sha256"]
+        with (directory.parent / ("captured.store" + suffix)).open("xb") as output:
+            output.write(data)
+    with sqlite3.connect((directory.parent / "captured.store").as_uri() + "?mode=ro", uri=True) as db:
+        assert db.execute("pragma quick_check").fetchall() == [("ok",)]
+        count = db.execute("select count(*) from ZNOTE").fetchone()[0]
+        assert count == 23, count
+    print("Verified sealed store family and 23 notes on disposable copy")
+    sys.exit(0)
 journal = directory / "pending-sync-recovery-journal.json"
 payload = b'{"syntheticInterruptedJournal":true}'
 if mode == "stage":
@@ -145,14 +174,20 @@ scenario_status=0
 for scenario in testInstalledKeyboardDismissal testInstalledOfflineWrite testInstalledOfflineRead testInstalledOfflineRecovered \
   testInstalledHeadingAndList testInstalledNestedList testInstalledPreviewSearchAndSelection testInstalledRapidToggle \
   testInstalledFolderRename testInstalledListDiagnostics testInstalledEditorDiagnostics \
-  testInstalledFormattingOverflow testInstalledRenderedPreview; do
+  testInstalledFormattingOverflow testInstalledRenderedPreview testInstalledCapturedWrite testInstalledCapturedRead; do
+  config="$unit_config"
+  if [[ "$scenario" == testInstalledOffline* ]]; then config="$products/offline.xctestrun"; fi
+  if [[ "$scenario" == testInstalledCaptured* ]]; then config="$products/captured.xctestrun"; fi
   case "$scenario" in
+    testInstalledCapturedWrite)
+      [[ "$(/usr/libexec/PlistBuddy -c 'Print :MyRAMVerificationOfflineRestore' "$installed/Info.plist")" == true ]]
+      journal_fixture captured >> "$run/raw/journal.log" ;;
     testInstalledOfflineWrite) journal_fixture stage >> "$run/raw/journal.log" ;;
     testInstalledOfflineRead) journal_fixture check >> "$run/raw/journal.log" ;;
     testInstalledOfflineRecovered) journal_fixture recover >> "$run/raw/journal.log" ;;
   esac
   python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=180).returncode)' \
-    xcodebuild test-without-building -xctestrun "$unit_config" -destination "platform=iOS Simulator,id=$device" \
+    xcodebuild test-without-building -xctestrun "$config" -destination "platform=iOS Simulator,id=$device" \
     -parallel-testing-enabled NO "-only-testing:MyRAMTests/MarkdownPreviewUIKitHarnessTests/$scenario" \
     -resultBundlePath "$run/raw/$scenario.xcresult" > "$run/raw/$scenario.log" 2>&1 || scenario_status=1
   if ! xcrun xcresulttool get test-results tests --path "$run/raw/$scenario.xcresult" > "$run/raw/$scenario.json" ||

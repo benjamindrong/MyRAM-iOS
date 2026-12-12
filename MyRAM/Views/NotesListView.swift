@@ -328,7 +328,7 @@ struct NotesListView: View {
                 VStack(spacing: 0) {
                     if let message = state.syncRecoveryMessage {
                         HStack {
-                            Text(message).font(.footnote)
+                            NativeRecoveryMessage(message: message)
                             if !state.divergentNoteIDs.isEmpty {
                                 Button("Review protected notes") {
                                     showingProtectedNotes = true
@@ -2904,5 +2904,24 @@ private struct NewNoteActionButton: UIViewRepresentable {
 
     final class Coordinator {
         var onCreate: () -> Void = {}
+    }
+}
+
+
+private struct NativeRecoveryMessage: UIViewRepresentable {
+    let message: String
+
+    func makeUIView(context: Context) -> UILabel {
+        let label = UILabel()
+        label.numberOfLines = 0
+        label.font = .preferredFont(forTextStyle: .footnote)
+        label.adjustsFontForContentSizeCategory = true
+        label.accessibilityIdentifier = "startup-recovery-message"
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return label
+    }
+
+    func updateUIView(_ label: UILabel, context: Context) {
+        label.text = message
     }
 }

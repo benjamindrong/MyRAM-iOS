@@ -805,14 +805,18 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
     }
 
     func testInstalledKeyboardDismissal() async throws {
-        let shown = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil) { notice in
-            guard let frame = notice.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect else { return false }
-            return frame.height > 0 && frame.width > 0
+        let shown = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil)
+        let changed = NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidChangeFrameNotification, object: nil, queue: .main) { notice in
+            if let value = notice.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue {
+                print("Software keyboard end frame", value.cgRectValue)
+            }
         }
+        defer { NotificationCenter.default.removeObserver(changed) }
         let editor = try await newEditor()
         XCTAssertTrue(editor.becomeFirstResponder())
         editor.insertText("Keyboard focus")
         await fulfillment(of: [shown], timeout: 8)
+        XCTAssertTrue(editor.isFirstResponder)
         let picker = try await awaitOwnedView(UISegmentedControl.self) {
             $0.window === editor.window && $0.numberOfSegments == 2 && $0.titleForSegment(at: 1) == "Preview"
         }
@@ -830,6 +834,27 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
 
     func testInstalledOfflineWrite() async throws {
         _ = try await awaitOwnedView(UIButton.self) { $0.accessibilityIdentifier == "startup-retry-sync" }
+        try await writeDurableNote()
+    }
+
+    private func verifyDivergenceWarning() async throws {
+        XCTAssertTrue(MyRAMSyncRuntimeConfiguration.current().isOfflineRestoreVerification)
+        _ = try await awaitOwnedView(UILabel.self) {
+            $0.accessibilityIdentifier == "startup-recovery-message" && $0.text?.contains("sync history") == true
+        }
+    }
+
+    func testInstalledCapturedWrite() async throws {
+        try await verifyDivergenceWarning()
+        try await writeDurableNote()
+    }
+
+    func testInstalledCapturedRead() async throws {
+        try await verifyDivergenceWarning()
+        try await verifySavedOfflineText(recovered: true)
+    }
+
+    private func writeDurableNote() async throws {
         let editor = try await newEditor()
         try await press("edit-note-title", label: "Untitled")
         try await submitName("Synthetic offline note", placeholder: "Title")

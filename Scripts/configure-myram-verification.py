@@ -365,6 +365,8 @@ def configure_plists(root: Path, identity: dict[str, Any], fixture: dict[str, An
         ios_plist["MyRAMVerificationCandidateSHA"] = candidate
     ios_plist["CFBundleDisplayName"] = identity["display_name"]
     ios_plist["NSBonjourServices"] = [identity["bonjour_service"]]
+    if re.fullmatch(r"com\.northsignalstudio\.myram\.automated\.verification\.s[0-9a-f]{8}", identity["ios"]["app_bundle_identifier"]):
+        ios_plist["MyRAMVerificationOfflineRestore"] = True
     url_types[0]["CFBundleURLSchemes"] = [ios["url_scheme"]]
 
     exported = ios_plist.get("UTExportedTypeDeclarations")
@@ -664,6 +666,12 @@ def main() -> int:
             for field in ("test_bundle_identifier", "ui_test_bundle_identifier", "url_scheme"):
                 ios[field] = f"{ios[field]}-s{scope}"
             identity["multipeer_service_type"] = f"myram-{scope}"
+            # Register the specific isolated pair only in this disposable build.
+            replace_required(
+                root / "MyRAM/Sync/MyRAMSyncRuntimeConfiguration.swift",
+                f'"{old_bundle}": "myram-autotest",',
+                f'"{scoped_bundle}": "myram-{scope}",',
+            )
             identity["bonjour_service"] = f"_myram-{scope}._tcp"
         fixture = load_fixture_identity(args.fixture_manifest)
         configure_project(root, identity)
