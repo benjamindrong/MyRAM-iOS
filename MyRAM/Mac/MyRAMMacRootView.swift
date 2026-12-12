@@ -1617,11 +1617,9 @@ private struct MacNoteListView: View {
                 Text("Notes")
                     .font(.headline)
                 Spacer()
-                Button(action: onCreateNote) {
-                    Image(systemName: "plus")
-                }
-                .buttonStyle(.borderless)
-                .help("New Note")
+                MacNewNoteActionButton(onCreate: onCreateNote)
+                    .fixedSize()
+                    .help("New Note")
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
@@ -1807,6 +1805,30 @@ enum MacMarkdownModeBindingFactory {
 private enum MacLocalSavePublication {
     case ordinary
     case incomingBoundary
+}
+
+
+private struct MacNewNoteActionButton: NSViewRepresentable {
+    let onCreate: () -> Void
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeNSView(context: Context) -> NSButton {
+        let icon = NSImage(systemSymbolName: "plus", accessibilityDescription: "New Note")!
+        let button = NSButton(image: icon, target: context.coordinator, action: #selector(Coordinator.create))
+        button.isBordered = false
+        button.identifier = NSUserInterfaceItemIdentifier("notes-sidebar-new-note")
+        button.setAccessibilityLabel("New Note")
+        return button
+    }
+
+    func updateNSView(_ button: NSButton, context: Context) {
+        context.coordinator.onCreate = onCreate
+    }
+
+    final class Coordinator: NSObject {
+        var onCreate: () -> Void = {}
+        @objc func create() { onCreate() }
+    }
 }
 
 #endif

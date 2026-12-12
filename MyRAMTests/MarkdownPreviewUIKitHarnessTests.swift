@@ -621,6 +621,715 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         XCTAssertEqual(invocationCount, 1)
     }
 
+#if DEBUG && targetEnvironment(simulator) && MYRAM_INSTALLED_VERIFICATION
+    func testInstalledNotesListCreatesAndOpensNativeEditor() async throws {
+        let window = try await awaitOwnedView(UIWindow.self) { $0.isKeyWindow }
+        let create = try await awaitOwnedView(UIButton.self) {
+            $0.window === window && $0.accessibilityIdentifier == "notes-topbar-new-note" && $0.isEnabled
+        }
+        let surface = try XCTUnwrap(window.rootViewController?.view)
+        let before = try renderedOwnedSurface(surface, window: window)
+        create.sendActions(for: .primaryActionTriggered)
+        let editor = try await awaitOwnedView(UITextView.self) {
+            $0.window === window && $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable
+        }
+        XCTAssertTrue(editor.text.isEmpty)
+        XCTAssertTrue(editor.becomeFirstResponder())
+        let source = "| Name | Status |\n| --- | --- |\n| Alpha | Ready |\n| Beta | Pending |"
+        editor.insertText(source)
+        XCTAssertEqual(editor.text, source)
+        try await waitUntil { editor.window === window && editor.isFirstResponder && editor.text == source }
+        let after = try renderedOwnedSurface(try controllerSurface(containing: editor, window: window), window: window)
+        XCTAssertNotEqual(before, after)
+        for (name, png) in [("notes-list", before), ("native-note-editor", after)] {
+            let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+
+        let picker = try await awaitOwnedView(UISegmentedControl.self) { control in
+            control.window === window && control.numberOfSegments == 2 &&
+                control.titleForSegment(at: 0) == "Edit" && control.titleForSegment(at: 1) == "Preview"
+        }
+        XCTAssertEqual(picker.selectedSegmentIndex, 0)
+        picker.selectedSegmentIndex = 1
+        picker.sendActions(for: .valueChanged)
+        try await waitUntil { !editor.isFirstResponder && picker.selectedSegmentIndex == 1 }
+        XCTAssertEqual(picker.selectedSegmentIndex, 1)
+        XCTAssertFalse(editor.isFirstResponder)
+        picker.selectedSegmentIndex = 0
+        picker.sendActions(for: .valueChanged)
+        try await waitUntil { picker.selectedSegmentIndex == 0 && self.ownedElement("markdown-preview-body", in: window) == nil }
+        let reopened = try await awaitOwnedView(UITextView.self) {
+            $0.window === window && $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable
+        }
+        XCTAssertEqual(reopened.text, source)
+    }
+
+    func testInstalledFormattingOverflow() async throws {
+        let window = try await awaitOwnedView(UIWindow.self) { $0.isKeyWindow }
+        let create = try await awaitOwnedView(UIButton.self) {
+            $0.window === window && $0.accessibilityIdentifier == "notes-topbar-new-note" && $0.isEnabled
+        }
+        create.sendActions(for: .primaryActionTriggered)
+        let editor = try await awaitOwnedView(UITextView.self) {
+            $0.window === window && $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable
+        }
+        let surface = try controllerSurface(containing: editor, window: window)
+        XCTAssertTrue(editor.text.isEmpty)
+        XCTAssertTrue(editor.becomeFirstResponder())
+        _ = try await requireElement("keyboard-control-bar", in: surface)
+        _ = try await requireElement("edit-note-title", in: surface)
+        XCTAssertNil(ownedElement("keyboard-control-overflow-panel", in: surface))
+        let overflowID = "keyboard-control-overflow-toggle"
+        let overflow = try await requireElement(overflowID, in: surface)
+        XCTAssertNil(ownedElement("format-bold-toggle", in: surface))
+        try XCTUnwrap(overflow as? UIButton).sendActions(for: .primaryActionTriggered)
+        _ = try await requireElement("keyboard-control-overflow-panel", in: surface)
+        _ = try await requireElement("format-bold-toggle", in: surface)
+        let collapse = try await requireElement(overflowID, in: surface)
+        try XCTUnwrap(collapse as? UIButton).sendActions(for: .primaryActionTriggered)
+        let deadline = ContinuousClock.now + .seconds(3)
+        while ownedElement("keyboard-control-overflow-panel", in: surface) != nil && ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        XCTAssertNil(ownedElement("keyboard-control-overflow-panel", in: surface))
+    }
+
+    func testInstalledAccessibleFormatting() async throws {
+        let editor = try await newEditor()
+        XCTAssertTrue(editor.becomeFirstResponder())
+        let toggle = try await awaitOwnedView(UIButton.self) {
+            $0.accessibilityIdentifier == "keyboard-control-overflow-toggle" && $0.isEnabled
+        }
+        XCTAssertTrue(toggle.isAccessibilityElement)
+        XCTAssertTrue(toggle.accessibilityTraits.contains(.button))
+        XCTAssertEqual(toggle.accessibilityLabel, "Show Formatting")
+        XCTAssertTrue(toggle.accessibilityActivate())
+        let bold = try await awaitOwnedView(UIButton.self) { $0.accessibilityIdentifier == "format-bold-toggle" }
+        XCTAssertEqual(bold.accessibilityLabel, "Bold")
+        XCTAssertFalse(bold.isSelected)
+        XCTAssertTrue(bold.accessibilityActivate())
+        try await waitUntil { bold.isSelected && bold.accessibilityTraits.contains(.selected) }
+        let font = try XCTUnwrap(editor.typingAttributes[.font] as? UIFont)
+        XCTAssertTrue(font.fontDescriptor.symbolicTraits.contains(.traitBold))
+        bold.sendActions(for: .primaryActionTriggered)
+        try await waitUntil { !bold.isSelected && !bold.accessibilityTraits.contains(.selected) }
+        XCTAssertEqual(toggle.accessibilityLabel, "Hide Formatting")
+        XCTAssertTrue(toggle.accessibilityActivate())
+        try await waitUntil { bold.window == nil }
+    }
+
+    private func assertSelectable(_ element: NSObject, expected: String) throws {
+        let text = try XCTUnwrap(element as? UITextView)
+        XCTAssertTrue(text.isSelectable && text.isUserInteractionEnabled)
+        XCTAssertFalse(text.isEditable)
+        XCTAssertFalse(text.isScrollEnabled)
+        XCTAssertEqual(text.text, expected)
+        text.selectedRange = NSRange(location: 0, length: expected.utf16.count)
+        let selection = try XCTUnwrap(text.selectedTextRange)
+        XCTAssertEqual(text.text(in: selection), expected)
+        text.selectedRange = NSRange(location: 0, length: 0)
+    }
+
+    private func inlinePreview(_ source: String) async throws -> UIView {
+        let editor = try await newEditor()
+        let surface = try controllerSurface(containing: editor, window: XCTUnwrap(editor.window))
+        XCTAssertTrue(editor.becomeFirstResponder())
+        editor.insertText(source)
+        XCTAssertEqual(editor.text, source)
+        let picker = try await previewPicker(for: editor)
+        picker.selectedSegmentIndex = 1
+        picker.sendActions(for: .valueChanged)
+        _ = try await requireElement("markdown-preview-body", in: surface)
+        XCTAssertNil(ownedElement("markdown-preview-fallback", in: surface))
+        return surface
+    }
+
+    private func assertInlineFonts(_ element: NSObject, expected: String,
+                                   tokens: [String: UIFontDescriptor.SymbolicTraits]) throws {
+        try assertSelectable(element, expected: expected)
+        let text = try XCTUnwrap(element as? UITextView)
+        let rendered = try XCTUnwrap(text.attributedText)
+        let mask: UIFontDescriptor.SymbolicTraits = [.traitBold, .traitItalic, .traitMonoSpace]
+        for (token, traits) in tokens {
+            let range = (expected as NSString).range(of: token)
+            guard range.location != NSNotFound else { return XCTFail("Missing fixture token " + token) }
+            for offset in range.location..<NSMaxRange(range) {
+                let font = try XCTUnwrap(rendered.attribute(.font, at: offset, effectiveRange: nil) as? UIFont)
+                XCTAssertEqual(font.fontDescriptor.symbolicTraits.intersection(mask), traits, token)
+            }
+        }
+    }
+
+    func testInstalledInlineHeadingAndList() async throws {
+        let surface = try await inlinePreview("""
+        # Title *accent*
+        1. 📝 plain *italic* **strong** ***both*** `code` tail
+        """)
+        let heading = try await requireElement("markdown-preview-heading", in: surface)
+        try assertInlineFonts(heading, expected: "Title accent", tokens: [
+            "Title": .traitBold, "accent": [.traitBold, .traitItalic]
+        ])
+        let row = try await requireElement("markdown-preview-ordered-list-item", in: surface)
+        try assertInlineFonts(row, expected: "📝 plain italic strong both code tail", tokens: [
+            "plain": [], "italic": .traitItalic, "strong": .traitBold,
+            "both": [.traitItalic, .traitBold], "code": .traitMonoSpace, "tail": []
+        ])
+    }
+
+    func testInstalledInlineTable() async throws {
+        let surface = try await inlinePreview("""
+        | Name | Status |
+        | --- | --- |
+        | **Alpha** *Beta* | `code` [Ready](https://example.com/ready) |
+        """)
+        let first = try await requireElement("markdown-preview-table-cell-1-0", in: surface)
+        try assertInlineFonts(first, expected: "Alpha Beta", tokens: ["Alpha": .traitBold, "Beta": .traitItalic])
+        let second = try await requireElement("markdown-preview-table-cell-1-1", in: surface)
+        try assertInlineFonts(second, expected: "code Ready", tokens: ["code": .traitMonoSpace, "Ready": []])
+        let text = try XCTUnwrap(second as? UITextView)
+        let link = text.attributedText.attribute(.link, at: 5, effectiveRange: nil) as? URL
+        XCTAssertEqual(link?.absoluteString, "https://example.com/ready")
+    }
+
+    func testInstalledRenderedPreview() async throws {
+        let window = try await awaitOwnedView(UIWindow.self) { $0.isKeyWindow }
+        let create = try await awaitOwnedView(UIButton.self) {
+            $0.window === window && $0.accessibilityIdentifier == "notes-topbar-new-note" && $0.isEnabled
+        }
+        create.sendActions(for: .primaryActionTriggered)
+        let editor = try await awaitOwnedView(UITextView.self) {
+            $0.window === window && $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable
+        }
+        let surface = try controllerSurface(containing: editor, window: window)
+        XCTAssertTrue(editor.text.isEmpty)
+        XCTAssertTrue(editor.becomeFirstResponder())
+        let source = "| Name | Status |\n| --- | --- |\n| Alpha | Ready |\n| Beta | Pending |"
+        editor.insertText(source)
+        XCTAssertEqual(editor.text, source)
+        let picker = try await awaitOwnedView(UISegmentedControl.self) { control in
+            control.window === window && control.numberOfSegments == 2 &&
+                control.titleForSegment(at: 0) == "Edit" && control.titleForSegment(at: 1) == "Preview"
+        }
+        XCTAssertEqual(picker.selectedSegmentIndex, 0)
+        picker.selectedSegmentIndex = 1
+        picker.sendActions(for: .valueChanged)
+        try await waitUntil { !editor.isFirstResponder && picker.selectedSegmentIndex == 1 }
+        XCTAssertEqual(picker.selectedSegmentIndex, 1)
+        XCTAssertFalse(editor.isFirstResponder)
+        _ = try await requireElement("markdown-preview-body", in: surface)
+        for (id, label) in [("0-0", "Name"), ("0-1", "Status"), ("1-0", "Alpha"), ("1-1", "Ready"), ("2-0", "Beta"), ("2-1", "Pending")] {
+            let cell = try await requireElement("markdown-preview-table-cell-" + id, in: surface)
+            XCTAssertEqual(cell.accessibilityLabel, label)
+            try assertSelectable(cell, expected: label)
+        }
+        XCTAssertNil(ownedElement("markdown-preview-fallback", in: surface))
+        picker.selectedSegmentIndex = 0
+        picker.sendActions(for: .valueChanged)
+        try await waitUntil { picker.selectedSegmentIndex == 0 && self.ownedElement("markdown-preview-body", in: window) == nil }
+        let reopened = try await awaitOwnedView(UITextView.self) {
+            $0.window === window && $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable
+        }
+        XCTAssertEqual(reopened.text, source)
+    }
+
+    private func press(_ identifier: String, label: String? = nil, line: UInt = #line) async throws {
+        let button = try await awaitOwnedView(UIButton.self, line: line) {
+            guard $0.accessibilityIdentifier == identifier, $0.isEnabled, $0.isUserInteractionEnabled,
+                  label == nil || $0.accessibilityLabel == label,
+                  let window = $0.window, window.isKeyWindow, !$0.bounds.isEmpty,
+                  var owner = window.rootViewController else { return false }
+            while let presented = owner.presentedViewController { owner = presented }
+            return !owner.isBeingPresented && !owner.isBeingDismissed && owner.transitionCoordinator == nil
+                && $0.isDescendant(of: owner.view)
+        }
+        button.sendActions(for: .primaryActionTriggered)
+    }
+
+    private func newEditor() async throws -> UITextView {
+        try await press("notes-topbar-new-note")
+        return try await awaitOwnedView(UITextView.self) {
+            $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable
+        }
+    }
+
+    private func submitName(_ name: String, placeholder: String, previous: String = "",
+                            keyboardShown: XCTestExpectation? = nil) async throws {
+        let field = try await awaitOwnedView(UITextField.self) {
+            $0.placeholder == placeholder && $0.isEnabled && $0.window?.isKeyWindow == true
+        }
+        var presenter = field.window?.rootViewController
+        while let next = presenter?.presentedViewController { presenter = next }
+        let alert = try XCTUnwrap(presenter as? UIAlertController)
+        let creating = placeholder == "Folder Name" && previous.isEmpty
+        XCTAssertEqual(alert.title, placeholder == "Title" ? "Edit Title" : (creating ? "New Folder" : "Rename Folder"))
+        XCTAssertTrue(alert.textFields?.first === field)
+        try await waitUntil { !alert.isBeingPresented && alert.transitionCoordinator == nil }
+        if !field.isFirstResponder { XCTAssertTrue(field.becomeFirstResponder()) }
+        XCTAssertTrue(field.isFirstResponder)
+        if let keyboardShown { await fulfillment(of: [keyboardShown], timeout: 8) }
+        XCTAssertEqual(field.text, previous)
+        field.selectAll(nil)
+        field.insertText(name)
+        XCTAssertEqual(field.text, name)
+        let action = try XCTUnwrap(alert.actions.first { $0.title == (creating ? "Create" : "Save") })
+        try await waitUntil { action.isEnabled && !alert.isBeingPresented }
+        let hidden = keyboardShown.map { _ in
+            expectation(forNotification: UIResponder.keyboardDidHideNotification, object: nil)
+        }
+        field.insertText("\n")
+        try await waitUntil { alert.presentingViewController == nil && field.window == nil }
+        if let hidden { await fulfillment(of: [hidden], timeout: 8) }
+    }
+
+    func testInstalledNewNoteAndTitles() async throws {
+        XCTAssertEqual(UIApplication.shared.applicationState, .active)
+        let editor = try await newEditor()
+        let surface = try controllerSurface(containing: editor, window: XCTUnwrap(editor.window))
+        _ = try await requireElement("edit-note-title", in: surface)
+        XCTAssertNil(ownedElement("note-attachments", in: surface))
+        var previous = "Untitled"
+        for title in ["Native title verification", "Native title renamed"] {
+            // The alert may detach before its keyboard finishes dismissing. A second
+            // presentation must start after the previous input session has ended.
+            let shown = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil)
+            try await press("edit-note-title", label: previous)
+            try await submitName(title, placeholder: "Title", previous: previous == "Untitled" ? "" : previous,
+                                 keyboardShown: shown)
+            _ = try await awaitOwnedView(UIButton.self) {
+                $0.accessibilityIdentifier == "edit-note-title" && $0.accessibilityLabel == title
+            }
+            previous = title
+        }
+        try await waitUntil { editor.window?.isKeyWindow == true && editor.isUserInteractionEnabled }
+        XCTAssertTrue(editor.becomeFirstResponder())
+        editor.insertText("Native title save body")
+        XCTAssertEqual(editor.text, "Native title save body")
+    }
+
+    func testInstalledFolderRename() async throws {
+        // Use the supported wide layout to expose the direct action on compact phones.
+        let window = try await awaitOwnedView(UIWindow.self) { $0.isKeyWindow }
+        let scene = try XCTUnwrap(window.windowScene)
+        let original = scene.interfaceOrientation
+        if original.isPortrait {
+            scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) { error in
+                XCTFail("Cannot present wide notes toolbar: \(error)")
+            }
+        }
+        defer {
+            if original.isPortrait {
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: original == .portrait ? .portrait : .portraitUpsideDown))
+            }
+        }
+        try await waitUntil { window.bounds.width > window.bounds.height }
+        let name = "Synthetic folder"
+        try await press("notes-topbar-new-folder")
+        try await submitName(name, placeholder: "Folder Name")
+        let row = try await awaitOwnedView(UIButton.self) {
+            $0.accessibilityIdentifier?.hasPrefix("folder-row-") == true && $0.accessibilityLabel == name
+        }
+        XCTAssertTrue(row.isAccessibilityElement && row.accessibilityTraits.contains(.button))
+        XCTAssertEqual(row.accessibilityValue, "0 notes")
+        XCTAssertTrue(row.accessibilityActivate())
+        try await press("edit-folder-title", label: name)
+        try await submitName("Renamed folder", placeholder: "Folder Name", previous: name)
+        _ = try await awaitOwnedView(UIButton.self) {
+            $0.accessibilityIdentifier == "edit-folder-title" && $0.accessibilityLabel == "Renamed folder"
+        }
+    }
+
+    private func verifyDiagnostics(status: String) async throws {
+        try await press(status)
+        try await press("ios-sync-readonly-diagnostics")
+        let snapshot = try await awaitOwnedView(UITextView.self) {
+            $0.accessibilityIdentifier == "ios-sync-diagnostics-snapshot" && !$0.isEditable
+        }
+        for key in ["schema=myram.iphone.sync-diagnostics.v1", "networking_started=", "unsent_count="] {
+            XCTAssertTrue(snapshot.text.contains(key), "Missing diagnostic field " + key)
+        }
+        _ = try await awaitOwnedView(UIButton.self) { $0.accessibilityIdentifier == "ios-sync-copy-diagnostics" && $0.isEnabled }
+        try await press("ios-sync-diagnostics-close")
+        try await waitUntil { snapshot.window == nil }
+    }
+
+    private func waitUntil(_ predicate: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(8)
+        while !predicate() {
+            guard ContinuousClock.now < deadline else { throw NSError(domain: "UI transition timed out", code: 4) }
+            await Task.yield()
+        }
+    }
+
+    func testInstalledListDiagnostics() async throws {
+        try await verifyDiagnostics(status: "sync-status-indicator")
+    }
+
+    func testInstalledEditorDiagnostics() async throws {
+        let editor = try await newEditor()
+        let window = try XCTUnwrap(editor.window)
+        var pending: [UIView] = [window]
+        var ids = [String]()
+        while let view = pending.popLast() {
+            guard !view.isHidden && view.alpha > 0 else { continue }
+            if let button = view as? UIButton, let id = button.accessibilityIdentifier { ids.append(id) }
+            pending.append(contentsOf: view.subviews)
+        }
+        XCTAssertEqual(ids.filter { $0 == "editor-sync-status-indicator" }.count, 1)
+        XCTAssertLessThanOrEqual(ids.filter { $0 == "sync-status-indicator" }.count, 1)
+        try await verifyDiagnostics(status: "editor-sync-status-indicator")
+        let done = try await awaitOwnedView(UIButton.self) { $0.accessibilityIdentifier == "editor-sync-done" }
+        done.sendActions(for: .primaryActionTriggered)
+        try await waitUntil { done.window == nil }
+        _ = try await awaitOwnedView(UIButton.self) { $0.accessibilityIdentifier == "editor-sync-status-indicator" && $0.isEnabled }
+    }
+
+    func testInstalledKeyboardDismissal() async throws {
+        let window = try await awaitOwnedView(UIWindow.self) { $0.isKeyWindow }
+        let bounds = window.convert(window.bounds, to: window.screen.coordinateSpace)
+        let shown = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil) { notice in
+            guard let end = notice.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue else { return false }
+            return !bounds.intersection(end.cgRectValue).isEmpty
+        }
+        let changed = NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidChangeFrameNotification, object: nil, queue: .main) { notice in
+            if let value = notice.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue {
+                print("Software keyboard end frame", value.cgRectValue)
+            }
+        }
+        defer { NotificationCenter.default.removeObserver(changed) }
+        let editor = try await newEditor()
+        XCTAssertTrue(editor.becomeFirstResponder())
+        editor.insertText("Keyboard focus")
+        await fulfillment(of: [shown], timeout: 8)
+        XCTAssertTrue(editor.isFirstResponder)
+        let picker = try await awaitOwnedView(UISegmentedControl.self) {
+            $0.window === editor.window && $0.numberOfSegments == 2 && $0.titleForSegment(at: 1) == "Preview"
+        }
+        let hidden = expectation(forNotification: UIResponder.keyboardDidHideNotification, object: nil)
+        picker.selectedSegmentIndex = 1
+        picker.sendActions(for: .valueChanged)
+        await fulfillment(of: [hidden], timeout: 8)
+        XCTAssertFalse(editor.isFirstResponder)
+        XCTAssertEqual(picker.selectedSegmentIndex, 1)
+        let surface = try controllerSurface(containing: picker, window: XCTUnwrap(picker.window))
+        _ = try await requireElement("markdown-preview-reminder", in: surface)
+        _ = try await requireElement("markdown-preview-body", in: surface)
+        XCTAssertNil(ownedElement("markdown-preview-fallback", in: surface))
+        let regained = expectation(forNotification: UIResponder.keyboardWillShowNotification, object: nil)
+        regained.isInverted = true
+        await fulfillment(of: [regained], timeout: 1)
+        XCTAssertFalse(editor.isFirstResponder)
+    }
+
+    func testInstalledOfflineWrite() async throws {
+        _ = try await awaitOwnedView(UIButton.self) { $0.accessibilityIdentifier == "startup-retry-sync" }
+        try await writeDurableNote()
+    }
+
+    private func verifyDivergenceWarning() async throws {
+        XCTAssertTrue(MyRAMSyncRuntimeConfiguration.current().isOfflineRestoreVerification)
+        _ = try await awaitOwnedView(UILabel.self) {
+            $0.accessibilityIdentifier == "startup-recovery-message" && $0.text?.contains("sync history") == true
+        }
+    }
+
+    func testInstalledCapturedWrite() async throws {
+        try await verifyDivergenceWarning()
+        try await writeDurableNote()
+    }
+
+    func testInstalledCapturedRead() async throws {
+        try await verifyDivergenceWarning()
+        // Pinned rows and folders can put the new note outside List's realized cells.
+        let search = try await awaitOwnedView(UITextField.self) { $0.placeholder == "Search Notes" }
+        XCTAssertTrue(search.becomeFirstResponder())
+        search.insertText("Synthetic offline note")
+        XCTAssertEqual(search.text, "Synthetic offline note")
+        XCTAssertTrue(search.resignFirstResponder())
+        try await verifySavedOfflineText(recovered: true)
+    }
+
+    private func writeDurableNote() async throws {
+        let editor = try await newEditor()
+        try await press("edit-note-title", label: "Untitled")
+        try await submitName("Synthetic offline note", placeholder: "Title")
+        _ = try await awaitOwnedView(UIButton.self) { $0.accessibilityIdentifier == "edit-note-title" && $0.accessibilityLabel == "Synthetic offline note" }
+        XCTAssertTrue(editor.becomeFirstResponder())
+        editor.insertText("Durable offline text")
+        XCTAssertEqual(editor.text, "Durable offline text")
+        // Leave the live editor focused so backgrounding must flush pending edits.
+        let application = UIApplication.shared
+        let marker = URL.libraryDirectory.appending(path: "Application Support/editor-backgrounded")
+        let background = expectation(forNotification: UIApplication.didEnterBackgroundNotification, object: application) { _ in
+            do {
+                try Data(String(ProcessInfo.processInfo.processIdentifier).utf8).write(to: marker, options: .withoutOverwriting)
+                return true
+            } catch {
+                XCTFail("Unable to signal background transition: \(error)")
+                return false
+            }
+        }
+        let active = expectation(forNotification: UIApplication.didBecomeActiveNotification, object: application)
+        let settings = try XCTUnwrap(URL(string: UIApplication.openSettingsURLString))
+        let opened = await application.open(settings)
+        XCTAssertTrue(opened)
+        await fulfillment(of: [background, active], timeout: 30, enforceOrder: true)
+        XCTAssertEqual(application.applicationState, .active)
+        XCTAssertTrue(editor.window?.isKeyWindow == true)
+        XCTAssertEqual(editor.text, "Durable offline text")
+        try FileManager.default.removeItem(at: marker)
+        print("Offline write process", ProcessInfo.processInfo.processIdentifier)
+    }
+
+    func testInstalledOfflineRead() async throws {
+        try await press("startup-retry-sync")
+        try await verifySavedOfflineText(recovered: false)
+    }
+
+    func testInstalledOfflineRecovered() async throws {
+        try await verifySavedOfflineText(recovered: true)
+    }
+
+    private func verifySavedOfflineText(recovered: Bool) async throws {
+        let row = try await awaitOwnedView(UIButton.self) {
+            $0.accessibilityIdentifier?.hasPrefix("note-row-") == true && $0.accessibilityLabel == "Synthetic offline note"
+        }
+        let surface = try XCTUnwrap(row.window?.rootViewController?.view)
+        XCTAssertEqual(ownedElement("startup-retry-sync", in: surface) == nil, recovered)
+        XCTAssertTrue(row.isAccessibilityElement && row.accessibilityTraits.contains(.button))
+        XCTAssertEqual(row.accessibilityValue, "Durable offline text")
+        if recovered {
+            XCTAssertTrue(row.accessibilityActivate())
+        } else {
+            row.sendActions(for: .primaryActionTriggered)
+        }
+        let editor = try await awaitOwnedView(UITextView.self) { $0.accessibilityIdentifier == "note-editor-native-input" }
+        XCTAssertEqual(editor.text, "Durable offline text")
+        print("Offline read process", ProcessInfo.processInfo.processIdentifier)
+    }
+
+    private func previewPicker(for editor: UITextView) async throws -> UISegmentedControl {
+        let picker = try await awaitOwnedView(UISegmentedControl.self) {
+            $0.window === editor.window && $0.numberOfSegments == 2 && $0.titleForSegment(at: 1) == "Preview"
+        }
+        XCTAssertEqual(picker.selectedSegmentIndex, 0)
+        return picker
+    }
+
+    private func previewRows(_ source: String, ordered: [String], unordered: [String]) async throws {
+        let editor = try await newEditor()
+        let surface = try controllerSurface(containing: editor, window: XCTUnwrap(editor.window))
+        XCTAssertTrue(editor.becomeFirstResponder())
+        editor.insertText(source)
+        XCTAssertEqual(editor.text, source)
+        let picker = try await previewPicker(for: editor)
+        picker.selectedSegmentIndex = 1
+        picker.sendActions(for: .valueChanged)
+        _ = try await requireElement("markdown-preview-body", in: surface)
+        for (kind, expected) in [("ordered", ordered), ("unordered", unordered)] {
+            let id = "markdown-preview-" + kind + "-list-item"
+            if !expected.isEmpty { _ = try await requireElement(id, in: surface) }
+            var pending = [surface]
+            var labels = [String]()
+            while let view = pending.popLast() {
+                guard !view.isHidden, view.alpha > 0 else { continue }
+                if view.accessibilityIdentifier == id, let label = view as? UITextView {
+                    let spoken = try XCTUnwrap(label.accessibilityLabel)
+                    labels.append(spoken)
+                    try assertSelectable(label, expected: String(spoken.drop(while: { $0 != " " }).dropFirst()))
+                }
+                pending.append(contentsOf: view.subviews)
+            }
+            XCTAssertEqual(labels.sorted(), expected.sorted())
+        }
+        if source.hasPrefix("#") {
+            let heading = try await requireElement("markdown-preview-heading", in: surface)
+            XCTAssertEqual(heading.accessibilityLabel, "Header Title")
+            try assertSelectable(heading, expected: "Header Title")
+        }
+        XCTAssertNil(ownedElement("markdown-preview-fallback", in: surface))
+    }
+
+    func testInstalledHeadingAndList() async throws {
+        try await previewRows("# Header Title\n1. First item\n2. Second item",
+                              ordered: ["1. First item", "2. Second item"], unordered: [])
+    }
+
+    func testInstalledNestedList() async throws {
+        try await previewRows("1. Ordered parent\n   - Nested bullet",
+                              ordered: ["1. Ordered parent"], unordered: ["• Nested bullet"])
+    }
+
+    func testInstalledPreviewSearchAndSelection() async throws {
+        let editor = try await newEditor()
+        let surface = try controllerSurface(containing: editor, window: XCTUnwrap(editor.window))
+        let picker = try await previewPicker(for: editor)
+        _ = try await awaitOwnedView(UIButton.self) { $0.accessibilityIdentifier == "topbar-search-note" && $0.isEnabled }
+        XCTAssertTrue(editor.becomeFirstResponder())
+        editor.insertText("First note")
+        XCTAssertEqual(editor.text, "First note")
+        picker.selectedSegmentIndex = 1
+        picker.sendActions(for: .valueChanged)
+        _ = try await requireElement("markdown-preview-body", in: surface)
+        let disabled = try await awaitOwnedView(UIButton.self) {
+            $0.window === surface.window && $0.accessibilityIdentifier == "topbar-search-note" && !$0.isEnabled
+        }
+        XCTAssertTrue(disabled.accessibilityTraits.contains(.notEnabled))
+        XCTAssertFalse(disabled.accessibilityActivate())
+        XCTAssertFalse(editor.isFirstResponder)
+        XCTAssertNil(ownedElement("markdown-preview-fallback", in: surface))
+        XCTAssertNil(ownedElement("current-note-search-field", in: surface))
+        try await press("topbar-new-note")
+        let next = try await awaitOwnedView(UITextView.self) { $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable && $0.text.isEmpty }
+        _ = try await previewPicker(for: next)
+    }
+
+    func testInstalledRapidToggle() async throws {
+        let editor = try await newEditor()
+        let picker = try await previewPicker(for: editor)
+        for index in [1, 0] {
+            picker.selectedSegmentIndex = index
+            picker.sendActions(for: .valueChanged)
+        }
+        try await waitUntil { picker.selectedSegmentIndex == 0 && editor.window != nil && editor.isEditable }
+        let surface = try controllerSurface(containing: editor, window: XCTUnwrap(editor.window))
+        // Observe the entire cancellation interval, including a delayed Preview acknowledgement.
+        let deadline = ContinuousClock.now + .seconds(1)
+        repeat {
+            guard picker.selectedSegmentIndex == 0, editor.window != nil, editor.isEditable,
+                  ownedElement("markdown-preview-body", in: surface) == nil else {
+                return XCTFail("Cancelled Preview replaced the active editor")
+            }
+            await Task.yield()
+        } while ContinuousClock.now < deadline
+    }
+
+    private func controllerSurface(containing view: UIView, window: UIWindow) throws -> UIView {
+        var presentation = try XCTUnwrap(window.rootViewController)
+        while let presented = presentation.presentedViewController, !presented.isBeingDismissed {
+            presentation = presented
+        }
+        let root = try XCTUnwrap(presentation.viewIfLoaded)
+        guard root.window === window, view.isDescendant(of: root) else {
+            throw NSError(domain: "Editor outside active app presentation", code: 3)
+        }
+        return root
+    }
+
+    private func ownedElement(_ id: String, in surface: UIView) -> NSObject? {
+        guard let window = surface.window, !window.isHidden else { return nil }
+        var pending: [NSObject] = [surface]
+        var visited = Set<ObjectIdentifier>()
+        while let node = pending.popLast() {
+            guard visited.insert(ObjectIdentifier(node)).inserted else { continue }
+            if let view = node as? UIView {
+                guard !view.isHidden, view.alpha > 0, view.window === window else { continue }
+                if view.accessibilityIdentifier == id { return view }
+                pending.append(contentsOf: view.subviews)
+            }
+            if (node as? UIAccessibilityIdentification)?.accessibilityIdentifier == id { return node }
+            pending.append(contentsOf: (node.accessibilityElements ?? []).compactMap { $0 as? NSObject })
+            pending.append(contentsOf: (node.automationElements ?? []).compactMap { $0 as? NSObject })
+            let count = node.accessibilityElementCount()
+            if count > 0 && count != NSNotFound {
+                for index in 0..<count {
+                    if let child = node.accessibilityElement(at: index) as? NSObject { pending.append(child) }
+                }
+            }
+        }
+        return nil
+    }
+
+    private func requireElement(_ id: String, in surface: UIView) async throws -> NSObject {
+        for _ in 0..<30 {
+            if let element = ownedElement(id, in: surface) { return element }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        var pending = [surface]
+        var controls = [String]()
+        while let view = pending.popLast() {
+            if view is UIControl || view.accessibilityIdentifier != nil {
+                controls.append("\(type(of: view)) \(view.accessibilityIdentifier ?? "-") hidden=\(view.isHidden) alpha=\(view.alpha) attached=\(view.window != nil)")
+            }
+            pending.append(contentsOf: view.subviews)
+        }
+        return try XCTUnwrap(ownedElement(id, in: surface), "Missing visible app element " + id + " in " + controls.joined(separator: ", "))
+    }
+
+    private func awaitOwnedView<T: UIView>(_ type: T.Type, line: UInt = #line, where matches: (T) -> Bool) async throws -> T {
+        for _ in 0..<150 {
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            var pending: [UIView] = scenes.flatMap(\.windows).filter { !$0.isHidden }
+            while let view = pending.popLast() {
+                if view.isHidden || view.alpha <= 0 { continue }
+                if let candidate = view as? T, matches(candidate) { return candidate }
+                pending.append(contentsOf: view.subviews)
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw NSError(domain: "Expected visible native view " + String(describing: type) + " requested at line " + String(line), code: 1)
+    }
+
+    private func renderedOwnedSurface(_ surface: UIView, window: UIWindow) throws -> Data {
+        guard surface.window === window, !window.isHidden else {
+            throw NSError(domain: "Detached MyRAM surface", code: 2)
+        }
+        let renderer = UIGraphicsImageRenderer(bounds: surface.bounds)
+        let image = renderer.image { _ in
+            surface.drawHierarchy(in: surface.bounds, afterScreenUpdates: true)
+        }
+        return try XCTUnwrap(image.pngData())
+    }
+
+#endif
+
+    func testOwnedEditorLayerChangesAfterTextInsertion() throws {
+        let editor = EditorTextViewFactory.makeEditorTextView(
+            backgroundColor: .white, textColor: .black, tintColor: nil
+        )
+        editor.frame = CGRect(x: 0, y: 0, width: 280, height: 160)
+        let controller = UIViewController()
+        controller.view.addSubview(editor)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 320, height: 240))
+        window.rootViewController = controller
+        window.isHidden = false
+        defer { window.isHidden = true }
+
+        enum OwnedCaptureError: Error { case detached }
+        func imageOfEditor() throws -> Data {
+            guard editor.window === window else { throw OwnedCaptureError.detached }
+            let ownedEditor = editor
+            ownedEditor.layoutIfNeeded()
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1
+            let renderer = UIGraphicsImageRenderer(bounds: ownedEditor.bounds, format: format)
+            return renderer.pngData { context in
+                ownedEditor.layer.render(in: context.cgContext)
+            }
+        }
+
+        let before = try imageOfEditor()
+        editor.insertText("Synthetic editor capture")
+        XCTAssertEqual(editor.text, "Synthetic editor capture")
+        let after = try imageOfEditor()
+        XCTAssertNotEqual(after, before)
+
+        let cover = UIView(frame: editor.frame)
+        cover.backgroundColor = .magenta
+        controller.view.addSubview(cover)
+        XCTAssertEqual(try imageOfEditor(), after)
+        editor.removeFromSuperview()
+        XCTAssertThrowsError(try imageOfEditor())
+        for (name, png) in [("editor-before-input", before), ("editor-after-input", after)] {
+            let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
     func testNativeUndoSurvivesProductionResignationAndBothReconciliationPasses() throws {
         let textView = UITextView(frame: CGRect(x: 0, y: 0, width: 280, height: 160))
         let viewController = UIViewController()

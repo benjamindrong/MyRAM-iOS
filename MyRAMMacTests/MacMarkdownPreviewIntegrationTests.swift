@@ -589,6 +589,99 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
         XCTAssertTrue(note.pinnedThoughts.isEmpty)
     }
 
+    func testInstalledSidebarCreatesAndOpensNativeEditor() async throws {
+        let surface = NSHostingView(rootView: MyRAMMacProductionRoot())
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 640),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.contentView = surface
+        window.makeKeyAndOrderFront(nil)
+        defer { window.orderOut(nil) }
+        let create = try await awaitSubview(NSButton.self, in: surface, identifier: "notes-sidebar-new-note")
+        let before = try ownedEditorPNG(surface, window: window)
+        create.performClick(nil)
+        let editor = try await awaitSubview(NSTextView.self, in: surface, identifier: "note-editor-native-input")
+        XCTAssertTrue(editor.isEditable)
+        let input = "Synthetic native note"
+        editor.insertText(input, replacementRange: NSRange(location: editor.string.utf16.count, length: 0))
+        XCTAssertTrue(editor.string.contains(input))
+        await withCheckedContinuation { (resume: CheckedContinuation<Void, Never>) in
+            DispatchQueue.main.async { resume.resume() }
+        }
+        surface.layoutSubtreeIfNeeded()
+        let after = try ownedEditorPNG(surface, window: window)
+        XCTAssertNotEqual(before, after)
+        for (name, png) in [("notes-sidebar", before), ("native-note-editor", after)] {
+            let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
+    private func awaitSubview<T: NSView>(_ type: T.Type, in root: NSView, identifier: String) async throws -> T {
+        for _ in 0..<100 {
+            var pending = [root]
+            while let view = pending.popLast() {
+                if view.isHidden { continue }
+                if let candidate = view as? T, candidate.window === root.window,
+                   candidate.identifier?.rawValue == identifier { return candidate }
+                pending.append(contentsOf: view.subviews)
+            }
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        throw NSError(domain: "Missing visible MyRAM control " + identifier, code: 3)
+    }
+
+    func testHostedEditorRetainsOnlyOwnedPixelsAfterNativeTextInput() throws {
+        let host = makeHostedEditor(text: "Synthetic note")
+        defer { host.window.orderOut(nil) }
+        let editor = try XCTUnwrap(host.state.syncBridge.textView)
+        let viewport = try XCTUnwrap(editor.enclosingScrollView)
+        let before = try ownedEditorPNG(viewport, window: host.window)
+
+        editor.insertText(" — native input", replacementRange: NSRange(location: editor.string.utf16.count, length: 0))
+        drainMainRunLoop()
+        XCTAssertEqual(editor.string, "Synthetic note — native input")
+        XCTAssertEqual(host.state.attributedText.string, editor.string)
+        let after = try ownedEditorPNG(viewport, window: host.window)
+        XCTAssertNotEqual(before, after)
+
+        let overlap = NSWindow(contentRect: host.window.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        overlap.contentView?.layer = CALayer()
+        overlap.contentView?.wantsLayer = true
+        overlap.contentView?.layer?.backgroundColor = NSColor.magenta.cgColor
+        host.window.addChildWindow(overlap, ordered: .above)
+        overlap.orderFront(nil)
+        XCTAssertTrue(overlap.isVisible)
+        XCTAssertEqual(try ownedEditorPNG(viewport, window: host.window), after)
+        host.window.removeChildWindow(overlap)
+        overlap.orderOut(nil)
+        viewport.removeFromSuperview()
+        XCTAssertThrowsError(try ownedEditorPNG(viewport, window: host.window))
+
+        for (name, png) in [("editor-before-input", before), ("editor-after-input", after)] {
+            let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+            attachment.name = name
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+    }
+
+    private enum OwnedEditorCaptureError: Error { case detached, unreadable }
+
+    private func ownedEditorPNG(_ view: NSView, window: NSWindow) throws -> Data {
+        guard view.window === window, window.isVisible else { throw OwnedEditorCaptureError.detached }
+        view.layoutSubtreeIfNeeded()
+        guard let bitmap = view.bitmapImageRepForCachingDisplay(in: view.bounds) else {
+            throw OwnedEditorCaptureError.unreadable
+        }
+        view.cacheDisplay(in: view.bounds, to: bitmap)
+        guard let png = bitmap.representation(using: .png, properties: [:]) else {
+            throw OwnedEditorCaptureError.unreadable
+        }
+        return png
+    }
+
     func testMYR225ProductionHostedEditorHasNoZoomScaledTextInset() throws {
         let host = makeHostedEditor(text: "A long note body")
         let editor = try XCTUnwrap(host.state.syncBridge.textView)

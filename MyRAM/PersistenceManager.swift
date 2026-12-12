@@ -11,22 +11,42 @@ final class PersistenceManager {
 
     private init() {
         do {
+#if DEBUG
             let isUITestMode = ProcessInfo.processInfo.arguments.contains("UITEST_MODE")
             let isUnitTestMode = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-            let configuration = ModelConfiguration(
-                isUITestMode ? "MyRAM_UITests" : "MyRAM_Main",
-                schema: Schema(MyRAMModelRegistry.models),
-                isStoredInMemoryOnly: isUITestMode || isUnitTestMode
-            )
-            
+#else
+            let isUITestMode = false
+            let isUnitTestMode = false
+#endif
+            let configuration: ModelConfiguration
+#if DEBUG && targetEnvironment(simulator) && MYRAM_INSTALLED_VERIFICATION
+            if let store = ProcessInfo.processInfo.environment["MYRAM_INSTALLED_STORE"] {
+                guard isUnitTestMode, ["offline", "captured"].contains(store),
+                      Bundle.main.bundleIdentifier?.hasPrefix("com.northsignalstudio.myram.automated.verification.s") == true else {
+                    fatalError("Invalid installed verification identity")
+                }
+                let url = URL.applicationSupportDirectory.appending(path: store + ".store")
+                configuration = ModelConfiguration(schema: Schema(MyRAMModelRegistry.models), url: url)
+            } else {
+                configuration = Self.defaultConfiguration(isUITestMode: isUITestMode, isUnitTestMode: isUnitTestMode)
+            }
+#else
+            configuration = Self.defaultConfiguration(isUITestMode: isUITestMode, isUnitTestMode: isUnitTestMode)
+#endif
             container = try ModelContainer(
                 for: Schema(MyRAMModelRegistry.models),
                 configurations: configuration
             )
-            
-            print("✅ Fresh SwiftData store initialized successfully")
         } catch {
-            fatalError("❌ Failed to initialize SwiftData: \(error)")
+            fatalError("SwiftData initialization failed: \(error)")
         }
+    }
+
+    private static func defaultConfiguration(isUITestMode: Bool, isUnitTestMode: Bool) -> ModelConfiguration {
+        ModelConfiguration(
+            isUITestMode ? "MyRAM_UITests" : "MyRAM_Main",
+            schema: Schema(MyRAMModelRegistry.models),
+            isStoredInMemoryOnly: isUITestMode || isUnitTestMode
+        )
     }
 }
