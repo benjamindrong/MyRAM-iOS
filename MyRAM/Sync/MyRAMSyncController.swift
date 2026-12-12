@@ -159,6 +159,9 @@ enum CheckedConflictPublicationError: Error, Equatable {
 
 @MainActor
 protocol MyRAMSyncConvergenceStatusConfiguring: AnyObject {
+    var pinnedTextOutboundOwner: MacLegacyOutboundOwner? { get set }
+    var pinnedTextOutboundReady: (() -> Bool)? { get set }
+    var onPinnedTextTransferReceived: ((SyncConvergencePinnedTextTransferDelivery, Bool) async throws -> SyncConvergencePinnedTextTransferAcknowledgement?)? { get set }
     var onFlushLocalConvergenceRequested: (() async -> Void)? { get set }
     var localConvergencePendingCountProvider: (() -> Int)? { get set }
     var durableIncomingBatchesProvider: (() -> [SyncBatch])? { get set }
@@ -174,6 +177,7 @@ protocol MyRAMSyncBootstrapConfiguring: AnyObject {
         (() async -> SyncBootstrapLocalOwnershipPreparationResult)? { get set }
     var localBootstrapOwnershipSnapshotProvider: (() -> FileBackedSyncBatchQueueSnapshot)? { get set }
     var removeLocalBootstrapOwnership: ((Set<SyncBatchID>) throws -> Void)? { get set }
+    var buildProtectedBootstrapSnapshot: (() throws -> SyncPeerBootstrapSnapshot)? { get set }
     var buildBootstrapSnapshot: (() throws -> SyncPeerBootstrapSnapshot)? { get set }
     var applyBootstrapSnapshot: ((SyncPeerBootstrapSnapshot) throws -> SyncPeerBootstrapApplyDisposition)? { get set }
     var onBootstrapPresentationRefresh: (() -> Void)? { get set }
@@ -269,6 +273,9 @@ final class MyRAMSyncController: NSObject, ObservableObject {
     var onChangesReceived: (([SyncChange]) async -> [LegacyIncomingChangeResult])?
     var onLocalChangesAcknowledged: (([SyncChange]) async -> Void)?
     var onBatchReceived: ((SyncBatch) async -> SyncConvergenceRemoteBatchDisposition)?
+    var onPinnedTextTransferReceived: ((SyncConvergencePinnedTextTransferDelivery, Bool) async throws -> SyncConvergencePinnedTextTransferAcknowledgement?)?
+    var pinnedTextOutboundOwner: MacLegacyOutboundOwner?
+    var pinnedTextOutboundReady: (() -> Bool)?
     var onDurablyCaptureIncomingBatch: ((SyncBatch) async -> Bool)?
     var onFlushLocalConvergenceRequested: (() async -> Void)?
     var localConvergencePendingCountProvider: (() -> Int)?
@@ -278,6 +285,7 @@ final class MyRAMSyncController: NSObject, ObservableObject {
         (() async -> SyncBootstrapLocalOwnershipPreparationResult)?
     var localBootstrapOwnershipSnapshotProvider: (() -> FileBackedSyncBatchQueueSnapshot)?
     var removeLocalBootstrapOwnership: ((Set<SyncBatchID>) throws -> Void)?
+    var buildProtectedBootstrapSnapshot: (() throws -> SyncPeerBootstrapSnapshot)?
     var buildBootstrapSnapshot: (() throws -> SyncPeerBootstrapSnapshot)?
     var applyBootstrapSnapshot: ((SyncPeerBootstrapSnapshot) throws -> SyncPeerBootstrapApplyDisposition)?
     var onBootstrapPresentationRefresh: (() -> Void)?
@@ -320,6 +328,7 @@ final class MyRAMSyncController: NSObject, ObservableObject {
     private var bootstrapStateByPeerDeviceID: [String: SyncPeerBootstrapPendingState] = [:]
     private var inboundFormattingBaselineCoveredNoteIDsByPeerDeviceID:
         [String: Set<SyncBatchNoteID>] = [:]
+    private var inboundProtectedBootstrapNoteIDsByPeerDeviceID: [String: Set<UUID>] = [:]
     private var bootstrapPreparationPeerDeviceIDs: Set<String> = []
     private var bootstrapCapabilityResolutionTasks: [String: Task<Void, Never>] = [:]
     private var bootstrapRetryTasks: [String: Task<Void, Never>] = [:]
@@ -341,6 +350,20 @@ final class MyRAMSyncController: NSObject, ObservableObject {
     private let unsentBatches: FileBackedSyncBatchQueue
     private var acknowledgementOutbox = SyncBatchAcknowledgementOutbox()
     private var outstandingBatchDeliveries = SyncBatchOutstandingDeliveryTracker()
+    private var outstandingPinnedTextTransfers = SyncBatchOutstandingDeliveryTracker()
+    private var pinnedTextTransferRetryTask: Task<Void, Never>?
+    private var pinnedTextTransferRetryAttempt = 0
+    private let pinnedTextTransferRetryDelays: [UInt64] = [250_000_000, 500_000_000, 1_000_000_000, 2_000_000_000]
+    private var isFlushingPinnedTextTransfers = false
+    private var pinnedTextTransferActivationEnabled: Bool {
+        SyncPinnedTextTransferTransportCapability.isEnabled
+    }
+
+    private var canUsePinnedTextTransfer: Bool {
+        pinnedTextTransferActivationEnabled && pinnedTextOutboundOwner != nil
+            && pinnedTextOutboundReady?() == true && onPinnedTextTransferReceived != nil
+            && buildProtectedBootstrapSnapshot != nil && applyBootstrapSnapshot != nil
+    }
     private var pendingBatchReceives = SyncBatchPendingReceiveTracker()
     private var acknowledgementPeerByRemoteBatchID: [SyncBatchID: String] = [:]
     private var isFlushingLegacy = false
@@ -441,6 +464,7 @@ final class MyRAMSyncController: NSObject, ObservableObject {
         transportDiagnostics.record("owner.deinit", session: session)
         reconnectRetryTasks.values.forEach { $0.cancel() }
         bootstrapRetryTasks.values.forEach { $0.cancel() }
+        pinnedTextTransferRetryTask?.cancel()
         advertiser.stopAdvertisingPeer()
         browser.stopBrowsingForPeers()
         session.disconnect()
@@ -475,6 +499,8 @@ final class MyRAMSyncController: NSObject, ObservableObject {
             "published_connected_count=\(connectedPeers.count)",
             "unsent_count=\(unsentBatches.pendingCount)",
             "legacy_pending_count=\(pendingSyncStatus.legacyChanges)",
+            // Durable pinned-text journal entries (atomic transfers and marker groups).
+            "pinned_text_journal_pending_count=\((try? pinnedTextOutboundOwner?.pendingCount()).flatMap { $0 } ?? -1)",
             "local_convergence_pending_count=\(localConvergencePendingCountProvider?() ?? -1)",
             "pending_incoming_transport_count=\(pendingIncomingBatchWork.count)",
             "processing_incoming=\(isProcessingIncomingBatchWork)",
@@ -632,9 +658,10 @@ final class MyRAMSyncController: NSObject, ObservableObject {
 
     func handleBootstrapAcknowledgementForTesting(
         _ acknowledgement: SyncPeerBootstrapAcknowledgement,
-        from peerID: MCPeerID
+        from peerID: MCPeerID,
+        protectedWire: Bool = false
     ) async {
-        await handleBootstrapAcknowledgement(acknowledgement, from: peerID)
+        await handleBootstrapAcknowledgement(acknowledgement, from: peerID, protectedWire: protectedWire)
     }
 
     func inboundFormattingBaselineForTesting(
@@ -683,13 +710,36 @@ final class MyRAMSyncController: NSObject, ObservableObject {
     }
 
     func handleBootstrapCapabilityAnnouncementForTesting(
-        from peerID: MCPeerID
+        from peerID: MCPeerID,
+        announcement: SyncPeerBootstrapCapabilityAnnouncement = .init(),
+        currentSession: Bool = false
     ) async {
-        await handleBootstrapCapabilityAnnouncement(
-            SyncPeerBootstrapCapabilityAnnouncement(),
-            from: peerID
-        )
+        await handleBootstrapCapabilityAnnouncement(announcement, from: peerID, currentSession: currentSession)
     }
+
+#if DEBUG
+    func recordPinnedTextTransferPeerDiscoveryForTesting(deviceID: String) {
+        let info = SyncBatchPeerCapabilityCodec.productionDiscoveryInfo
+        peerCapabilityRegistry.recordDiscoveryValue(info[SyncBatchPeerCapabilityCodec.discoveryInfoKey], forPeerDeviceID: deviceID)
+        peerCapabilityRegistry.recordBootstrapDiscoveryValue(info[SyncBatchPeerCapabilityCodec.bootstrapDiscoveryInfoKey], forPeerDeviceID: deviceID)
+        peerCapabilityRegistry.recordStructuralMarkDiscoveryValue(info[SyncBatchPeerCapabilityCodec.structuralMarkDiscoveryInfoKey], forPeerDeviceID: deviceID)
+        peerCapabilityRegistry.bindCurrentSessionV2Support(forPeerDeviceID: deviceID)
+    }
+
+    func flushPinnedTextTransfersForTesting() async {
+        await flushPinnedTextTransfers()
+    }
+
+    func receivePinnedTextTransferAcknowledgementForTesting(_ acknowledgement: SyncConvergencePinnedTextTransferAcknowledgement,
+                                                             from peerID: MCPeerID) async {
+        await receivePinnedTextTransferAcknowledgement(acknowledgement, from: peerID)
+    }
+
+    func flushOrdinaryLegacyForTesting() async {
+        await requestLegacyFlush()
+    }
+
+#endif
 
     func resolveBootstrapCapabilityFallbackForTesting(peerID: MCPeerID) async {
         await resolveBootstrapCapabilityFallback(for: peerID)
@@ -932,12 +982,21 @@ final class MyRAMSyncController: NSObject, ObservableObject {
         }
 
         guard checkedPublicationLeaseCount == 0, !recoveryRequested,
-              let envelope = await syncEngine.nextEnvelope() else {
+              let queuedEnvelope = await syncEngine.nextEnvelope(limit: Int.max) else {
             await updatePendingCount()
             finishLegacyFlushAndSchedulePendingIfNeeded()
             return
         }
 
+        // The committed journal owns coupled body/marker work. Do not let a
+        // legacy note snapshot or a later marker bypass its pending group.
+        let envelope = ordinaryLegacyEnvelope(queuedEnvelope, to: peers)
+        guard !isOutboundSuspendedForRecovery, !recoveryRequested, checkedPublicationLeaseCount == 0,
+              !envelope.changes.isEmpty || !envelope.acknowledgedChangeIDs.isEmpty else {
+            await updatePendingCount()
+            finishLegacyFlushAndSchedulePendingIfNeeded()
+            return
+        }
         do {
             let payload = try JSONEncoder().encode(envelope)
             let data = try MultipeerSyncMessageCoding.encode(kind: .legacySyncEnvelope, payload: payload)
@@ -985,9 +1044,16 @@ final class MyRAMSyncController: NSObject, ObservableObject {
         let legacyCount = await syncEngine.pendingChangeCount()
         let unsentSnapshot = unsentBatches.snapshot()
         let localConvergenceCount = localConvergencePendingCountProvider?() ?? 0
-        let healthIssues = await pendingSyncHealthIssues(unsentHealth: unsentSnapshot.health)
+        var healthIssues = await pendingSyncHealthIssues(unsentHealth: unsentSnapshot.health)
+        var transferCount = 0
+        if let pinnedTextOutboundOwner {
+            do { transferCount = try pinnedTextOutboundOwner.pendingCount() }
+            catch {
+                healthIssues.append(.init(domain: .legacy, description: "Pinned text outbound journal is unreadable."))
+            }
+        }
         pendingSyncStatus = PendingSyncStatus(
-            legacyChanges: legacyCount,
+            legacyChanges: legacyCount + transferCount,
             unsentBatches: unsentSnapshot.pendingBatches.count,
             localConvergenceObligations: localConvergenceCount,
             healthIssues: healthIssues
@@ -1175,10 +1241,82 @@ final class MyRAMSyncController: NSObject, ObservableObject {
         await flushUnsentBatches()
     }
 
+    /// A pending transfer fences all later ordinary changes for its note. A
+    /// protected note also needs a compatible current-session atomic baseline,
+    /// even after the last transfer has been acknowledged.
+    private func ordinaryWithheldNoteIDs(for peers: [MCPeerID]) -> Set<UUID>? {
+        guard let owner = pinnedTextOutboundOwner else {
+            return pinnedTextTransferActivationEnabled ? nil : []
+        }
+        let protectedPeer: MCPeerID? = if let peer = peers.first,
+                                         permitsPinnedTextTransfer(with: peer, connectedPeers: peers) { peer } else { nil }
+        do {
+            let pending = try owner.pendingTransferNoteIDs()
+            let protected = try owner.protectedTransferNoteIDs()
+            guard let protectedPeer,
+                  let state = bootstrapStateByPeerDeviceID[MyRAMPeerIdentity(peerID: protectedPeer).deviceID],
+                  state.snapshot.pinnedTextSchemaVersion != nil else { return pending.union(protected) }
+            let covered = state.snapshot.protectedNoteIDs
+                .intersection(state.sequenceBaselineCoveredNoteIDs)
+                .intersection(state.outboundAcknowledgedFormattingNoteIDs)
+            return pending.union(protected.subtracting(covered))
+        } catch {
+            lastErrorMessage = "Unable to validate pinned text outbound ownership."
+            return nil
+        }
+    }
+
+    private func ordinaryLegacyEnvelope(_ envelope: SyncEnvelope, to peers: [MCPeerID]) -> SyncEnvelope {
+        let withheld = ordinaryWithheldNoteIDs(for: peers)
+        var predecessorMarkerIDs: Set<UUID> = []
+        var fencedMarkerIDs: Set<UUID> = []
+        if let owner = pinnedTextOutboundOwner {
+            do {
+                fencedMarkerIDs = try owner.fencedLegacyMarkerIDs(in: envelope.changes)
+                if let withheld, !withheld.isEmpty, let peer = peers.first,
+                   permitsPinnedTextTransfer(with: peer, connectedPeers: peers) {
+                    predecessorMarkerIDs = try owner.legacyPredecessorMarkerIDs(in: envelope.changes)
+                }
+            } catch {
+                lastErrorMessage = "Unable to validate legacy pinned text history."
+                fencedMarkerIDs = Set(envelope.changes.filter { $0.entityType == .marker }.map(\.id))
+            }
+        }
+        let changes = envelope.changes.filter { change in
+            guard let withheld else { return false }
+            if fencedMarkerIDs.contains(change.id) && !predecessorMarkerIDs.contains(change.id) { return false }
+            guard !withheld.isEmpty else { return true }
+            switch change.entityType {
+            case .item:
+                guard let noteID = UUID(uuidString: change.entityID) else { return false }
+                return !withheld.contains(noteID)
+            case .marker:
+                guard let payload = try? MyRAMSyncPayloadCoding.decodePinnedThought(from: change.payload),
+                      let noteID = payload.noteID else { return false }
+                return !withheld.contains(noteID) || predecessorMarkerIDs.contains(change.id)
+            case .conflict:
+                guard let payload = try? MyRAMSyncPayloadCoding.decodeSyncConflict(from: change.payload),
+                      let conflict = payload.conflict else { return false }
+                if conflict.entityType == .folder { return true }
+                guard let noteID = conflict.entityType == .note ? conflict.entityID : conflict.noteID else { return false }
+                return !withheld.contains(noteID)
+            case .collection, .attachment:
+                return true
+            }
+        }
+        // Apply the wire limit after eligibility, so a protected note's old
+        // work cannot starve an eligible predecessor or an independent note.
+        return SyncEnvelope(senderDeviceID: envelope.senderDeviceID, sentAt: envelope.sentAt,
+                            changes: Array(changes.prefix(100)),
+                            acknowledgedChangeIDs: Array(envelope.acknowledgedChangeIDs.prefix(100)))
+    }
+
     private func sendQueuedBatch(
         _ batch: SyncBatch,
         connectedPeers: [MCPeerID]
     ) async -> Bool {
+        guard let withheld = ordinaryWithheldNoteIDs(for: connectedPeers),
+              withheld.isDisjoint(with: Set(batch.changes.map(\.noteID))) else { return false }
         var eligibilityExclusions: [String] = []
         let deliveryRepresentation =
             SyncBatchDeliveryPartitionPlanner.classification(of: batch.changes)
@@ -1396,10 +1534,13 @@ final class MyRAMSyncController: NSObject, ObservableObject {
             return
         }
 
+        await flushPinnedTextTransfers()
         guard !unsentBatches.isEmpty else { return }
         let connectedPeers = await transport.connectedPeers()
 
         for batch in unsentBatches.pendingBatches {
+            guard let withheld = ordinaryWithheldNoteIDs(for: connectedPeers) else { return }
+            if !withheld.isDisjoint(with: Set(batch.changes.map(\.noteID))) { continue }
             if await sendQueuedBatch(batch, connectedPeers: connectedPeers) {
                 continue
             }
@@ -1628,17 +1769,19 @@ final class MyRAMSyncController: NSObject, ObservableObject {
                 return
             }
             do {
+                let protectedCapable = await permitsPinnedTextTransfer(with: peerID)
                 let formattingCapable = peerCapabilityRegistry
                     .hasExplicitCurrentSessionStructuralMarkSupport(forPeerDeviceID: identity.deviceID)
                 let candidateOwnership = try SyncPeerBootstrapOwnershipCandidate(
                     unsentSnapshot: unsentBatches.snapshot(),
                     localObligationSnapshot: localBootstrapOwnershipSnapshot()
                 )
-                let candidateBaseSnapshot = try buildBootstrapSnapshot()
+                let protectedBuilder = buildProtectedBootstrapSnapshot ?? { throw SyncPeerBootstrapError.incompatiblePinnedTextBootstrapSchema }
+                let candidateBaseSnapshot = protectedCapable ? try protectedBuilder() : try buildBootstrapSnapshot()
                 let candidateSnapshot = (formattingCapable
                     ? candidateBaseSnapshot : candidateBaseSnapshot.withoutFormattingPayload())
-                    .attachingHistoryCoverage(
-                        for: candidateOwnership.canonicalBatches,
+                    .attachingOrdinaryHistoryCoverage(
+                        for: candidateOwnership,
                         includeStructuralMarks: formattingCapable
                     )
 #if DEBUG
@@ -1664,19 +1807,21 @@ final class MyRAMSyncController: NSObject, ObservableObject {
                       ), formattingCapable == peerCapabilityRegistry
                         .hasExplicitCurrentSessionStructuralMarkSupport(forPeerDeviceID: identity.deviceID)
                 else { return }
+                guard protectedCapable == (await permitsPinnedTextTransfer(with: peerID)) else { continue }
                 let capturedOwnership = try SyncPeerBootstrapOwnershipCandidate(
                     unsentSnapshot: unsentBatches.snapshot(),
                     localObligationSnapshot: localBootstrapOwnershipSnapshot()
                 )
-                let baseSnapshot = try buildBootstrapSnapshot()
+                let baseSnapshot = protectedCapable ? try protectedBuilder() : try buildBootstrapSnapshot()
                 let snapshot = (formattingCapable ? baseSnapshot : baseSnapshot.withoutFormattingPayload())
-                    .attachingHistoryCoverage(
-                        for: capturedOwnership.canonicalBatches,
+                    .attachingOrdinaryHistoryCoverage(
+                        for: capturedOwnership,
                         includeStructuralMarks: formattingCapable
                     )
                 guard candidateOwnership == capturedOwnership,
                       candidateSnapshot.folders == snapshot.folders,
                       candidateSnapshot.notes == snapshot.notes,
+                      candidateSnapshot.pendingTransferBaselineNoteIDs == snapshot.pendingTransferBaselineNoteIDs,
                       candidateSnapshot.historyCoverage == snapshot.historyCoverage else { continue }
                 bootstrapPreflightRetryAttemptByPeerDeviceID[identity.deviceID] = nil
                 bootstrapStateByPeerDeviceID[identity.deviceID] = SyncPeerBootstrapPendingState(
@@ -1769,6 +1914,12 @@ final class MyRAMSyncController: NSObject, ObservableObject {
             return
         }
 
+        if state.snapshot.pinnedTextSchemaVersion != nil {
+            guard await permitsPinnedTextTransfer(with: peerID),
+                  let current = bootstrapStateByPeerDeviceID[identity.deviceID],
+                  current.snapshotID == expectedSnapshotID, !current.ordinarySyncReady else { return }
+            state = current
+        }
         let maximumAttempts = bootstrapRetryDelayNanoseconds.count + 1
         guard state.retryAttempt < maximumAttempts else {
             bootstrapRetryTasks.removeValue(forKey: identity.deviceID)?.cancel()
@@ -1782,7 +1933,7 @@ final class MyRAMSyncController: NSObject, ObservableObject {
         do {
             let payload = try JSONEncoder().encode(state.snapshot)
             let data = try MultipeerSyncMessageCoding.encode(
-                kind: .bootstrapSnapshot,
+                kind: state.snapshot.wireKind,
                 payload: payload
             )
             try await sendTransportData(data, toPeers: [peerID], mode: .reliable)
@@ -1838,6 +1989,10 @@ final class MyRAMSyncController: NSObject, ObservableObject {
     ) async {
         guard let applyBootstrapSnapshot else { return }
         let deviceID = MyRAMPeerIdentity(peerID: peerID).deviceID
+        if snapshot.pinnedTextSchemaVersion != nil {
+            guard await permitsPinnedTextTransfer(with: peerID) else { return }
+        }
+        inboundProtectedBootstrapNoteIDsByPeerDeviceID[deviceID] = nil
         let formattingCapable =
             peerCapabilityRegistry.hasExplicitCurrentSessionStructuralMarkSupport(
                 forPeerDeviceID: deviceID
@@ -1865,6 +2020,11 @@ final class MyRAMSyncController: NSObject, ObservableObject {
         } else {
             inboundFormattingBaselineCoveredNoteIDsByPeerDeviceID[deviceID] = nil
         }
+        if snapshot.pinnedTextSchemaVersion != nil {
+            inboundProtectedBootstrapNoteIDsByPeerDeviceID[deviceID] = snapshot.protectedNoteIDs
+                .intersection(disposition.coveredNoteIDs)
+                .intersection(disposition.coveredFormattingNoteIDs)
+        }
         let acknowledgement = SyncPeerBootstrapAcknowledgement(
             snapshotID: snapshot.id,
             coveredBatchIDs: disposition.coveredBatchIDs,
@@ -1876,7 +2036,9 @@ final class MyRAMSyncController: NSObject, ObservableObject {
             coveredFormattingBatchIDs:
                 formattingCapable
                     ? disposition.coveredFormattingBatchIDs
-                    : nil
+                    : nil,
+            coveredLegacyNoteIDs: snapshot.pinnedTextSchemaVersion != nil && formattingCapable
+                ? disposition.coveredLegacyNoteIDs : nil
         )
 
         let requiredNoteIDs = Set(snapshot.notes.map(\.id))
@@ -1893,7 +2055,7 @@ final class MyRAMSyncController: NSObject, ObservableObject {
         do {
             let payload = try JSONEncoder().encode(acknowledgement)
             let data = try MultipeerSyncMessageCoding.encode(
-                kind: .bootstrapAcknowledgement,
+                kind: snapshot.acknowledgementWireKind,
                 payload: payload
             )
             try await sendTransportData(data, toPeers: [peerID], mode: .reliable)
@@ -1915,14 +2077,17 @@ final class MyRAMSyncController: NSObject, ObservableObject {
 
     private func handleBootstrapAcknowledgement(
         _ acknowledgement: SyncPeerBootstrapAcknowledgement,
-        from peerID: MCPeerID
+        from peerID: MCPeerID,
+        protectedWire: Bool = false
     ) async {
         guard applicationSyncEnabled else { return }
         let deviceID = MyRAMPeerIdentity(peerID: peerID).deviceID
+        if protectedWire { guard await permitsPinnedTextTransfer(with: peerID) else { return } }
         guard peerCapabilityRegistry.hasExplicitCurrentSessionBootstrapV1Support(
             forPeerDeviceID: deviceID
         ), var state = bootstrapStateByPeerDeviceID[deviceID],
-              state.snapshotID == acknowledgement.snapshotID else { return }
+              state.snapshotID == acknowledgement.snapshotID,
+              protectedWire == (state.snapshot.pinnedTextSchemaVersion != nil) else { return }
 
         let formattingCapable = peerCapabilityRegistry
             .hasExplicitCurrentSessionStructuralMarkSupport(forPeerDeviceID: deviceID)
@@ -1930,7 +2095,11 @@ final class MyRAMSyncController: NSObject, ObservableObject {
         let coveredNoteIDs = acknowledgement.coveredNoteIDs ?? []
         let formattingNoteIDs = acknowledgement.coveredFormattingNoteIDs ?? []
         let formattingBatchIDs = acknowledgement.coveredFormattingBatchIDs ?? []
-        guard acknowledgement.coveredBatchIDs.isSubset(of: state.coveredBatchIDs),
+        let protectedCoverage = state.snapshot.protectedNoteIDs.intersection(coveredNoteIDs).intersection(formattingNoteIDs)
+        let fullLegacyCoverage = acknowledgement.coveredLegacyNoteIDs ?? []
+        guard fullLegacyCoverage.isSubset(of: protectedCoverage),
+              protectedWire || acknowledgement.coveredLegacyNoteIDs == nil,
+              acknowledgement.coveredBatchIDs.isSubset(of: state.coveredBatchIDs),
               formattingBatchIDs.isSubset(of: state.coveredFormattingBatchIDs),
               coveredNoteIDs.isSubset(of: requiredNoteIDs),
               formattingNoteIDs.isSubset(of: coveredNoteIDs),
@@ -2020,15 +2189,50 @@ final class MyRAMSyncController: NSObject, ObservableObject {
             lastErrorMessage = "Nearby bootstrap has not established every note baseline."
         }
         bootstrapStateByPeerDeviceID[deviceID] = state
+        if protectedWire, let owner = pinnedTextOutboundOwner {
+            do {
+                // Sequence coverage no longer implies equal pins: only the peer's
+                // exact committed projection proves it holds these marker states.
+                try owner.retireCoveredLegacyMarkerHistory(snapshot: state.snapshot, protectedNoteIDs: fullLegacyCoverage)
+                let queue = await syncEngine.queueSnapshot()
+                let covered = owner.coveredLegacyChangeIDs(in: queue.pendingChanges, snapshot: state.snapshot,
+                    protectedNoteIDs: fullLegacyCoverage, fullNoteIDs: fullLegacyCoverage)
+                try await retireCoveredLegacyChanges(covered)
+            } catch {
+                lastErrorMessage = "Unable to durably retire covered legacy history."
+                await updatePendingCount()
+                return
+            }
+        }
         await updatePendingCount()
         await flushUnsentBatches()
         await onFlushLocalConvergenceRequested?()
+        if protectedWire { await requestLegacyFlush() }
+    }
+
+    private func retireCoveredLegacyChanges(_ ids: Set<UUID>) async throws {
+        // A failed previous dequeue can have removed entries from memory
+        // without persisting them. Empty IDs alone must not release the group.
+        let health = await syncEngine.queuePersistenceHealth()
+        guard health == .healthy || (health == .fileMissing && ids.isEmpty),
+              !recoveryRequested, !isOutboundSuspendedForRecovery else {
+            throw CheckedConflictPublicationError.queueAdmissionNotDurable
+        }
+        guard !ids.isEmpty else { return }
+        let acknowledged = await syncEngine.acknowledgeChanges(Array(ids))
+        guard await syncEngine.queuePersistenceHealth() == .healthy,
+              (await syncEngine.queueSnapshot()).pendingChanges.allSatisfy({ !ids.contains($0.id) }) else {
+            throw CheckedConflictPublicationError.queueAdmissionNotDurable
+        }
+        if !acknowledged.isEmpty { await onLocalChangesAcknowledged?(acknowledged) }
     }
 
     private func sendBootstrapCapabilityAnnouncement(to peerID: MCPeerID) async {
         guard applicationSyncEnabled else { return }
         do {
-            let payload = try JSONEncoder().encode(SyncPeerBootstrapCapabilityAnnouncement())
+            let payload = try JSONEncoder().encode(SyncPeerBootstrapCapabilityAnnouncement(
+                pinnedTextTransferSchemaVersion: canUsePinnedTextTransfer
+                    ? SyncPinnedTextTransferTransportCapability.schemaVersion : nil))
             let data = try MultipeerSyncMessageCoding.encode(
                 kind: .bootstrapCapability,
                 payload: payload
@@ -2059,15 +2263,19 @@ final class MyRAMSyncController: NSObject, ObservableObject {
         bootstrapRetryTasks.removeValue(forKey: peerDeviceID)?.cancel()
         bootstrapPreflightRetryAttemptByPeerDeviceID[peerDeviceID] = nil
         outstandingBatchDeliveries.invalidateSession(forPeerDeviceID: peerDeviceID)
+        outstandingPinnedTextTransfers.invalidateSession(forPeerDeviceID: peerDeviceID)
+        cancelPinnedTextTransferRetry()
         peerCapabilityRegistry.clearCurrentSessionEvidence(forPeerDeviceID: peerDeviceID)
         bootstrapStateByPeerDeviceID.removeValue(forKey: peerDeviceID)
         inboundFormattingBaselineCoveredNoteIDsByPeerDeviceID[peerDeviceID] = nil
+        inboundProtectedBootstrapNoteIDsByPeerDeviceID[peerDeviceID] = nil
         pendingReceivedBootstrapByPeerDeviceID.removeValue(forKey: peerDeviceID)
     }
 
     private func handleBootstrapCapabilityAnnouncement(
         _ announcement: SyncPeerBootstrapCapabilityAnnouncement,
-        from peerID: MCPeerID
+        from peerID: MCPeerID,
+        currentSession: Bool = false
     ) async {
         guard announcement.version == SyncPeerBootstrapCapabilityAnnouncement.currentVersion else {
             return
@@ -2078,9 +2286,20 @@ final class MyRAMSyncController: NSObject, ObservableObject {
             announcement.structuralMarkSchemaVersion,
             forPeerDeviceID: deviceID
         )
+        if currentSession && transport.hasConnectedPeer(peerID) {
+            peerCapabilityRegistry.recordPinnedTextTransferSchemaVersion(
+                announcement.pinnedTextTransferSchemaVersion, forPeerDeviceID: deviceID
+            )
+        }
+        if await permitsPinnedTextTransfer(with: peerID),
+           bootstrapStateByPeerDeviceID[deviceID]?.snapshot.pinnedTextSchemaVersion == nil {
+            bootstrapRetryTasks.removeValue(forKey: deviceID)?.cancel()
+            bootstrapStateByPeerDeviceID.removeValue(forKey: deviceID)
+        }
         bootstrapCapabilityResolutionTasks.removeValue(forKey: deviceID)?.cancel()
         if (await transport.connectedPeers()).contains(peerID) {
             await beginBootstrap(to: peerID)
+            await flushPinnedTextTransfers()
         }
     }
 
@@ -2446,18 +2665,34 @@ extension MyRAMSyncController: MCSessionDelegate {
             case .batchAcknowledgement:
                 guard let acknowledgement = try? JSONDecoder().decode(SyncBatchAcknowledgement.self, from: message.payload) else { return }
                 await handleBatchAcknowledgement(acknowledgement, from: peerID)
+            case .pinnedTextTransfer:
+                guard session === self.session, canUsePinnedTextTransfer,
+                      let delivery = try? MultipeerSyncMessageCoding.decodePinnedTextTransferPayload(message.payload) else { return }
+                await receivePinnedTextTransfer(delivery, from: peerID)
+            case .pinnedTextTransferAcknowledgement:
+                guard session === self.session,
+                      let acknowledgement = try? JSONDecoder().decode(SyncConvergencePinnedTextTransferAcknowledgement.self, from: message.payload) else { return }
+                await receivePinnedTextTransferAcknowledgement(acknowledgement, from: peerID)
             case .bootstrapCapability:
                 guard let announcement = try? JSONDecoder().decode(
                     SyncPeerBootstrapCapabilityAnnouncement.self,
                     from: message.payload
                 ) else { return }
-                await handleBootstrapCapabilityAnnouncement(announcement, from: peerID)
+                await handleBootstrapCapabilityAnnouncement(announcement, from: peerID, currentSession: session === self.session)
             case .bootstrapSnapshot:
-                guard let snapshot = try? JSONDecoder().decode(
-                    SyncPeerBootstrapSnapshot.self,
-                    from: message.payload
-                ) else { return }
+                guard let snapshot = try? MultipeerSyncMessageCoding.decodeLegacyBootstrapSnapshot(message.payload)
+                else { return }
                 await receiveBootstrapSnapshot(snapshot, from: peerID)
+            case .protectedBootstrapSnapshot:
+                guard session === self.session, await permitsPinnedTextTransfer(with: peerID),
+                      let snapshot = try? MultipeerSyncMessageCoding.decodeProtectedBootstrapSnapshot(message.payload)
+                else { return }
+                await receiveBootstrapSnapshot(snapshot, from: peerID)
+            case .protectedBootstrapAcknowledgement:
+                guard session === self.session, await permitsPinnedTextTransfer(with: peerID),
+                      let acknowledgement = try? JSONDecoder().decode(SyncPeerBootstrapAcknowledgement.self, from: message.payload)
+                else { return }
+                await handleBootstrapAcknowledgement(acknowledgement, from: peerID, protectedWire: true)
             case .bootstrapAcknowledgement:
                 guard let acknowledgement = try? JSONDecoder().decode(
                     SyncPeerBootstrapAcknowledgement.self,
@@ -2469,6 +2704,158 @@ extension MyRAMSyncController: MCSessionDelegate {
             rememberTrustedPeer(peerID)
             lastConnectionEvent = "Received sync from \(displayName(for: peerID))"
             await updatePendingCount()
+        }
+    }
+
+    private func permitsPinnedTextTransfer(with peerID: MCPeerID) async -> Bool {
+        guard applicationSyncEnabled, canUsePinnedTextTransfer else { return false }
+        let peers = await transport.connectedPeers()
+        return permitsPinnedTextTransfer(with: peerID, connectedPeers: peers)
+    }
+
+    private func permitsPinnedTextTransfer(with peerID: MCPeerID, connectedPeers: [MCPeerID]) -> Bool {
+        guard applicationSyncEnabled, canUsePinnedTextTransfer,
+              connectedPeers == [peerID], transport.hasConnectedPeer(peerID) else { return false }
+        return peerCapabilityRegistry.permitsPinnedTextTransfer(
+            forPeerDeviceID: MyRAMPeerIdentity(peerID: peerID).deviceID,
+            connectedPeerDeviceIDs: connectedPeers.map { MyRAMPeerIdentity(peerID: $0).deviceID },
+            activationEnabled: canUsePinnedTextTransfer
+        )
+    }
+
+    private func cancelPinnedTextTransferRetry() {
+        pinnedTextTransferRetryTask?.cancel()
+        pinnedTextTransferRetryTask = nil
+        pinnedTextTransferRetryAttempt = 0
+    }
+
+    private func schedulePinnedTextTransferRetry() {
+        guard pinnedTextTransferRetryTask == nil else { return }
+        let delay = pinnedTextTransferRetryDelays[min(pinnedTextTransferRetryAttempt, pinnedTextTransferRetryDelays.count - 1)]
+        pinnedTextTransferRetryAttempt = min(pinnedTextTransferRetryAttempt + 1, pinnedTextTransferRetryDelays.count - 1)
+        pinnedTextTransferRetryTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(nanoseconds: delay) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.pinnedTextTransferRetryTask = nil
+            await self.flushPinnedTextTransfers()
+        }
+    }
+
+    private func flushPinnedTextTransfers() async {
+        guard canUsePinnedTextTransfer, applicationSyncEnabled, !isFlushingPinnedTextTransfers,
+              let owner = pinnedTextOutboundOwner else { return }
+        if isOutboundSuspendedForRecovery || recoveryRequested {
+            outboundFlushRequestedWhileRecoverySuspended = true
+            return
+        }
+        if checkedPublicationLeaseCount > 0 {
+            schedulePinnedTextTransferRetry()
+            return
+        }
+        isFlushingPinnedTextTransfers = true
+        defer { isFlushingPinnedTextTransfers = false }
+        let peers = await transport.connectedPeers()
+        guard peers.count == 1, let peer = peers.first, permitsPinnedTextTransfer(with: peer, connectedPeers: peers),
+              !isOutboundSuspendedForRecovery, !recoveryRequested else {
+            cancelPinnedTextTransferRetry()
+            return
+        }
+        let deviceID = MyRAMPeerIdentity(peerID: peer).deviceID
+        do {
+            let notes = try owner.pendingTransferNoteIDs()
+            guard !notes.isEmpty else { cancelPinnedTextTransferRetry(); return }
+            // An existing peer may still need an ordinary pin that belongs to
+            // the frozen pre-transfer projection before its snapshot can match.
+            await requestLegacyFlush()
+            guard await permitsPinnedTextTransfer(with: peer), !isOutboundSuspendedForRecovery,
+                  !recoveryRequested, checkedPublicationLeaseCount == 0,
+                  pinnedTextOutboundOwner === owner else { return }
+            // An already connected peer may have bootstrapped before the first
+            // transfer was captured. That snapshot cannot authorize incorporation.
+            // Freeze the newly committed oldest-pending preimage before sending.
+            if !notes.isSubset(of: bootstrapStateByPeerDeviceID[deviceID]?.snapshot.pendingTransferBaselineNoteIDs ?? []) {
+                bootstrapRetryTasks.removeValue(forKey: deviceID)?.cancel()
+                bootstrapStateByPeerDeviceID.removeValue(forKey: deviceID)
+                await beginBootstrap(to: peer)
+            }
+            for noteID in notes.sorted(by: { $0.uuidString < $1.uuidString }) {
+                guard await permitsPinnedTextTransfer(with: peer), !isOutboundSuspendedForRecovery,
+                      !recoveryRequested, checkedPublicationLeaseCount == 0,
+                      pinnedTextOutboundOwner === owner else { break }
+                // The receiver may replay a durable receipt before bootstrap,
+                // but cannot incorporate a new group without protected coverage.
+                guard let delivery = try owner.prepareTransferDelivery(noteID: noteID) else { continue }
+                let reservation = outstandingPinnedTextTransfers.reserve(delivery.id, forPeerDeviceID: deviceID)
+                do {
+                    try await sendTransportData(MultipeerSyncMessageCoding.encodePinnedTextTransfer(delivery),
+                                                toPeers: [peer], mode: .reliable)
+                } catch {
+                    if let reservation { outstandingPinnedTextTransfers.release(reservation) }
+                    lastErrorMessage = "Unable to deliver the complete pinned text transfer."
+                }
+            }
+            // A matching whole-group ACK alone may retire the durable entry.
+            // Read the journal again after the suspending send(s).
+            if try owner.pendingTransferNoteIDs().isEmpty { cancelPinnedTextTransferRetry() }
+            else if await permitsPinnedTextTransfer(with: peer) { schedulePinnedTextTransferRetry() }
+        } catch {
+            lastErrorMessage = "Unable to prepare pending pinned text transfers."
+            if await permitsPinnedTextTransfer(with: peer) { schedulePinnedTextTransferRetry() }
+        }
+        await updatePendingCount()
+    }
+
+    private func receivePinnedTextTransferAcknowledgement(_ acknowledgement: SyncConvergencePinnedTextTransferAcknowledgement,
+                                                          from peerID: MCPeerID) async {
+        guard await permitsPinnedTextTransfer(with: peerID), !isOutboundSuspendedForRecovery,
+              !recoveryRequested, let owner = pinnedTextOutboundOwner else { return }
+        let deviceID = MyRAMPeerIdentity(peerID: peerID).deviceID
+        guard outstandingPinnedTextTransfers.isAwaitingAcknowledgement(acknowledgement.transferID,
+                                                                         forPeerDeviceID: deviceID) else { return }
+        do {
+            let queue = await syncEngine.queueSnapshot()
+            guard let superseded = try owner.supersededLegacyMarkerIDs(in: queue.pendingChanges,
+                by: acknowledgement) else { return }
+            // Retire represented predecessor history before removing the only
+            // durable replay preimage. Interruption retains the complete group.
+            try await retireCoveredLegacyChanges(superseded)
+            guard await permitsPinnedTextTransfer(with: peerID),
+                  !isOutboundSuspendedForRecovery, !recoveryRequested,
+                  pinnedTextOutboundOwner === owner,
+                  outstandingPinnedTextTransfers.isAwaitingAcknowledgement(acknowledgement.transferID,
+                    forPeerDeviceID: deviceID),
+                  try owner.acknowledgeTransfer(acknowledgement) else { return }
+            outstandingPinnedTextTransfers.release(acknowledgement.transferID)
+            cancelPinnedTextTransferRetry()
+            // The next group or ordinary history requires a new baseline.
+            bootstrapRetryTasks.removeValue(forKey: deviceID)?.cancel()
+            bootstrapStateByPeerDeviceID.removeValue(forKey: deviceID)
+            lastErrorMessage = nil
+            await updatePendingCount()
+            await beginBootstrap(to: peerID)
+            await flushUnsentBatches()
+            await requestLegacyFlush()
+        } catch {
+            lastErrorMessage = "Unable to record the complete pinned text transfer acknowledgement."
+            schedulePinnedTextTransferRetry()
+        }
+    }
+
+    private func receivePinnedTextTransfer(_ delivery: SyncConvergencePinnedTextTransferDelivery,
+                                           from peerID: MCPeerID) async {
+        guard await permitsPinnedTextTransfer(with: peerID),
+              UUID(uuidString: MyRAMPeerIdentity(peerID: peerID).deviceID) == delivery.originDeviceID,
+              let onPinnedTextTransferReceived else { return }
+        do {
+            let deviceID = MyRAMPeerIdentity(peerID: peerID).deviceID
+            let covered = inboundProtectedBootstrapNoteIDsByPeerDeviceID[deviceID]?.contains(delivery.transfer.noteID) == true
+            guard let acknowledgement = try await onPinnedTextTransferReceived(delivery, covered),
+                  acknowledgement.matches(delivery),
+                  await permitsPinnedTextTransfer(with: peerID) else { return }
+            try await sendTransportData(MultipeerSyncMessageCoding.encodePinnedTextTransferAcknowledgement(acknowledgement),
+                                        toPeers: [peerID], mode: .reliable)
+        } catch {
+            lastErrorMessage = "Unable to incorporate or confirm the complete pinned text transfer."
         }
     }
 

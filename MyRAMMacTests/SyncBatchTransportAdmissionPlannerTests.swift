@@ -797,6 +797,8 @@ final class MYR232MacDeliveryLifecycleTests: XCTestCase {
         )
     }
 
+    private var retainedContainers: [ModelContainer] = []
+
     private func makeContainer() throws -> ModelContainer {
         let schema = Schema(MyRAMModelRegistry.models)
         let configuration = ModelConfiguration(
@@ -804,7 +806,11 @@ final class MYR232MacDeliveryLifecycleTests: XCTestCase {
             schema: schema,
             isStoredInMemoryOnly: true
         )
-        return try ModelContainer(for: schema, configurations: configuration)
+        let container = try ModelContainer(for: schema, configurations: configuration)
+        // A scheduled flush can run after the test body returns. A ModelContext
+        // does not keep its container alive, so retain it with the test case.
+        retainedContainers.append(container)
+        return container
     }
 
     private func waitUntil(

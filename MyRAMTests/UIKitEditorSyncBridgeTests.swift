@@ -4,6 +4,24 @@ import XCTest
 
 @MainActor
 final class UIKitEditorSyncBridgeTests: XCTestCase {
+    func testMYR226CommittedTransferReplacesNativeBufferWithoutOrdinaryPublication() {
+        let view = makeTextView("left 🌱 right")
+        let bridge = UIKitEditorSyncBridge()
+        bridge.textView = view
+        let delegate = CountingDelegate(bridge: bridge)
+        view.delegate = delegate
+        registerUndoIfAvailable(in: view)
+        bridge.publishAttributedText = { _ in XCTFail("Unexpected remote publication") }
+        let originalStorage = view.textStorage
+        bridge.publishCommittedTransfer(NSAttributedString(string: "left  right"), caret: 5)
+        XCTAssertTrue(view.textStorage === originalStorage)
+        XCTAssertEqual(view.text, "left  right")
+        XCTAssertEqual(view.selectedRange, NSRange(location: 5, length: 0))
+        XCTAssertEqual(delegate.unsuppressedChangeCount, 0)
+        XCTAssertNotEqual(view.undoManager?.canUndo, true)
+        XCTAssertFalse(bridge.isApplyingRemoteSync)
+    }
+
     func testNativeUndoCompletionClearsUnsafeStateBeforeResumingOnce() {
         var isApplyingUndo = true
         var resumeCount = 0

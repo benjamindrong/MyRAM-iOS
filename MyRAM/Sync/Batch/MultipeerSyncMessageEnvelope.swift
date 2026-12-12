@@ -6,9 +6,13 @@ enum MultipeerSyncMessageKind: String, Codable, Equatable, Sendable {
     case legacySyncEnvelope = "myram.legacySyncEnvelope.v1"
     case batchSync = "myram.batchSync.v1"
     case batchAcknowledgement = "myram.batchAcknowledgement.v1"
+    case pinnedTextTransfer = "myram.pinnedTextTransfer.v1"
+    case pinnedTextTransferAcknowledgement = "myram.pinnedTextTransferAcknowledgement.v1"
     case bootstrapCapability = "myram.bootstrapCapability.v1"
     case bootstrapSnapshot = "myram.bootstrapSnapshot.v1"
+    case protectedBootstrapSnapshot = "myram.protectedBootstrapSnapshot.v1"
     case bootstrapAcknowledgement = "myram.bootstrapAcknowledgement.v1"
+    case protectedBootstrapAcknowledgement = "myram.protectedBootstrapAcknowledgement.v1"
 }
 
 struct SyncPeerBootstrapSnapshot: Codable, Equatable, Sendable {
@@ -16,25 +20,63 @@ struct SyncPeerBootstrapSnapshot: Codable, Equatable, Sendable {
     let folders: [SyncPeerBootstrapFolderSnapshot]
     let notes: [SyncPeerBootstrapNoteSnapshot]
     let historyCoverage: [SyncPeerBootstrapHistoryBatchCoverage]
+    // nil denotes the existing body-only protocol. The protected form is not
+    // admitted on that wire route: an older peer would ignore unknown fields.
+    let pinnedTextSchemaVersion: Int?
+    // Notes represented by a pre-transfer baseline cannot cover ordinary history.
+    let pendingTransferBaselineNoteIDs: Set<UUID>?
 
     init(
         id: UUID,
         folders: [SyncPeerBootstrapFolderSnapshot],
         notes: [SyncPeerBootstrapNoteSnapshot],
-        historyCoverage: [SyncPeerBootstrapHistoryBatchCoverage] = []
+        historyCoverage: [SyncPeerBootstrapHistoryBatchCoverage] = [],
+        pinnedTextSchemaVersion: Int? = nil,
+        pendingTransferBaselineNoteIDs: Set<UUID>? = nil
     ) {
         self.id = id
         self.folders = folders
         self.notes = notes
+        self.pinnedTextSchemaVersion = pinnedTextSchemaVersion
+        self.pendingTransferBaselineNoteIDs = pinnedTextSchemaVersion == nil ? nil : (pendingTransferBaselineNoteIDs ?? [])
         self.historyCoverage = historyCoverage.sorted {
             $0.batchID.uuidString < $1.batchID.uuidString
         }
+    }
+
+    var protectedNoteIDs: Set<UUID> {
+        Set(notes.filter { $0.requiresAtomicPinnedTextBootstrap == true }.map(\.id))
+    }
+
+    var wireKind: MultipeerSyncMessageKind {
+        pinnedTextSchemaVersion == nil ? .bootstrapSnapshot : .protectedBootstrapSnapshot
+    }
+
+    var acknowledgementWireKind: MultipeerSyncMessageKind {
+        pinnedTextSchemaVersion == nil ? .bootstrapAcknowledgement : .protectedBootstrapAcknowledgement
     }
 
     func attachingHistoryCoverage(
         for batches: [SyncBatch],
         includeStructuralMarks: Bool = true
     ) -> Self {
+        attachingHistoryCoverage(for: batches, excluding: protectedNoteIDs,
+                                 includeStructuralMarks: includeStructuralMarks)
+    }
+
+    // Only captured ordinary queue ownership can authorize coverage of a
+    // protected current-state snapshot; arbitrary transfer batches cannot.
+    func attachingOrdinaryHistoryCoverage(
+        for ownership: SyncPeerBootstrapOwnershipCandidate,
+        includeStructuralMarks: Bool = true
+    ) -> Self {
+        attachingHistoryCoverage(for: ownership.canonicalBatches,
+            excluding: pendingTransferBaselineNoteIDs ?? protectedNoteIDs,
+            includeStructuralMarks: includeStructuralMarks)
+    }
+
+    private func attachingHistoryCoverage(for batches: [SyncBatch], excluding excludedNoteIDs: Set<UUID>,
+                                          includeStructuralMarks: Bool) -> Self {
         let representedNoteIDs = Set(notes.map(\.id))
         return Self(
             id: id,
@@ -43,16 +85,22 @@ struct SyncPeerBootstrapSnapshot: Codable, Equatable, Sendable {
             historyCoverage: batches.compactMap { batch in
                 let coverage = SyncPeerBootstrapHistoryBatchCoverage(batch: batch)
                 guard coverage.noteIDs.isSubset(of: representedNoteIDs),
+                      coverage.noteIDs.isDisjoint(with: excludedNoteIDs),
                       includeStructuralMarks || coverage.structuralMarkOnly != true else {
                     return nil
                 }
                 return coverage
-            }
+            },
+            pinnedTextSchemaVersion: pinnedTextSchemaVersion,
+            pendingTransferBaselineNoteIDs: pendingTransferBaselineNoteIDs
         )
     }
 
     func withoutFormattingPayload() -> Self {
-        Self(
+        // There is no safe reduced representation of a protected snapshot.
+        // The caller must refuse an incompatible peer, not drop a component.
+        guard pinnedTextSchemaVersion == nil else { return self }
+        return Self(
             id: id,
             folders: folders,
             notes: notes.map { note in
@@ -140,16 +188,20 @@ struct SyncPeerBootstrapCapabilityAnnouncement: Codable, Equatable, Sendable {
     static let currentVersion = 1
     let version: Int
     let structuralMarkSchemaVersion: Int?
+    let pinnedTextTransferSchemaVersion: Int?
 
     init(
         version: Int = Self.currentVersion,
         structuralMarkSchemaVersion: Int? =
             SyncStructuralMarkTransportCapability.isEnabled
                 ? SyncStructuralMarkTransportSchemaVersion.v1.rawValue
-                : nil
+                : nil,
+        pinnedTextTransferSchemaVersion: Int? = SyncPinnedTextTransferTransportCapability.isEnabled
+            ? SyncPinnedTextTransferTransportCapability.schemaVersion : nil
     ) {
         self.version = version
         self.structuralMarkSchemaVersion = structuralMarkSchemaVersion
+        self.pinnedTextTransferSchemaVersion = pinnedTextTransferSchemaVersion
     }
 }
 
@@ -159,6 +211,43 @@ struct SyncPeerBootstrapFolderSnapshot: Codable, Equatable, Sendable {
     let createdAt: Date
     let modifiedAt: Date
     let parentFolderID: UUID?
+}
+
+/// A complete pin projection, not an ordinary marker change or a second outbox.
+/// Equality deliberately compares UTF-16 rather than canonically equivalent
+/// Swift strings: different source characters cannot establish an exact baseline.
+struct SyncPeerBootstrapPinnedText: Codable, Equatable, Sendable {
+    let id: UUID
+    let text: String
+    let order: Int
+    let isCollapsed: Bool
+    let createdAt: Date
+    let modifiedAt: Date
+    /// Formatting of exactly `text`; absent when the pin is plain.
+    let formatting: PinnedTextFormatting?
+
+    init(id: UUID, text: String, order: Int, isCollapsed: Bool, createdAt: Date, modifiedAt: Date,
+         formatting: PinnedTextFormatting?) {
+        self.id = id
+        self.text = text
+        self.order = order
+        self.isCollapsed = isCollapsed
+        self.createdAt = createdAt
+        self.modifiedAt = modifiedAt
+        self.formatting = formatting
+    }
+
+    init(_ pin: PinnedThought) {
+        self.init(id: pin.id, text: pin.text, order: pin.order, isCollapsed: pin.isCollapsed,
+                  createdAt: pin.createdAt, modifiedAt: pin.modifiedAt, formatting: pin.formatting)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && NoteSequenceStateExactText.matches(lhs.text, rhs.text)
+            && lhs.order == rhs.order && lhs.isCollapsed == rhs.isCollapsed
+            && lhs.createdAt == rhs.createdAt && lhs.modifiedAt == rhs.modifiedAt
+            && lhs.formatting == rhs.formatting
+    }
 }
 
 struct SyncPeerBootstrapNoteSnapshot: Codable, Equatable, Sendable {
@@ -179,6 +268,10 @@ struct SyncPeerBootstrapNoteSnapshot: Codable, Equatable, Sendable {
     let markFormatVersion: Int?
     let markRevision: UInt64?
     let markStatePayloadData: Data?
+    // The fence flag is mandatory in the protected schema; pins accompany fenced notes only.
+    // An explicitly empty list is distinct from an absent pinned-text state.
+    let pinnedText: [SyncPeerBootstrapPinnedText]?
+    let requiresAtomicPinnedTextBootstrap: Bool?
 
     init(
         id: UUID,
@@ -197,7 +290,9 @@ struct SyncPeerBootstrapNoteSnapshot: Codable, Equatable, Sendable {
         statePayloadData: Data,
         markFormatVersion: Int? = nil,
         markRevision: UInt64? = nil,
-        markStatePayloadData: Data? = nil
+        markStatePayloadData: Data? = nil,
+        pinnedText: [SyncPeerBootstrapPinnedText]? = nil,
+        requiresAtomicPinnedTextBootstrap: Bool? = nil
     ) {
         self.id = id
         self.title = title
@@ -216,6 +311,8 @@ struct SyncPeerBootstrapNoteSnapshot: Codable, Equatable, Sendable {
         self.markFormatVersion = markFormatVersion
         self.markRevision = markRevision
         self.markStatePayloadData = markStatePayloadData
+        self.pinnedText = pinnedText
+        self.requiresAtomicPinnedTextBootstrap = requiresAtomicPinnedTextBootstrap
     }
 }
 
@@ -229,19 +326,25 @@ struct SyncPeerBootstrapAcknowledgement: Codable, Equatable, Sendable {
     let coveredNoteIDs: Set<SyncBatchNoteID>?
     let coveredFormattingNoteIDs: Set<SyncBatchNoteID>?
     let coveredFormattingBatchIDs: Set<SyncBatchID>?
+    /// Stronger than sequence/formatting coverage: the complete protected note
+    /// projection (including metadata) was durably established. Missing means
+    /// no legacy full-note retirement authority.
+    let coveredLegacyNoteIDs: Set<SyncBatchNoteID>?
 
     init(
         snapshotID: UUID,
         coveredBatchIDs: Set<SyncBatchID>,
         coveredNoteIDs: Set<SyncBatchNoteID>? = nil,
         coveredFormattingNoteIDs: Set<SyncBatchNoteID>? = nil,
-        coveredFormattingBatchIDs: Set<SyncBatchID>? = nil
+        coveredFormattingBatchIDs: Set<SyncBatchID>? = nil,
+        coveredLegacyNoteIDs: Set<SyncBatchNoteID>? = nil
     ) {
         self.snapshotID = snapshotID
         self.coveredBatchIDs = coveredBatchIDs
         self.coveredNoteIDs = coveredNoteIDs
         self.coveredFormattingNoteIDs = coveredFormattingNoteIDs
         self.coveredFormattingBatchIDs = coveredFormattingBatchIDs
+        self.coveredLegacyNoteIDs = coveredLegacyNoteIDs
     }
 
     /// Metadata-only correlation for durable bootstrap coverage and queue release.
@@ -260,6 +363,7 @@ struct SyncPeerBootstrapApplyDisposition: Equatable, Sendable {
     let coveredFormattingBatchIDs: Set<SyncBatchID>
     let insertedNoteIDs: Set<UUID>
     let presentationRefreshRequired: Bool
+    let coveredLegacyNoteIDs: Set<SyncBatchNoteID>
 
     init(
         coveredBatchIDs: Set<SyncBatchID>,
@@ -267,7 +371,8 @@ struct SyncPeerBootstrapApplyDisposition: Equatable, Sendable {
         coveredFormattingNoteIDs: Set<SyncBatchNoteID> = [],
         coveredFormattingBatchIDs: Set<SyncBatchID> = [],
         insertedNoteIDs: Set<UUID>,
-        presentationRefreshRequired: Bool
+        presentationRefreshRequired: Bool,
+        coveredLegacyNoteIDs: Set<SyncBatchNoteID> = []
     ) {
         self.coveredBatchIDs = coveredBatchIDs
         self.coveredNoteIDs = coveredNoteIDs
@@ -275,6 +380,7 @@ struct SyncPeerBootstrapApplyDisposition: Equatable, Sendable {
         self.coveredFormattingBatchIDs = coveredFormattingBatchIDs
         self.insertedNoteIDs = insertedNoteIDs
         self.presentationRefreshRequired = presentationRefreshRequired
+        self.coveredLegacyNoteIDs = coveredLegacyNoteIDs
     }
 }
 
@@ -510,63 +616,48 @@ enum SyncPeerBootstrapError: Error, Equatable {
     case destinationContextHasPendingChanges
     case commitVerificationFailed
     case anchoredRecoveryConflict(SyncBatchAnchoredRecoveryRecordKey)
+    case atomicPinnedTextBootstrapRequired(UUID)
+    case invalidPinnedTextSnapshot(UUID)
+    case incompatiblePinnedTextBootstrapSchema
+    case conflictingPinnedTextSnapshot(UUID)
 }
 
 @MainActor
 enum SyncPeerBootstrapSnapshotPersistence {
-    static func build(from context: ModelContext) throws -> SyncPeerBootstrapSnapshot {
-        let folders = try context.fetch(FetchDescriptor<Folder>())
-        let notes = try context.fetch(FetchDescriptor<Note>())
-        let records = try context.fetch(FetchDescriptor<NoteSequenceStateRecord>())
+    static func build(from context: ModelContext, includePinnedText: Bool = false) throws -> SyncPeerBootstrapSnapshot {
+        // Protected snapshots must come from one committed body/marker state.
+        if includePinnedText && context.hasChanges {
+            throw SyncPeerBootstrapError.destinationContextHasPendingChanges
+        }
+        // A receive transaction can commit through another ModelContext. Do
+        // not trust an older registered Note accessor for the durable fence.
+        let committed = ModelContext(context.container)
+        committed.autosaveEnabled = false
+        // A body-only peer can never receive a protected note through any lane,
+        // so its body-only snapshot omits exactly those notes. Unrelated notes
+        // remain bootstrappable; omitted notes have no coverage and their
+        // history stays withheld by the controllers' pinned-text fence.
+        let fencedNoteIDs = includePinnedText ? [] : Set(try committed.fetch(FetchDescriptor<Note>())
+            .filter { $0.requiresAtomicPinnedTextBootstrap == true }.map(\.id))
+        let readContext = includePinnedText ? committed : context
+        let folders = try readContext.fetch(FetchDescriptor<Folder>())
+        let notes = try readContext.fetch(FetchDescriptor<Note>()).filter { !fencedNoteIDs.contains($0.id) }
+        let records = try readContext.fetch(FetchDescriptor<NoteSequenceStateRecord>())
         let recordsByNoteID = Dictionary(grouping: records, by: \.noteID)
 
         let noteSnapshots = try notes.map { note -> SyncPeerBootstrapNoteSnapshot in
+            // The read context may hold a protection the committed read did not.
+            if !includePinnedText && note.requiresAtomicPinnedTextBootstrap == true {
+                throw SyncPeerBootstrapError.atomicPinnedTextBootstrapRequired(note.id)
+            }
             guard let matches = recordsByNoteID[note.id], matches.count == 1,
                   let record = matches.first else {
                 throw SyncPeerBootstrapError.missingSequenceState(note.id)
             }
-            let state: SyncTextSequenceState
-            do {
-                state = try NoteSequenceStatePersistenceCodec.decodeStructurallyValidatedState(
-                    record: record,
-                    noteID: note.id
-                )
-            } catch {
-                throw SyncPeerBootstrapError.invalidSequenceState(note.id)
-            }
-            guard NoteSequenceStateExactText.matches(state.visibleText, note.content) else {
-                throw SyncPeerBootstrapError.noteBodyStateMismatch(note.id)
-            }
-            do {
-                _ = try NoteStructuralFormattingPersistence.decode(
-                    record: record,
-                    pairedWith: state
-                )
-            } catch {
-                throw SyncPeerBootstrapError.invalidFormattingState(note.id)
-            }
-            return SyncPeerBootstrapNoteSnapshot(
-                id: note.id,
-                title: note.title,
-                body: note.content,
-                isPinned: note.isPinned ?? false,
-                createdAt: note.createdAt,
-                modifiedAt: note.modifiedAt,
-                deletedAt: note.deletedAt,
-                folderID: note.folder?.id,
-                formatVersion: record.formatVersion,
-                revision: record.revision,
-                visibleUTF16Count: record.visibleUTF16Count,
-                tombstonedUTF16Count: record.tombstonedUTF16Count,
-                payloadByteCount: record.payloadByteCount,
-                statePayloadData: record.statePayloadData,
-                markFormatVersion: record.markFormatVersion,
-                markRevision: record.markRevision,
-                markStatePayloadData: record.markStatePayloadData
-            )
+            return try makeNoteSnapshot(note, record: record, includePinnedText: includePinnedText)
         }
 
-        return SyncPeerBootstrapSnapshot(
+        let snapshot = SyncPeerBootstrapSnapshot(
             id: UUID(),
             folders: folders.map {
                 SyncPeerBootstrapFolderSnapshot(
@@ -577,8 +668,248 @@ enum SyncPeerBootstrapSnapshotPersistence {
                     parentFolderID: $0.parentFolder?.id
                 )
             }.sorted { $0.id.uuidString < $1.id.uuidString },
-            notes: noteSnapshots.sorted { $0.id.uuidString < $1.id.uuidString }
+            notes: noteSnapshots.sorted { $0.id.uuidString < $1.id.uuidString },
+            pinnedTextSchemaVersion: includePinnedText ? SyncPinnedTextTransferTransportCapability.schemaVersion : nil
         )
+        if includePinnedText { try validatePinnedText(snapshot) }
+        return snapshot
+    }
+
+    /// Capture the exact committed note projection before the transfer stages
+    /// either half. The same journal transaction will own this replay baseline.
+    static func captureTransferBaseline(for note: Note, in context: ModelContext) throws -> SyncPeerBootstrapNoteSnapshot {
+        guard !context.hasChanges else {
+            throw SyncPeerBootstrapError.destinationContextHasPendingChanges
+        }
+        let noteID = note.id
+        let records = try context.fetch(FetchDescriptor<NoteSequenceStateRecord>(predicate: #Predicate { $0.noteID == noteID }))
+        guard records.count == 1, let record = records.first else {
+            throw SyncPeerBootstrapError.missingSequenceState(noteID)
+        }
+        return try makeNoteSnapshot(note, record: record, includePinnedText: true, forceTransferFence: true)
+    }
+
+    /// Verify the journal's frozen baseline can replay the exact anchored body
+    /// operation, not merely an equivalent visible string. This is not a receipt.
+    static func validateTransferBaseline(_ baseline: SyncPeerBootstrapNoteSnapshot,
+                                         for transfer: MyRAMPinnedTextTransfer) throws {
+        let error = SyncPeerBootstrapError.invalidPinnedTextSnapshot(transfer.noteID)
+        guard baseline.id == transfer.noteID, baseline.deletedAt == nil,
+              baseline.requiresAtomicPinnedTextBootstrap == true,
+              let pins = baseline.pinnedText,
+              let evidence = transfer.bodyChanges.first?.evidence,
+              let preBody = evidence.preBodySnapshot, let postBody = evidence.postBodySnapshot,
+              NoteSequenceStateExactText.matches(baseline.body, preBody) else { throw error }
+        try validatePinnedText(.init(id: UUID(), folders: [], notes: [baseline],
+            pinnedTextSchemaVersion: SyncPinnedTextTransferTransportCapability.schemaVersion))
+        let record = makeRecord(from: baseline)
+        let before = try NoteSequenceStatePersistenceCodec.decodeStructurallyValidatedState(record: record, noteID: baseline.id)
+        guard NoteSequenceStateExactText.matches(before.visibleText, baseline.body) else { throw error }
+        let marks = try NoteStructuralFormattingPersistence.decode(record: record, pairedWith: before)
+        let marker = try MyRAMSyncPayloadCoding.decodePinnedThought(from: transfer.markerChanges[0].payload)
+        let after: SyncTextSequenceState
+        switch transfer.bodyChanges[0].change {
+        case .noteBodyTextDeletedAnchored(let deletion):
+            guard !pins.contains(where: { $0.id == marker.id }) else { throw error }
+            after = try SyncBatchAnchoredDeleteReplay.applying(deletion, to: before).sequenceState
+        case .noteBodyTextInsertedAnchored(let insertion):
+            guard let pin = pins.first(where: { $0.id == marker.id }),
+                  NoteSequenceStateExactText.matches(pin.text, marker.text),
+                  pin.createdAt == marker.createdAt, pin.modifiedAt <= marker.modifiedAt else { throw error }
+            after = try SyncBatchAnchoredInsertReplay.applying(insertion, to: before).sequenceState
+        default: throw error
+        }
+        guard NoteSequenceStateExactText.matches(after.visibleText, postBody), before != after else { throw error }
+        if transfer.bodyChanges.count == 2,
+           case .noteStructuralMarksChanged(let change) = transfer.bodyChanges[1].change {
+            _ = try marks.merging(with: SyncTextMarkState(operations: change.operations)).validating(against: after)
+        } else {
+            _ = try marks.validating(against: after)
+        }
+    }
+
+    /// A pending transfer is published only by replay. Bootstrap establishes its
+    /// earlier complete note state; it never substitutes the later body/pin state
+    /// or claims incorporation of the group. Pending-note history stays withheld.
+    static func replacingPendingTransferBaselines(in snapshot: SyncPeerBootstrapSnapshot,
+                                                    with baselines: [UUID: SyncPeerBootstrapNoteSnapshot]) throws -> SyncPeerBootstrapSnapshot {
+        guard snapshot.pinnedTextSchemaVersion == SyncPinnedTextTransferTransportCapability.schemaVersion,
+              snapshot.historyCoverage.isEmpty else {
+            throw SyncPeerBootstrapError.incompatiblePinnedTextBootstrapSchema
+        }
+        let currentIDs = Set(snapshot.notes.map(\.id))
+        guard Set(baselines.keys).isSubset(of: currentIDs) else {
+            throw SyncPeerBootstrapError.incompatiblePinnedTextBootstrapSchema
+        }
+        let notes = try snapshot.notes.map { current -> SyncPeerBootstrapNoteSnapshot in
+            guard let baseline = baselines[current.id] else { return current }
+            guard current.requiresAtomicPinnedTextBootstrap == true,
+                  baseline.requiresAtomicPinnedTextBootstrap == true,
+                  baseline.id == current.id, baseline.createdAt == current.createdAt,
+                  baseline.deletedAt == nil, current.deletedAt == nil else {
+                throw SyncPeerBootstrapError.conflictingPinnedTextSnapshot(current.id)
+            }
+            return baseline
+        }
+        let frozen = SyncPeerBootstrapSnapshot(id: snapshot.id, folders: snapshot.folders,
+            notes: notes, pinnedTextSchemaVersion: snapshot.pinnedTextSchemaVersion,
+            pendingTransferBaselineNoteIDs: Set(baselines.keys))
+        try validate(frozen)
+        return frozen
+    }
+
+    private static func makeNoteSnapshot(_ note: Note, record: NoteSequenceStateRecord,
+                                         includePinnedText: Bool, forceTransferFence: Bool = false) throws -> SyncPeerBootstrapNoteSnapshot {
+        let state: SyncTextSequenceState
+        do {
+            state = try NoteSequenceStatePersistenceCodec.decodeStructurallyValidatedState(
+                record: record,
+                noteID: note.id
+            )
+        } catch {
+            throw SyncPeerBootstrapError.invalidSequenceState(note.id)
+        }
+        guard NoteSequenceStateExactText.matches(state.visibleText, note.content) else {
+            throw SyncPeerBootstrapError.noteBodyStateMismatch(note.id)
+        }
+        do {
+            _ = try NoteStructuralFormattingPersistence.decode(
+                record: record,
+                pairedWith: state
+            )
+        } catch {
+            throw SyncPeerBootstrapError.invalidFormattingState(note.id)
+        }
+        return SyncPeerBootstrapNoteSnapshot(
+            id: note.id,
+            title: note.title,
+            body: note.content,
+            isPinned: note.isPinned ?? false,
+            createdAt: note.createdAt,
+            modifiedAt: note.modifiedAt,
+            deletedAt: note.deletedAt,
+            folderID: note.folder?.id,
+            formatVersion: record.formatVersion,
+            revision: record.revision,
+            visibleUTF16Count: record.visibleUTF16Count,
+            tombstonedUTF16Count: record.tombstonedUTF16Count,
+            payloadByteCount: record.payloadByteCount,
+            statePayloadData: record.statePayloadData,
+            markFormatVersion: record.markFormatVersion,
+            markRevision: record.markRevision,
+            markStatePayloadData: record.markStatePayloadData,
+            pinnedText: includePinnedText && (forceTransferFence || note.requiresAtomicPinnedTextBootstrap == true)
+                ? pinProjection(note) : nil,
+            requiresAtomicPinnedTextBootstrap: includePinnedText
+                ? (forceTransferFence || note.requiresAtomicPinnedTextBootstrap == true) : nil
+        )
+    }
+
+    private static func pinProjection(_ note: Note) -> [SyncPeerBootstrapPinnedText] {
+        note.pinnedThoughts.map(SyncPeerBootstrapPinnedText.init).sorted { $0.id.uuidString < $1.id.uuidString }
+    }
+
+    /// Per-note pinned-text admission. A note that cannot be admitted is isolated:
+    /// it is neither mutated nor covered, and every unrelated note proceeds.
+    private struct PinnedTextAdmission {
+        /// Never mutated or covered by this snapshot.
+        var isolatedNoteIDs: Set<UUID> = []
+        /// Existing notes whose pins differ from the peer's projection. Pins are
+        /// never replaced by bootstrap; they reconcile through ordinary marker
+        /// history once both sides hold a common body baseline. Such a note may be
+        /// covered only when the snapshot adds no body content the local note
+        /// lacks, so a transferred body change can never arrive without its pin.
+        var pinDivergentNoteIDs: Set<UUID> = []
+    }
+
+    // Preflight before inserting even a folder or staging an anchored merge.
+    // Neither a snapshot's absence nor a matching visible string is authority to
+    // remove, replace, or reconstruct an existing pin.
+    private static func pinnedTextAdmission(
+        _ snapshot: SyncPeerBootstrapSnapshot, notesByID: [UUID: Note], context: ModelContext,
+        conflictStore: SyncConflictStore?
+    ) throws -> PinnedTextAdmission {
+        let committed = ModelContext(context.container)
+        committed.autosaveEnabled = false
+        let receipts = try committed.fetch(FetchDescriptor<IncorporatedPinnedTextTransfer>())
+        let transferBatchIDs = Set(receipts.flatMap { [$0.bodyBatchID] + ($0.markBatchID.map { [$0] } ?? []) })
+        guard snapshot.historyCoverage.allSatisfy({ !transferBatchIDs.contains($0.batchID) }) else {
+            throw SyncPeerBootstrapError.incompatiblePinnedTextBootstrapSchema
+        }
+        var admission = PinnedTextAdmission()
+        let committedNotesByID = Dictionary(grouping: try committed.fetch(FetchDescriptor<Note>()), by: \.id)
+        if snapshot.pinnedTextSchemaVersion == nil {
+            for remote in snapshot.notes {
+                if notesByID[remote.id]?.requiresAtomicPinnedTextBootstrap == true ||
+                    committedNotesByID[remote.id]?.contains(where: { $0.requiresAtomicPinnedTextBootstrap == true }) == true {
+                    admission.isolatedNoteIDs.insert(remote.id)
+                }
+            }
+            return admission
+        }
+        guard let conflictStore else {
+            throw SyncPeerBootstrapError.incompatiblePinnedTextBootstrapSchema
+        }
+        let existingPins = try context.fetch(FetchDescriptor<PinnedThought>())
+        let pinsByID = Dictionary(grouping: existingPins, by: \.id)
+        let committedPinsByID = Dictionary(grouping: try committed.fetch(FetchDescriptor<PinnedThought>()), by: \.id)
+        for remote in snapshot.notes {
+            let committedNotes = committedNotesByID[remote.id] ?? []
+            // A registered note that disagrees with its committed row is a local
+            // integrity failure, not peer divergence.
+            guard committedNotes.count <= 1,
+                  (notesByID[remote.id] == nil) == committedNotes.isEmpty else {
+                throw SyncPeerBootstrapError.conflictingPinnedTextSnapshot(remote.id)
+            }
+            if let local = notesByID[remote.id], let durable = committedNotes.first {
+                guard pinProjection(local) == pinProjection(durable),
+                      local.requiresAtomicPinnedTextBootstrap == durable.requiresAtomicPinnedTextBootstrap,
+                      NoteSequenceStateExactText.matches(local.content, durable.content) else {
+                    throw SyncPeerBootstrapError.conflictingPinnedTextSnapshot(remote.id)
+                }
+            }
+            if let local = notesByID[remote.id] {
+                guard let pins = remote.pinnedText else {
+                    if local.requiresAtomicPinnedTextBootstrap == true { admission.isolatedNoteIDs.insert(remote.id) }
+                    continue
+                }
+                // A remote pin identity owned by another local note is not a
+                // divergence that ordinary marker history can reconcile.
+                guard pins.allSatisfy({ pin in
+                    (pinsByID[pin.id] ?? []).allSatisfy { $0.note?.id == local.id }
+                        && (committedPinsByID[pin.id] ?? []).allSatisfy { $0.note?.id == local.id }
+                }) else {
+                    admission.isolatedNoteIDs.insert(remote.id)
+                    continue
+                }
+                if pinProjection(local) != pins.sorted(by: { $0.id.uuidString < $1.id.uuidString }) {
+                    admission.pinDivergentNoteIDs.insert(remote.id)
+                }
+            } else if let pins = remote.pinnedText {
+                // A fresh note may only introduce fresh marker identities. A
+                // known prior deletion or conflict is not a fresh destination.
+                for pin in pins {
+                    guard pinsByID[pin.id] == nil, committedPinsByID[pin.id] == nil,
+                          !conflictStore.hasActiveConflict(entityType: .pinnedThought, entityID: pin.id, field: .pinnedText),
+                          try conflictStore.remoteBaselineChecked(entityType: .pinnedThought, entityID: pin.id,
+                                                                  field: .pinnedText) == nil else {
+                        admission.isolatedNoteIDs.insert(remote.id)
+                        break
+                    }
+                }
+            }
+        }
+        return admission
+    }
+
+    /// True only when merging the peer's sequence state would add nothing to the
+    /// local state: the peer is at, or behind, the local body lineage.
+    private static func localSequenceContains(_ remote: SyncTextSequenceState, record: NoteSequenceStateRecord,
+                                              noteID: UUID) -> Bool {
+        guard let local = try? NoteSequenceStatePersistenceCodec.decodeStructurallyValidatedState(
+            record: record, noteID: noteID),
+              let merged = try? local.mergingRetainedLineage(with: remote) else { return false }
+        return merged == local
     }
 
     static func apply(
@@ -602,6 +933,8 @@ enum SyncPeerBootstrapSnapshotPersistence {
         var foldersByID = Dictionary(uniqueKeysWithValues: existingFolders.map { ($0.id, $0) })
         let notesByID = Dictionary(uniqueKeysWithValues: existingNotes.map { ($0.id, $0) })
         let recordsByNoteID = Dictionary(grouping: existingRecords, by: \.noteID)
+        let admission = try pinnedTextAdmission(snapshot, notesByID: notesByID, context: context,
+                                                conflictStore: structuralConflictStore)
         var fullyCoveredNoteIDs: Set<SyncBatchNoteID> = []
         var sequenceBaselineCoveredNoteIDs: Set<SyncBatchNoteID> = []
         var formattingBaselineCoveredNoteIDs: Set<SyncBatchNoteID> = []
@@ -637,8 +970,15 @@ enum SyncPeerBootstrapSnapshotPersistence {
                 foldersByID[folderSnapshot.id]?.parentFolder = folderSnapshot.parentFolderID.flatMap { foldersByID[$0] }
             }
 
-            for noteSnapshot in snapshot.notes {
+            for noteSnapshot in snapshot.notes where !admission.isolatedNoteIDs.contains(noteSnapshot.id) {
                 let snapshotRecord = makeRecord(from: noteSnapshot)
+                if admission.pinDivergentNoteIDs.contains(noteSnapshot.id) {
+                    guard let records = recordsByNoteID[noteSnapshot.id], records.count == 1,
+                          let record = records.first,
+                          let remoteState = try? NoteSequenceStatePersistenceCodec.decodeStructurallyValidatedState(
+                            record: snapshotRecord, noteID: noteSnapshot.id),
+                          localSequenceContains(remoteState, record: record, noteID: noteSnapshot.id) else { continue }
+                }
                 if let note = notesByID[noteSnapshot.id] {
                     guard note.createdAt == noteSnapshot.createdAt else {
                         throw SyncPeerBootstrapError.conflictingNoteIdentity(noteSnapshot.id)
@@ -836,8 +1176,22 @@ enum SyncPeerBootstrapSnapshotPersistence {
                     note.createdAt = noteSnapshot.createdAt
                     note.modifiedAt = noteSnapshot.modifiedAt
                     note.deletedAt = noteSnapshot.deletedAt
+                    note.requiresAtomicPinnedTextBootstrap = noteSnapshot.requiresAtomicPinnedTextBootstrap
                     context.insert(note)
                     context.insert(snapshotRecord)
+                    for projection in noteSnapshot.pinnedText ?? [] {
+                        let pin = PinnedThought(text: projection.text, order: projection.order)
+                        pin.id = projection.id
+                        pin.isCollapsed = projection.isCollapsed
+                        pin.createdAt = projection.createdAt
+                        pin.modifiedAt = projection.modifiedAt
+                        pin.adoptFormatting(projection.formatting)
+                        context.insert(pin)
+                        pin.note = note
+                        if !note.pinnedThoughts.contains(where: { $0.id == pin.id }) {
+                            note.pinnedThoughts.append(pin)
+                        }
+                    }
                     insertedNoteIDs.insert(note.id)
                     fullyCoveredNoteIDs.insert(note.id)
                     sequenceBaselineCoveredNoteIDs.insert(note.id)
@@ -845,6 +1199,13 @@ enum SyncPeerBootstrapSnapshotPersistence {
                         formattingBaselineCoveredNoteIDs.insert(note.id)
                     }
                     bootstrapOwnershipStatesByNoteID[note.id] = snapshotState
+                    didMutate = true
+                }
+                if sequenceBaselineCoveredNoteIDs.contains(noteSnapshot.id),
+                   noteSnapshot.requiresAtomicPinnedTextBootstrap == true,
+                   let existing = notesByID[noteSnapshot.id],
+                   existing.requiresAtomicPinnedTextBootstrap != true {
+                    existing.requiresAtomicPinnedTextBootstrap = true
                     didMutate = true
                 }
             }
@@ -940,13 +1301,37 @@ enum SyncPeerBootstrapSnapshotPersistence {
             throw error
         }
 
+        // Sequence coverage alone may describe a merge with different title,
+        // folder or pin metadata. Only a durably exact, protected projection
+        // can retire a legacy full-note upsert. Compare text by code units.
+        let legacyCandidates = fullyCoveredNoteIDs.intersection(sequenceBaselineCoveredNoteIDs)
+            .intersection(formattingBaselineCoveredNoteIDs).intersection(snapshot.protectedNoteIDs)
+        var coveredLegacyNoteIDs = Set<UUID>()
+        if !legacyCandidates.isEmpty {
+            let committed = ModelContext(context.container)
+            committed.autosaveEnabled = false
+            let committedByID = Dictionary(grouping: try committed.fetch(FetchDescriptor<Note>()), by: \.id)
+            coveredLegacyNoteIDs = Set(snapshot.notes.compactMap { projection -> UUID? in
+                guard legacyCandidates.contains(projection.id), let pins = projection.pinnedText,
+                      let matches = committedByID[projection.id], matches.count == 1, let note = matches.first,
+                      NoteSequenceStateExactText.matches(note.title, projection.title),
+                      NoteSequenceStateExactText.matches(note.content, projection.body),
+                      note.createdAt == projection.createdAt, note.modifiedAt == projection.modifiedAt,
+                      note.deletedAt == projection.deletedAt, note.folder?.id == projection.folderID,
+                      (note.isPinned ?? false) == projection.isPinned,
+                      note.requiresAtomicPinnedTextBootstrap == true,
+                      pinProjection(note) == pins.sorted(by: { $0.id.uuidString < $1.id.uuidString }) else { return nil }
+                return projection.id
+            })
+        }
         return SyncPeerBootstrapApplyDisposition(
             coveredBatchIDs: coveredBatchIDs,
             coveredNoteIDs: sequenceBaselineCoveredNoteIDs,
             coveredFormattingNoteIDs: formattingBaselineCoveredNoteIDs,
             coveredFormattingBatchIDs: formattingCoveredBatchIDs,
             insertedNoteIDs: insertedNoteIDs,
-            presentationRefreshRequired: didMutate || didMaterializeStructuralConflict
+            presentationRefreshRequired: didMutate || didMaterializeStructuralConflict,
+            coveredLegacyNoteIDs: coveredLegacyNoteIDs
         )
     }
 
@@ -1090,7 +1475,51 @@ enum SyncPeerBootstrapSnapshotPersistence {
         }
     }
 
+    private static func validatePinnedText(_ snapshot: SyncPeerBootstrapSnapshot) throws {
+        guard snapshot.pinnedTextSchemaVersion == nil ||
+              snapshot.pinnedTextSchemaVersion == SyncPinnedTextTransferTransportCapability.schemaVersion else {
+            throw SyncPeerBootstrapError.incompatiblePinnedTextBootstrapSchema
+        }
+        var pinIDs = Set<UUID>()
+        if snapshot.pinnedTextSchemaVersion == nil {
+            guard snapshot.pendingTransferBaselineNoteIDs == nil else {
+                throw SyncPeerBootstrapError.incompatiblePinnedTextBootstrapSchema
+            }
+        } else {
+            guard let pending = snapshot.pendingTransferBaselineNoteIDs,
+                  pending.isSubset(of: snapshot.protectedNoteIDs),
+                  snapshot.historyCoverage.allSatisfy({ $0.noteIDs.isDisjoint(with: pending) }) else {
+                throw SyncPeerBootstrapError.incompatiblePinnedTextBootstrapSchema
+            }
+        }
+        for note in snapshot.notes {
+            if snapshot.pinnedTextSchemaVersion == nil {
+                guard note.pinnedText == nil, note.requiresAtomicPinnedTextBootstrap == nil else {
+                    throw SyncPeerBootstrapError.invalidPinnedTextSnapshot(note.id)
+                }
+            } else {
+                guard let fenced = note.requiresAtomicPinnedTextBootstrap,
+                      hasFormattingBaseline(note),
+                      note.markFormatVersion == NoteStructuralFormattingPersistence.schemaVersion else {
+                    throw SyncPeerBootstrapError.invalidPinnedTextSnapshot(note.id)
+                }
+                guard fenced == (note.pinnedText != nil) else {
+                    throw SyncPeerBootstrapError.invalidPinnedTextSnapshot(note.id)
+                }
+                for pin in note.pinnedText ?? [] {
+                    guard pinIDs.insert(pin.id).inserted, pin.order >= 0,
+                          pin.createdAt.timeIntervalSinceReferenceDate.isFinite,
+                          pin.modifiedAt.timeIntervalSinceReferenceDate.isFinite,
+                          pin.modifiedAt >= pin.createdAt else {
+                        throw SyncPeerBootstrapError.invalidPinnedTextSnapshot(note.id)
+                    }
+                }
+            }
+        }
+    }
+
     private static func validate(_ snapshot: SyncPeerBootstrapSnapshot) throws {
+        try validatePinnedText(snapshot)
         let folderIDs = Set(snapshot.folders.map(\.id))
         guard folderIDs.count == snapshot.folders.count else {
             let duplicate = Dictionary(grouping: snapshot.folders, by: \.id).first { $0.value.count > 1 }!.key
@@ -1291,11 +1720,53 @@ enum MultipeerSyncMessageCoding {
         )
     }
 
+    static func encodePinnedTextTransfer(_ delivery: SyncConvergencePinnedTextTransferDelivery) throws -> Data {
+        try delivery.batches.forEach(SyncBatchAnchoredPayloadPolicy.validateTransportEncode)
+        return try encode(kind: .pinnedTextTransfer, payload: JSONEncoder().encode(delivery))
+    }
+
+    static func decodePinnedTextTransferPayload(_ payload: Data) throws -> SyncConvergencePinnedTextTransferDelivery {
+        let delivery = try JSONDecoder().decode(SyncConvergencePinnedTextTransferDelivery.self, from: payload)
+        try delivery.batches.forEach(SyncBatchAnchoredPayloadPolicy.validateInbound)
+        return delivery
+    }
+
+    static func encodePinnedTextTransferAcknowledgement(_ acknowledgement: SyncConvergencePinnedTextTransferAcknowledgement) throws -> Data {
+        try encode(kind: .pinnedTextTransferAcknowledgement, payload: JSONEncoder().encode(acknowledgement))
+    }
+
     static func decodeBatchPayload(_ payload: Data) throws -> SyncBatchEnvelope {
         try SyncBatchEnvelopeCodec.decode(payload)
     }
 
+    static func decodeLegacyBootstrapSnapshot(_ payload: Data) throws -> SyncPeerBootstrapSnapshot {
+        let snapshot = try JSONDecoder().decode(SyncPeerBootstrapSnapshot.self, from: payload)
+        guard snapshot.pinnedTextSchemaVersion == nil,
+              snapshot.pendingTransferBaselineNoteIDs == nil,
+              snapshot.notes.allSatisfy({ $0.pinnedText == nil && $0.requiresAtomicPinnedTextBootstrap == nil }) else {
+            throw SyncPeerBootstrapError.incompatiblePinnedTextBootstrapSchema
+        }
+        return snapshot
+    }
+
+    static func decodeProtectedBootstrapSnapshot(_ payload: Data) throws -> SyncPeerBootstrapSnapshot {
+        let snapshot = try JSONDecoder().decode(SyncPeerBootstrapSnapshot.self, from: payload)
+        guard snapshot.pinnedTextSchemaVersion == SyncPinnedTextTransferTransportCapability.schemaVersion,
+              let pending = snapshot.pendingTransferBaselineNoteIDs,
+              pending.isSubset(of: snapshot.protectedNoteIDs),
+              snapshot.notes.allSatisfy({ note in
+                  guard let fenced = note.requiresAtomicPinnedTextBootstrap else { return false }
+                  return fenced == (note.pinnedText != nil)
+              }),
+              snapshot.historyCoverage.allSatisfy({ $0.noteIDs.isDisjoint(with: pending) }) else {
+            throw SyncPeerBootstrapError.incompatiblePinnedTextBootstrapSchema
+        }
+        return snapshot
+    }
+
     static func encode(kind: MultipeerSyncMessageKind, payload: Data) throws -> Data {
+        if kind == .bootstrapSnapshot { _ = try decodeLegacyBootstrapSnapshot(payload) }
+        if kind == .protectedBootstrapSnapshot { _ = try decodeProtectedBootstrapSnapshot(payload) }
         let envelope = MultipeerSyncMessageEnvelope(kind: kind, payload: payload)
         return try JSONEncoder().encode(envelope)
     }

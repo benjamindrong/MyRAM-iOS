@@ -596,6 +596,7 @@ final class MyRAMSyncBenchmarkProductionTelemetryTests: XCTestCase {
             startsNetworking: false,
             transport: transport
         )
+        try PinnedTextOutboundOwnerTestHost.attach(to: controller, retainedBy: self)
         controller.recordBootstrapCapabilityForTesting(nil, forPeerDeviceID: "telemetry-peer")
         let dummySession = MCSession(
             peer: MCPeerID(displayName: "Local|local-ios"),
@@ -661,6 +662,7 @@ final class MyRAMSyncBenchmarkProductionTelemetryTests: XCTestCase {
             startsNetworking: false,
             transport: transport
         )
+        try PinnedTextOutboundOwnerTestHost.attach(to: controller, retainedBy: self)
         controller.onDurablyCaptureIncomingBatch = { _ in true }
         controller.onBatchReceived = { _ in .acknowledgementPermitted }
         let batch = makeBatch(idSuffix: 2182)
@@ -725,6 +727,7 @@ final class MyRAMSyncBenchmarkProductionTelemetryTests: XCTestCase {
             startsNetworking: false,
             transport: transport
         )
+        try PinnedTextOutboundOwnerTestHost.attach(to: controller, retainedBy: self)
         controller.onDurablyCaptureIncomingBatch = { _ in true }
         controller.onBatchReceived = { _ in .acknowledgementPermitted }
         let batch = makeBatch(idSuffix: 2301)
@@ -799,6 +802,7 @@ final class MyRAMSyncBenchmarkProductionTelemetryTests: XCTestCase {
             startsNetworking: false,
             transport: transport
         )
+        try PinnedTextOutboundOwnerTestHost.attach(to: controller, retainedBy: self)
         controller.recordBootstrapCapabilityForTesting(nil, forPeerDeviceID: "failing-peer")
         let batch = makeBatch(idSuffix: 2183)
 
@@ -840,6 +844,7 @@ final class MyRAMSyncBenchmarkProductionTelemetryTests: XCTestCase {
             startsNetworking: false,
             transport: transport
         )
+        try PinnedTextOutboundOwnerTestHost.attach(to: controller, retainedBy: self)
         let batch = makeBatch(idSuffix: 2184)
 
         try await controller.acceptLocalBatch(batch)
@@ -938,7 +943,7 @@ private final class BenchmarkRecordingTransport: MyRAMSyncTransporting {
             sentBatchAcknowledgements.append(
                 try JSONDecoder().decode(SyncBatchAcknowledgement.self, from: message.payload)
             )
-        case .legacySyncEnvelope, .bootstrapCapability, .bootstrapSnapshot, .bootstrapAcknowledgement:
+        case .legacySyncEnvelope, .bootstrapCapability, .bootstrapSnapshot, .protectedBootstrapSnapshot, .bootstrapAcknowledgement, .protectedBootstrapAcknowledgement, .pinnedTextTransfer, .pinnedTextTransferAcknowledgement:
             break
         }
     }

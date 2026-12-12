@@ -8,6 +8,229 @@ import UIKit
 
 @MainActor
 final class MyRAMTests: XCTestCase {
+    private func withAtomicPinnedTextFixture(
+        _ body: (ModelContainer, Note, URL, SyncConflictStore, RecordingSyncController, MYR226TransferReserver) async throws -> Void
+    ) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let schema = Schema(MyRAMModelRegistry.models)
+        let config = ModelConfiguration("MYR226-iOS", schema: schema,
+            url: root.appendingPathComponent("store.sqlite"), cloudKitDatabase: .none)
+        let container = try ModelContainer(for: schema, configurations: config)
+        let context = container.mainContext
+        context.autosaveEnabled = false
+        let note = Note(title: "Atomic transfer", content: "same same 🌱")
+        let prepared = try NoteSequenceStateBootstrapPersistence.prepareInitialState(noteID: note.id, body: note.content)
+        try NoteSequenceStateFullBodyIntegration.insertNewNote(note, preparedState: prepared, in: context)
+        try context.save()
+        try await body(container, note, root, SyncConflictStore(fileURL: root.appendingPathComponent("conflicts.json")),
+            RecordingSyncController(), MYR226TransferReserver())
+    }
+
+    func testMYR226EditorTransferRejectsStaleOwnershipAndPublishesOnlyAfterCommit() async throws {
+        try await withAtomicPinnedTextFixture { container, note, root, conflicts, recorder, reserver in
+            let context = container.mainContext
+            var failSave = false
+            let vm = NotesViewModel(context: context, syncController: recorder, syncConflictStore: conflicts,
+                pendingIncomingBatchQueueFileURL: nil,
+                anchoredRecoveryStore: FileBackedSyncBatchAnchoredRecoveryStore(fileURL: root.appendingPathComponent("recovery.json")),
+                pendingLocalConvergenceBatchQueueFileURL: nil, resumesPendingConvergenceOnInit: false,
+                saveContext: { if failSave { throw MYR226TransferTestError.saveFailed }; try context.save() })
+            let body = note.content
+            let request = MacLegacyOutboundOwner.TransferRequest.pinSelection(range: NSRange(location: 5, length: 5), expectedText: "same ")
+            var checks = 0
+            var publications = 0
+            do {
+                _ = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: body, request: request,
+                    operationIDReserver: reserver, validateEditor: { checks += 1; return checks == 1 },
+                    didCommit: { _ in publications += 1 })
+                XCTFail("Stale editor accepted")
+            } catch { XCTAssertEqual(error as? MacLegacyOutboundOwner.AdmissionError, .staleTransfer) }
+            XCTAssertEqual(note.content, body)
+            XCTAssertTrue(note.pinnedThoughts.isEmpty)
+            XCTAssertEqual(checks, 2)
+            XCTAssertEqual(publications, 0)
+            failSave = true
+            do {
+                _ = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: body, request: request,
+                    operationIDReserver: reserver, didCommit: { _ in publications += 1 })
+                XCTFail("Failed save published")
+            } catch { XCTAssertEqual(error as? MYR226TransferTestError, .saveFailed) }
+            XCTAssertEqual(note.content, body)
+            XCTAssertTrue(note.pinnedThoughts.isEmpty)
+            XCTAssertEqual(publications, 0)
+            failSave = false
+            let changed = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: body, request: request,
+                operationIDReserver: reserver, validateEditor: { true }, didCommit: { saved in
+                    publications += 1
+                    XCTAssertFalse(context.hasChanges)
+                    XCTAssertEqual(saved.content, "same 🌱")
+                    XCTAssertEqual(saved.pinnedThoughts.map(\.text), ["same "])
+                })
+            XCTAssertTrue(changed)
+            XCTAssertEqual(publications, 1)
+            let pin = try XCTUnwrap(note.pinnedThoughts.first)
+            let unpinned = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: note.content,
+                request: .unpin(.init(pin)), operationIDReserver: reserver, didCommit: { saved in
+                    publications += 1
+                    XCTAssertFalse(context.hasChanges)
+                    XCTAssertTrue(saved.pinnedThoughts.isEmpty)
+                    XCTAssertEqual(saved.content, "same 🌱\n\nsame ")
+                })
+            XCTAssertTrue(unpinned)
+            XCTAssertEqual(publications, 2)
+            XCTAssertTrue(recorder.recordedChanges.isEmpty)
+            XCTAssertTrue(recorder.recordedBatches.isEmpty)
+        }
+    }
+
+    func testMYR226AtomicPinnedTextPinAndUnpinOwnCompleteDurableGroup() async throws {
+        try await withAtomicPinnedTextFixture { container, note, root, conflicts, recorder, reserver in
+            let context = container.mainContext
+            let vm = NotesViewModel(context: context, syncController: recorder, syncConflictStore: conflicts,
+                pendingIncomingBatchQueueFileURL: nil,
+                anchoredRecoveryStore: FileBackedSyncBatchAnchoredRecoveryStore(fileURL: root.appendingPathComponent("recovery.json")),
+                pendingLocalConvergenceBatchQueueFileURL: nil, resumesPendingConvergenceOnInit: false)
+            let original = note.content
+            let pinCommitted = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: original,
+                request: .pinSelection(range: NSRange(location: 5, length: 5), expectedText: "same "), operationIDReserver: reserver)
+            XCTAssertTrue(pinCommitted)
+            XCTAssertEqual(note.content, "same 🌱")
+            XCTAssertEqual(note.pinnedThoughts.map(\.text), ["same "])
+            XCTAssertEqual(note.requiresAtomicPinnedTextBootstrap, true)
+            XCTAssertNotNil(note.richTextContentData)
+            let observer = ModelContext(container)
+            observer.autosaveEnabled = false
+            let saved = try XCTUnwrap(observer.fetch(FetchDescriptor<Note>()).first)
+            XCTAssertEqual(saved.content, note.content)
+            XCTAssertEqual(saved.pinnedThoughts.map(\.text), ["same "])
+            let owner = MacLegacyOutboundOwner(context: context, conflictStore: conflicts,
+                deviceID: MyRAMDeviceIdentity.currentDeviceID())
+            let first = try XCTUnwrap(owner.prepareTransferDelivery(noteID: note.id))
+            XCTAssertEqual(first.transfer.markerChanges.count, 1)
+            XCTAssertTrue(try owner.prepareDispatch(noteID: note.id).isEmpty)
+            XCTAssertEqual(try owner.acknowledge(Set(first.transfer.markerChanges.map(\.id))), 0)
+            let baseline = try XCTUnwrap(owner.buildProtectedBootstrapSnapshot().notes.first { $0.id == note.id })
+            XCTAssertEqual(baseline.body, original)
+            XCTAssertEqual(baseline.pinnedText?.count, 0)
+            // Use the original process context for the second mutation; a fresh
+            // owner observes the durable journal without relying on VM memory.
+            let pin = try XCTUnwrap(note.pinnedThoughts.first)
+            let unpinCommitted = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: note.content,
+                request: .unpin(.init(pin)), operationIDReserver: reserver)
+            XCTAssertTrue(unpinCommitted)
+            XCTAssertEqual(note.content, "same 🌱\n\nsame ")
+            XCTAssertTrue(note.pinnedThoughts.isEmpty)
+            let restartedContext = ModelContext(container)
+            restartedContext.autosaveEnabled = false
+            let restarted = MacLegacyOutboundOwner(context: restartedContext, conflictStore: conflicts,
+                deviceID: MyRAMDeviceIdentity.currentDeviceID())
+            XCTAssertEqual(try restarted.prepareTransferDelivery(noteID: note.id), first)
+            XCTAssertTrue(try restarted.acknowledgeTransfer(.init(delivery: first)))
+            let second = try XCTUnwrap(restarted.prepareTransferDelivery(noteID: note.id))
+            XCTAssertNotEqual(second.id, first.id)
+            XCTAssertEqual(second.transfer.markerChanges.first?.operation, .delete)
+            XCTAssertTrue(try restarted.acknowledgeTransfer(.init(delivery: second)))
+            XCTAssertEqual(try restarted.pendingCount(), 0)
+            XCTAssertTrue(recorder.recordedChanges.isEmpty)
+            let ordinary = try await vm.capturePendingLocalBatchesForRecovery()
+            XCTAssertTrue(ordinary.isEmpty)
+            XCTAssertTrue(recorder.recordedBatches.isEmpty)
+        }
+    }
+
+    func testMYR226AtomicPinnedTextSaveFailurePublishesNothingAndPreservesBothDirections() async throws {
+        try await withAtomicPinnedTextFixture { container, note, root, conflicts, recorder, reserver in
+            let context = container.mainContext
+            var failSave = true
+            var attempts = 0
+            let vm = NotesViewModel(context: context, syncController: recorder, syncConflictStore: conflicts,
+                pendingIncomingBatchQueueFileURL: nil,
+                anchoredRecoveryStore: FileBackedSyncBatchAnchoredRecoveryStore(fileURL: root.appendingPathComponent("recovery.json")),
+                pendingLocalConvergenceBatchQueueFileURL: nil, resumesPendingConvergenceOnInit: false,
+                saveContext: {
+                    attempts += 1
+                    if failSave { throw MYR226TransferTestError.saveFailed }
+                    try context.save()
+                })
+            let original = try NoteSequenceStateFullBodyIntegration.loadMutationSnapshot(for: note, in: context)
+            let request = MacLegacyOutboundOwner.TransferRequest.pinSelection(range: NSRange(location: 0, length: 5), expectedText: "same ")
+            do {
+                _ = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: original.body,
+                    request: request, operationIDReserver: reserver)
+                XCTFail("Failed pin was committed")
+            } catch { XCTAssertEqual(error as? MYR226TransferTestError, .saveFailed) }
+            XCTAssertEqual(attempts, 1)
+            // Read the live relationship before any fetch, as a live editor does.
+            XCTAssertTrue(note.pinnedThoughts.isEmpty)
+            XCTAssertEqual(try NoteSequenceStateFullBodyIntegration.loadMutationSnapshot(for: note, in: context), original)
+            XCTAssertNotEqual(note.requiresAtomicPinnedTextBootstrap, true)
+            XCTAssertTrue(try context.fetch(FetchDescriptor<MacLegacyOutboundJournalRecord>()).isEmpty)
+            XCTAssertFalse(context.hasChanges)
+            failSave = false
+            let committed = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: original.body,
+                request: request, operationIDReserver: reserver)
+            XCTAssertTrue(committed)
+            let pinnedState = try NoteSequenceStateFullBodyIntegration.loadMutationSnapshot(for: note, in: context)
+            let pin = try XCTUnwrap(note.pinnedThoughts.first)
+            let preimage = MacLegacyOutboundOwner.PinPreimage(pin)
+            let journal = try XCTUnwrap(context.fetch(FetchDescriptor<MacLegacyOutboundJournalRecord>()).first)
+            let journalBytes = journal.encodedGroups
+            failSave = true
+            do {
+                _ = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: pinnedState.body,
+                    request: .unpin(preimage), operationIDReserver: reserver)
+                XCTFail("Failed unpin was committed")
+            } catch { XCTAssertEqual(error as? MYR226TransferTestError, .saveFailed) }
+            XCTAssertEqual(attempts, 3)
+            XCTAssertEqual(note.pinnedThoughts.map(MacLegacyOutboundOwner.PinPreimage.init), [preimage])
+            XCTAssertEqual(try NoteSequenceStateFullBodyIntegration.loadMutationSnapshot(for: note, in: context), pinnedState)
+            XCTAssertEqual(journal.encodedGroups, journalBytes)
+            XCTAssertFalse(context.hasChanges)
+            let durable = ModelContext(container)
+            XCTAssertEqual(try durable.fetch(FetchDescriptor<MacLegacyOutboundJournalRecord>()).first?.encodedGroups, journalBytes)
+            XCTAssertTrue(recorder.recordedChanges.isEmpty)
+            let ordinary = try await vm.capturePendingLocalBatchesForRecovery()
+            XCTAssertTrue(ordinary.isEmpty)
+            XCTAssertTrue(recorder.recordedBatches.isEmpty)
+        }
+    }
+
+    func testMYR226AtomicPinnedTextStaleRequestsReserveNoOperations() async throws {
+        try await withAtomicPinnedTextFixture { container, note, root, conflicts, recorder, reserver in
+            let context = container.mainContext
+            let vm = NotesViewModel(context: context, syncController: recorder, syncConflictStore: conflicts,
+                pendingIncomingBatchQueueFileURL: nil,
+                anchoredRecoveryStore: FileBackedSyncBatchAnchoredRecoveryStore(fileURL: root.appendingPathComponent("recovery.json")),
+                pendingLocalConvergenceBatchQueueFileURL: nil, resumesPendingConvergenceOnInit: false)
+            let original = note.content
+            do {
+                _ = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: "stale", request:
+                    .pinSelection(range: NSRange(location: 0, length: 4), expectedText: "same"), operationIDReserver: reserver)
+                XCTFail("Stale body was accepted")
+            } catch { XCTAssertEqual(error as? MacLegacyOutboundOwner.AdmissionError, .staleTransfer) }
+            let pin = PinnedThought(text: "before", order: 0, note: note)
+            context.insert(pin)
+            if !note.pinnedThoughts.contains(where: { $0.id == pin.id }) { note.pinnedThoughts.append(pin) }
+            try context.save()
+            let oldPin = MacLegacyOutboundOwner.PinPreimage(pin)
+            pin.setText("after", formatting: nil)
+            try context.save()
+            do {
+                _ = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: original,
+                    request: .unpin(oldPin), operationIDReserver: reserver)
+                XCTFail("Stale pin was accepted")
+            } catch { XCTAssertEqual(error as? MacLegacyOutboundOwner.AdmissionError, .stalePin) }
+            let reservations = await reserver.reservationCount
+            XCTAssertEqual(reservations, 0)
+            XCTAssertEqual(note.content, original)
+            XCTAssertEqual(note.pinnedThoughts.map(\.text), ["after"])
+            XCTAssertTrue(try context.fetch(FetchDescriptor<MacLegacyOutboundJournalRecord>()).isEmpty)
+            XCTAssertTrue(recorder.recordedChanges.isEmpty)
+        }
+    }
+
     func testMYR233RestorePublishesRetainedPinnedTexts() throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let context = container.mainContext
@@ -168,7 +391,7 @@ final class MyRAMTests: XCTestCase {
         let child = PinnedThought(text: "Retained old text", order: 0, note: note)
         child.modifiedAt = Date(timeIntervalSince1970: 90)
         let retained = MyRAMPinnedThoughtSyncPayload(thought: child)
-        child.text = "Legitimate newer text"
+        child.setText("Legitimate newer text", formatting: nil)
         child.modifiedAt = Date(timeIntervalSince1970: 110)
         context.insert(note); context.insert(child); try context.save()
         let applier = MyRAMSyncChangeApplier(context: context, conflictStore: store)
@@ -6703,7 +6926,7 @@ final class MyRAMTests: XCTestCase {
         let deletePayload = try MyRAMSyncPayloadCoding.encode(
             MyRAMPinnedThoughtSyncPayload(thought: thought, isDeleted: true)
         )
-        thought.text = "Local pinned"
+        thought.setText("Local pinned", formatting: nil)
         thought.modifiedAt = Date(timeIntervalSince1970: 100)
         let applier = MyRAMSyncChangeApplier(context: context, conflictStore: conflictStore)
 
@@ -7618,7 +7841,7 @@ final class MyRAMTests: XCTestCase {
         XCTAssertFalse(note.photoAttachments.contains { $0.id == attachmentToRemove.id })
     }
 
-    func testPinnedThoughtsCanBeAddedEditedDraggedAndUnpinnedWithoutChangingBody() throws {
+    func testPinnedThoughtsCanBeAddedEditedDraggedAndDeletedWithoutChangingBody() throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
         let note = try XCTUnwrap(vm.createNewNote())
@@ -7642,7 +7865,7 @@ final class MyRAMTests: XCTestCase {
         vm.movePinnedThought(second, toIndex: 2)
         XCTAssertEqual(vm.sortedPinnedThoughts(for: note).map(\.text), ["Updated first", "Second thought"])
 
-        vm.unpinThought(first)
+        vm.deletePinnedParagraph(first)
 
         XCTAssertEqual(vm.sortedPinnedThoughts(for: note).map(\.text), ["Second thought"])
         XCTAssertEqual(note.content, "Body text")
@@ -8184,7 +8407,7 @@ final class MyRAMTests: XCTestCase {
         XCTAssertEqual(note.richTextContentData, Data("rich body".utf8))
     }
 
-    func testChecklistPinCandidateExtractsThoughtAndSourceLineForMove() throws {
+    func testChecklistPinCandidatePreservesExactSelectionForMove() throws {
         let sourceText = "Before\n☐ Follow up on pinned thought\nAfter" as NSString
         let selection = NSRange(location: sourceText.range(of: "Follow up").location, length: 6)
 
@@ -8193,11 +8416,12 @@ final class MyRAMTests: XCTestCase {
             selection: selection
         ))
 
-        XCTAssertEqual(candidate.text, "Follow up on pinned thought")
-        XCTAssertEqual(sourceText.substring(with: candidate.sourceRange), "☐ Follow up on pinned thought\n")
+        XCTAssertEqual(candidate.text, "Follow")
+        XCTAssertEqual(candidate.sourceRange, selection)
+        XCTAssertEqual(sourceText.substring(with: candidate.sourceRange), candidate.text)
     }
 
-    func testPinCandidateIgnoresSelectionAndUsesEntireCursorLine() throws {
+    func testPinCandidateUsesExactPositiveSelection() throws {
         let sourceText = "Before\nPin this entire line please\nAfter" as NSString
         let selectedWordRange = sourceText.range(of: "entire")
 
@@ -8206,11 +8430,11 @@ final class MyRAMTests: XCTestCase {
             selection: selectedWordRange
         ))
 
-        XCTAssertEqual(candidate.text, "Pin this entire line please")
-        XCTAssertEqual(sourceText.substring(with: candidate.sourceRange), "Pin this entire line please\n")
+        XCTAssertEqual(candidate.text, "entire")
+        XCTAssertEqual(candidate.sourceRange, selectedWordRange)
     }
 
-    func testPinCandidateIgnoresMultiLineSelectionAndUsesStartLine() throws {
+    func testPinCandidatePreservesMultiLineSelection() throws {
         let sourceText = "Before\nPin this first selected line\nDo not pin this line\nAfter" as NSString
         let selectionStart = sourceText.range(of: "first").location
         let selectionEnd = sourceText.range(of: "Do not pin this line").location + "Do not pin this line".utf16.count
@@ -8221,8 +8445,8 @@ final class MyRAMTests: XCTestCase {
             selection: multiLineSelection
         ))
 
-        XCTAssertEqual(candidate.text, "Pin this first selected line")
-        XCTAssertEqual(sourceText.substring(with: candidate.sourceRange), "Pin this first selected line\n")
+        XCTAssertEqual(candidate.text, "first selected line\nDo not pin this line")
+        XCTAssertEqual(candidate.sourceRange, multiLineSelection)
     }
 
     func testPinCandidateUsesCursorLineWhenSelectionIsCollapsed() throws {
@@ -8234,8 +8458,18 @@ final class MyRAMTests: XCTestCase {
             selection: NSRange(location: cursorLocation, length: 0)
         ))
 
-        XCTAssertEqual(candidate.text, "Pin this line from cursor")
-        XCTAssertEqual(sourceText.substring(with: candidate.sourceRange), "Pin this line from cursor\n")
+        XCTAssertEqual(candidate.text, "Pin this line from cursor\n")
+        XCTAssertEqual(sourceText.substring(with: candidate.sourceRange), candidate.text)
+    }
+
+    func testMYR226PinCandidateRejectsSplitGraphemeAndPreservesWhitespace() throws {
+        let body = "left  🌱\ne\u{301}  right" as NSString
+        let selected = body.range(of: "  🌱\ne\u{301}  ")
+        let candidate = try XCTUnwrap(ChecklistItemEditor.pinCandidate(in: body, selection: selected))
+        XCTAssertTrue(candidate.text.utf16.elementsEqual(body.substring(with: selected).utf16))
+        XCTAssertEqual(candidate.sourceRange, selected)
+        let emoji = body.range(of: "🌱")
+        XCTAssertNil(ChecklistItemEditor.pinCandidate(in: body, selection: NSRange(location: emoji.location + 1, length: 1)))
     }
 
     func testPinnedThoughtsPersistAcrossContainerReinit() throws {
@@ -10003,5 +10237,17 @@ private final class ReentrantPresentationAdapter: SyncConvergencePresentationAda
             didObserveAlreadyDraining = true
         }
         return .verifiedComplete
+    }
+}
+
+private enum MYR226TransferTestError: Error { case saveFailed }
+
+private actor MYR226TransferReserver: SyncOperationIDReserving {
+    private let actorID = UUID()
+    private(set) var reservationCount: UInt64 = 0
+
+    func reserveOperationID() async throws -> SyncOperationID {
+        reservationCount += 1
+        return SyncOperationID(deviceID: actorID, localCounter: reservationCount)
     }
 }

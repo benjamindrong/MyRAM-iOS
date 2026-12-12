@@ -101,6 +101,10 @@ struct MyRAMMacRootView: View {
         .onChange(of: externalImportCoordinator.revision) { _, _ in
             drainPendingExternalOpenRequestsIfReady()
         }
+        .onChange(of: syncController.pinnedTextRevision) { _, _ in
+            // Marker-only refresh never reloads the body buffer or title draft.
+            refreshNotesAfterSave()
+        }
         .focusedSceneValue(\.markdownCommandActions, markdownCommandActions)
         .focusedSceneValue(\.macFormattingActions, macFormattingActions)
         .focusedSceneValue(\.macNoteViewZoom, $noteViewZoom)
@@ -151,19 +155,7 @@ struct MyRAMMacRootView: View {
                 onCreateNote: createNote
             )
         } detail: {
-            MacNoteEditorView(
-                note: selectedNote,
-                title: macTitleBinding,
-                attributedText: $attributedText,
-                markdownEditorMode: macModeBinding,
-                syncBridge: editorSyncBridge,
-                formattingController: formattingController,
-                loadError: loadError,
-                saveError: saveError,
-                onTextChanged: scheduleSave,
-                resignFocusToggleToken: macResignFocusToggleToken,
-                noteViewZoom: noteViewZoom
-            )
+            selectedNoteEditor
         }
         .navigationSplitViewStyle(.balanced)
         #if DEBUG
@@ -179,6 +171,38 @@ struct MyRAMMacRootView: View {
         }
     }
 
+    private var selectedNoteEditor: MacNoteEditorView {
+        let pinSelection: ((UUID) throws -> MacPinSelectionAction)?
+        let unpin: ((UUID, MacLegacyOutboundOwner.PinPreimage) async throws -> Void)?
+        if SyncPinnedTextTransferTransportCapability.isEnabled {
+            pinSelection = { noteID in try self.pinSelectedBodyText(noteID) }
+            unpin = { noteID, pin in try await self.unpinBodyText(noteID, pin) }
+        } else {
+            pinSelection = nil
+            unpin = nil
+        }
+        return MacNoteEditorView(
+            note: selectedNote,
+            title: macTitleBinding,
+            attributedText: $attributedText,
+            markdownEditorMode: macModeBinding,
+            syncBridge: editorSyncBridge,
+            formattingController: formattingController,
+            loadError: loadError,
+            saveError: saveError,
+            onTextChanged: scheduleSave,
+            resignFocusToggleToken: macResignFocusToggleToken,
+            noteViewZoom: noteViewZoom,
+            pinnedTextEnabled: syncController.applicationSyncEnabled,
+            mutatePinnedText: performPinnedTextMutation,
+            pinSelection: pinSelection,
+            unpin: unpin,
+            pinHasConflict: { pinID in
+                syncConflictStore.hasActiveConflict(entityType: .pinnedThought, entityID: pinID, field: .pinnedText)
+            }
+        )
+    }
+
     #if DEBUG
     /// Drive the existing scene's edit/save owner in the signed isolated Test Host.
     /// Never directly change storage, batch queues or acknowledgement state.
@@ -189,7 +213,7 @@ struct MyRAMMacRootView: View {
               let token = env["MYRAM_PHYSICAL_SYNC_TOKEN"],
               token.range(of: "^[0-9a-f]{32}$", options: .regularExpression) != nil,
               let phase = env["MYRAM_PHYSICAL_SYNC_PHASE"],
-              ["roundtrip", "restore"].contains(phase),
+              ["roundtrip", "restore", "pintransfer", "pinreconnect"].contains(phase),
               let candidate = env["MYRAM_PHYSICAL_SYNC_CANDIDATE"],
               candidate.range(of: "^[0-9a-f]{40}$", options: .regularExpression) != nil,
               MyRAMSyncRuntimeConfiguration.current().applicationSyncEnabled,
@@ -242,6 +266,11 @@ struct MyRAMMacRootView: View {
         }
 
         do {
+            if phase == "pintransfer" || phase == "pinreconnect" {
+                try await runPhysicalPinnedTextVerification(phase: phase, token: token, env: env,
+                    emit: emit, wait: wait, drained: drained)
+                return
+            }
             if phase == "restore" {
                 guard let final = env["MYRAM_PHYSICAL_SYNC_EXPECTED_BODY"], validSourceEdit(final),
                       let note = notes.first(where: { $0.title == title("E") }),
@@ -301,6 +330,167 @@ struct MyRAMMacRootView: View {
         } catch {
             emit("failed", ["reason": String(describing: error)])
         }
+    }
+
+    /// MYR-226 live acceptance. Drives only the production editor actions
+    /// (formatting command, Pin Selection, Delete) and observes convergence;
+    /// never writes storage, queues or acknowledgement state directly.
+    @MainActor
+    private func runPhysicalPinnedTextVerification(
+        phase: String, token: String, env: [String: String],
+        emit: (String, [String: String]) -> Void,
+        wait: (String, () -> Bool) async throws -> Void,
+        drained: @escaping () -> Bool
+    ) async throws {
+        let title = "Pin \(token)"
+        let initial = "Alpha 🌱 Beta Gamma"
+        let macPin = "🌱 Beta "
+        func note() -> Note? {
+            let matches = notes.filter { $0.title == title }
+            return matches.count == 1 ? matches.first : nil
+        }
+        func pins() -> [String] {
+            (note()?.pinnedThoughts ?? []).sorted { $0.order < $1.order }.map(\.text)
+        }
+        func body() -> String { attributedText.string }
+        func settled(_ expected: String) -> Bool {
+            guard let note = note() else { return false }
+            return selectedNoteID == note.id && note.content == expected && body() == expected
+                && editorSyncBridge.textView?.string == expected && !hasUnsavedChanges
+        }
+        // Formatting outside every moved range must survive each remote
+        // transfer, and formatting inside the moved text must move with it.
+        func gammaBold() -> Bool { bodyWordBold("Gamma") }
+        func betaBold() -> Bool { bodyWordBold("Beta") }
+        func pinBetaBold() -> Bool {
+            guard let pin = note()?.pinnedThoughts.first, let formatting = pin.formatting else { return false }
+            let range = (pin.text as NSString).range(of: "Beta")
+            guard range.location != NSNotFound else { return false }
+            return formatting.runs.contains {
+                $0.startUTF16Offset <= range.location
+                    && range.location + range.length <= $0.startUTF16Offset + $0.utf16Length
+                    && $0.assignments.contains(.init(key: .bold, value: .enabled))
+            }
+        }
+        func bodyWordBold(_ word: String) -> Bool {
+            let text = attributedText.string as NSString
+            let range = text.range(of: word)
+            guard range.location != NSNotFound else { return false }
+            var bold = true
+            attributedText.enumerateAttribute(.font, in: range) { value, _, _ in
+                let font = value as? NSFont
+                if font?.fontDescriptor.symbolicTraits.contains(.bold) != true { bold = false }
+            }
+            return bold
+        }
+        // A move removes exactly one occurrence of the pinned characters.
+        func removedOnce(_ before: String, _ pin: String, _ after: String) -> Bool {
+            var search = before.startIndex..<before.endIndex
+            while let found = before.range(of: pin, range: search) {
+                var candidate = before
+                candidate.removeSubrange(found)
+                if candidate == after { return true }
+                search = before.index(after: found.lowerBound)..<before.endIndex
+            }
+            return false
+        }
+        func state(_ event: String, _ extra: [String: String] = [:]) {
+            var fields = extra
+            fields["title"] = title
+            fields["body"] = body()
+            fields["pins"] = pins().joined(separator: "\u{1F}")
+            fields["pin_count"] = String(pins().count)
+            fields["gamma_bold"] = String(gammaBold())
+            fields["beta_bold"] = String(betaBold())
+            fields["pin_beta_bold"] = String(pinBetaBold())
+            emit(event, fields)
+        }
+
+        if phase == "pinreconnect" {
+            guard let expected = env["MYRAM_PHYSICAL_PIN_EXPECTED_BODY"],
+                  let offlineBody = env["MYRAM_PHYSICAL_PIN_OFFLINE_BODY"],
+                  let offlinePin = env["MYRAM_PHYSICAL_PIN_OFFLINE_PIN"],
+                  let restored = note(), restored.content == expected, pins().isEmpty else {
+                throw PhysicalSyncVerificationFailure.timeout("restored pinned-text fixture at fresh startup")
+            }
+            selectNote(restored)
+            try await wait("restored editor") { settled(expected) && gammaBold() }
+            let diagnostics = syncController.readOnlySyncDiagnostics
+            guard diagnostics.split(separator: "\n").contains("mc_session_connected_count=0"), drained(),
+                  diagnostics.split(separator: "\n").contains("legacy_pending_count=0") else {
+                throw PhysicalSyncVerificationFailure.timeout("offline Mac restoration and drained queues")
+            }
+            state("restored", ["diagnostics": diagnostics,
+                              "device": MacSyncDeviceIdentityProvider().currentIdentity().id.uuidString])
+            try await wait("iPhone offline transfer after reconnect") {
+                settled(offlineBody) && pins() == [offlinePin]
+            }
+            state("offline-transfer-received")
+            try await wait("Mac durable queue drainage after reconnect") {
+                drained() && settled(offlineBody) && pins() == [offlinePin]
+                    && syncController.readOnlySyncDiagnostics.split(separator: "\n").contains("legacy_pending_count=0")
+            }
+            state("drained", ["diagnostics": syncController.readOnlySyncDiagnostics])
+            return
+        }
+
+        guard !notes.contains(where: { $0.title.hasPrefix("Pin \(token)") }) else {
+            throw PhysicalSyncVerificationFailure.timeout("fresh unique pinned-text fixture")
+        }
+        emit("ready", ["device": MacSyncDeviceIdentityProvider().currentIdentity().id.uuidString])
+        try await wait("iPhone-created pinned-text note") { note()?.content == initial }
+        guard let fixture = note() else { throw PhysicalSyncVerificationFailure.timeout("unique note") }
+        selectNote(fixture)
+        try await wait("initial editor") { settled(initial) && pins().isEmpty }
+        guard let editor = editorSyncBridge.textView else {
+            throw PhysicalSyncVerificationFailure.timeout("native editor ownership")
+        }
+        state("seed-received")
+
+        editor.setSelectedRange((initial as NSString).range(of: "Gamma"))
+        formattingController.perform(.bold)
+        try await wait("Mac Gamma formatting save") { settled(initial) && gammaBold() }
+        editor.setSelectedRange((initial as NSString).range(of: "Beta"))
+        formattingController.perform(.bold)
+        try await wait("Mac Beta formatting save") { settled(initial) && gammaBold() && betaBold() }
+        state("mac-bold-saved")
+
+        let pinRange = (initial as NSString).range(of: macPin)
+        guard pinRange.location != NSNotFound else { throw PhysicalSyncVerificationFailure.timeout("pin range") }
+        editor.setSelectedRange(pinRange)
+        let pinAction = try pinSelectedBodyText(fixture.id)
+        try await pinAction()
+        let afterMacPin = "Alpha Gamma"
+        try await wait("Mac Pin Selection commit") {
+            settled(afterMacPin) && pins() == [macPin] && gammaBold() && pinBetaBold()
+        }
+        state("mac-pinned")
+
+        let afterUnpin = afterMacPin + "\n\n" + macPin
+        try await wait("iPhone Unpin convergence") {
+            settled(afterUnpin) && pins().isEmpty && gammaBold() && betaBold()
+        }
+        state("iphone-unpin-received")
+
+        try await wait("iPhone Pin Selection convergence") {
+            guard pins().count == 1, let pin = pins().first, let current = note()?.content else { return false }
+            return settled(current) && removedOnce(afterUnpin, pin, current) && gammaBold() && pinBetaBold()
+        }
+        state("iphone-pin-received")
+
+        let beforeDelete = body()
+        guard let pinned = note()?.pinnedThoughts.first else {
+            throw PhysicalSyncVerificationFailure.timeout("pinned text to delete")
+        }
+        try await performPinnedTextMutation(fixture.id, .remove(.init(pinned)))
+        try await wait("Mac Delete commit") { settled(beforeDelete) && pins().isEmpty && gammaBold() }
+        state("mac-deleted")
+
+        try await wait("Mac durable queue drainage") {
+            drained() && settled(beforeDelete) && pins().isEmpty
+                && syncController.readOnlySyncDiagnostics.split(separator: "\n").contains("legacy_pending_count=0")
+        }
+        state("drained", ["diagnostics": syncController.readOnlySyncDiagnostics])
     }
     #endif
 
@@ -644,6 +834,10 @@ struct MyRAMMacRootView: View {
 
         guard outcome == .reloaded else { return false }
         draftTitle = selectedNote?.title ?? ""
+        if selectedNote?.requiresAtomicPinnedTextBootstrap == true,
+           let view = editorSyncBridge.textView {
+            (view.delegate?.undoManager?(for: view) ?? view.undoManager)?.removeAllActions()
+        }
         editorRevision = UUID()
         saveError = nil
         return true
@@ -977,6 +1171,95 @@ struct MyRAMMacRootView: View {
                 proposedTitle: titleToSave,
                 publication: .ordinary
             )
+        }
+    }
+
+    private enum PinnedTextActionError: LocalizedError {
+        case staleEditor, pendingSave, missingSelection, mutationRejected
+
+        var errorDescription: String? {
+            switch self {
+            case .staleEditor: return "The selected note or editor changed. Try again."
+            case .pendingSave: return "Save the current note before changing pinned text."
+            case .missingSelection: return "Select some text in the note body first."
+            case .mutationRejected: return "Pinned text changed or could not be saved. Your draft has been kept."
+            }
+        }
+    }
+
+    private func performPinnedTextMutation(_ noteID: UUID,
+                                           _ mutation: MacLegacyOutboundOwner.Mutation) async throws {
+        guard selectedNoteID == noteID, syncController.applicationSyncEnabled else {
+            throw PinnedTextActionError.staleEditor
+        }
+        let capturedRevision = editorRevision
+        guard await flushPendingSave() else { throw PinnedTextActionError.pendingSave }
+        guard selectedNoteID == noteID, editorRevision == capturedRevision, !hasUnsavedChanges else {
+            throw PinnedTextActionError.staleEditor
+        }
+        do {
+            try syncController.mutatePinnedText(noteID: noteID, mutation)
+        } catch {
+            throw PinnedTextActionError.mutationRejected
+        }
+    }
+
+    private func pinSelectedBodyText(_ noteID: UUID) throws -> MacPinSelectionAction {
+        guard selectedNoteID == noteID, markdownEditorMode == .edit,
+              syncController.applicationSyncEnabled,
+              let view = editorSyncBridge.textView,
+              !view.hasMarkedText(),
+              let capturedText = formattingController.selectedTextForPin(noteID: noteID) else {
+            throw PinnedTextActionError.missingSelection
+        }
+        let capturedRange = view.selectedRange()
+        let capturedRevision = editorRevision
+        let capturedBody = NSAttributedString(attributedString: view.attributedString())
+        return {
+            try await performPinnedTextTransfer(noteID: noteID, view: view, body: capturedBody,
+                revision: capturedRevision, request: .pinSelection(range: capturedRange, expectedText: capturedText),
+                selection: capturedRange, caret: capturedRange.location)
+        }
+    }
+
+    private func unpinBodyText(_ noteID: UUID, _ pin: MacLegacyOutboundOwner.PinPreimage) async throws {
+        guard selectedNoteID == noteID, markdownEditorMode == .edit,
+              let view = editorSyncBridge.textView, !view.hasMarkedText() else {
+            throw PinnedTextActionError.staleEditor
+        }
+        try await performPinnedTextTransfer(noteID: noteID, view: view,
+            body: NSAttributedString(attributedString: view.attributedString()), revision: editorRevision,
+            request: .unpin(pin), selection: nil, caret: nil)
+    }
+
+    private func performPinnedTextTransfer(noteID: UUID, view: NSTextView, body: NSAttributedString,
+                                           revision: UUID, request: MacLegacyOutboundOwner.TransferRequest,
+                                           selection: NSRange?, caret: Int?) async throws {
+        func stillOwnsEditor() -> Bool {
+            selectedNoteID == noteID && editorRevision == revision && markdownEditorMode == .edit &&
+                editorSyncBridge.textView === view && !view.hasMarkedText() &&
+                view.attributedString().isEqual(to: body) &&
+                (selection == nil || view.selectedRange() == selection)
+        }
+        guard stillOwnsEditor() else { throw PinnedTextActionError.staleEditor }
+        guard await flushPendingSave() else { throw PinnedTextActionError.pendingSave }
+        guard stillOwnsEditor(), !hasUnsavedChanges else { throw PinnedTextActionError.staleEditor }
+        do {
+            try await syncController.commitPinnedTextTransfer(noteID: noteID, expectedBody: body.string,
+                request: request, validateEditor: { stillOwnsEditor() && !hasUnsavedChanges },
+                didCommit: { committed in
+                    let rendered = MacNotePersistenceAdapter().attributedContent(for: committed)
+                    let display = MacStructuralFormattingAdapter.applyingDefaultBodyFontIfMissing(
+                        MacEditorTextColorPolicy.normalizedForDisplay(rendered))
+                    editorSyncBridge.publishCommittedTransfer(display, caret: caret ?? display.length)
+                    attributedText = display
+                    editorRevision = UUID()
+                    hasUnsavedChanges = false
+                    saveError = nil
+                    formattingController.refreshSelection()
+                })
+        } catch {
+            throw PinnedTextActionError.mutationRejected
         }
     }
 
@@ -1443,6 +1726,9 @@ private struct MacSyncStatusView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
 
+            if let legacyError = syncController.legacyDeliveryError {
+                Text(legacyError).font(.caption2).foregroundStyle(.red)
+            }
             if let error = syncController.lastErrorMessage {
                 Text(error)
                     .font(.caption2)

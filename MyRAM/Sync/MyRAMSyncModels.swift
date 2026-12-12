@@ -77,18 +77,33 @@ struct MyRAMPinnedThoughtSyncPayload: Codable, Equatable {
     let modifiedAt: Date
     let isDeleted: Bool
     let baseText: String?
+    /// Formatting of exactly `text`. Absent from older senders; decoding
+    /// rejects formatting bound to any other text.
+    let formatting: PinnedTextFormatting?
 
     init(thought: PinnedThought, isDeleted: Bool = false, baseText: String? = nil) {
+        self.init(id: thought.id, noteID: thought.note?.id, text: thought.text,
+                  order: thought.order, isCollapsed: thought.isCollapsed,
+                  createdAt: thought.createdAt, modifiedAt: thought.modifiedAt,
+                  isDeleted: isDeleted, baseText: baseText, formatting: thought.formatting)
+    }
+
+    /// Construct the existing wire payload from proposed values, before
+    /// mutating any registered persistence model.
+    init(id: UUID, noteID: UUID?, text: String, order: Int, isCollapsed: Bool,
+         createdAt: Date, modifiedAt: Date, isDeleted: Bool, baseText: String?,
+         formatting: PinnedTextFormatting?) {
         kind = .pinnedThought
-        id = thought.id
-        noteID = thought.note?.id
-        text = thought.text
-        order = thought.order
-        isCollapsed = thought.isCollapsed
-        createdAt = thought.createdAt
-        modifiedAt = thought.modifiedAt
+        self.id = id
+        self.noteID = noteID
+        self.text = text
+        self.order = order
+        self.isCollapsed = isCollapsed
+        self.createdAt = createdAt
+        self.modifiedAt = modifiedAt
         self.isDeleted = isDeleted
         self.baseText = baseText
+        self.formatting = formatting
     }
 }
 
@@ -174,7 +189,11 @@ enum MyRAMSyncPayloadCoding {
     }
 
     static func decodePinnedThought(from data: Data) throws -> MyRAMPinnedThoughtSyncPayload {
-        try decoder.decode(MyRAMPinnedThoughtSyncPayload.self, from: data)
+        let payload = try decoder.decode(MyRAMPinnedThoughtSyncPayload.self, from: data)
+        if let formatting = payload.formatting, !formatting.isBound(to: payload.text) {
+            throw PinnedTextFormatting.ValidationError.unboundText
+        }
+        return payload
     }
 
     static func decodePhotoAttachment(from data: Data) throws -> MyRAMPhotoAttachmentSyncPayload {

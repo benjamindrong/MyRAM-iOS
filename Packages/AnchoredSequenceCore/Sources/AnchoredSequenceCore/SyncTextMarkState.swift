@@ -267,6 +267,14 @@ public enum SyncTextMarkStateError:
     case overlappingDraftRanges(SyncTextMarkKey)
 }
 
+extension SyncTextMarkAssignment {
+    /// Validates that this assignment is a legal value for `key`, using the
+    /// same rules every structural mark operation is held to.
+    public func validate(for key: SyncTextMarkKey) throws {
+        try SyncTextMarkValueValidation.validate(key: key, assignment: self)
+    }
+}
+
 private enum SyncTextMarkValueValidation {
     static func validate(
         key: SyncTextMarkKey,

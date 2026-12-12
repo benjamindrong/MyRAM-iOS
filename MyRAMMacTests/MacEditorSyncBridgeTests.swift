@@ -5,6 +5,33 @@ import XCTest
 
 @MainActor
 final class MacEditorSyncBridgeTests: XCTestCase {
+    func testMYR226CommittedTransferPublishesNativeBufferAndClearsBodyUndo() throws {
+        let view = makeTextView("left 🌱 right")
+        let bridge = MacEditorSyncBridge()
+        bridge.textView = view
+        let undo = UndoManager()
+        let delegate = UndoProvidingTextViewDelegate(undoManager: undo)
+        view.delegate = delegate
+        let target = UndoTarget()
+        undo.registerUndo(withTarget: target) { $0.didUndo = true }
+        var publications = 0
+        bridge.publishAttributedText = { text in
+            XCTAssertTrue(bridge.isApplyingRemoteSync)
+            XCTAssertEqual(text.string, "left  right")
+            XCTAssertFalse(undo.canUndo)
+            publications += 1
+        }
+        let storage = try XCTUnwrap(view.textStorage)
+        bridge.publishCommittedTransfer(NSAttributedString(string: "left  right"), caret: 5)
+        XCTAssertTrue(view.textStorage === storage)
+        XCTAssertEqual(view.string, "left  right")
+        XCTAssertEqual(view.selectedRange(), NSRange(location: 5, length: 0))
+        XCTAssertEqual(publications, 1)
+        XCTAssertFalse(bridge.isApplyingRemoteSync)
+        XCTAssertFalse(target.didUndo)
+        withExtendedLifetime(delegate) {}
+    }
+
     func testSelectedInsertionMutatesTextStorageIncrementallyAndPublishesOnce() {
         let noteID = UUID()
         let textView = makeTextView("Hello")

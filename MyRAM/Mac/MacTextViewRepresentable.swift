@@ -15,12 +15,19 @@ struct MacTextViewRepresentable: NSViewRepresentable {
     /// revision replacement, or sync publication.
     var resignFocusToggleToken: Int = 0
     let zoom: CGFloat
+    var onPinSelection: (() -> Void)? = nil
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(attributedText: $attributedText, syncBridge: syncBridge, formattingController: formattingController, onTextChanged: onTextChanged)
+        let coordinator = Coordinator(attributedText: $attributedText, syncBridge: syncBridge, formattingController: formattingController, onTextChanged: onTextChanged)
+        coordinator.pinNoteID = noteID
+        coordinator.onPinSelection = onPinSelection
+        return coordinator
     }
 
     func makeNSView(context: Context) -> NSScrollView {
+        // The entire construction is presentation, never a user-originated edit.
+        context.coordinator.isApplyingSwiftUIUpdate = true
+        defer { context.coordinator.isApplyingSwiftUIUpdate = false }
         let scrollView = MacNoteReflowingScrollView()
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
@@ -73,15 +80,22 @@ struct MacTextViewRepresentable: NSViewRepresentable {
         MacNoteViewZoom.apply(zoom, to: scrollView)
         context.coordinator.textView = textView
         context.coordinator.register(textView)
-        formattingController.bind(textView: textView, noteID: noteID, enabled: editorEnabled)
+        formattingController.bind(textView: textView, noteID: noteID, enabled: editorEnabled,
+                                  deferSelectionPublication: true)
         return scrollView
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
+        // Layout, zoom, attribute normalization and focus callbacks all belong
+        // to this update; none may publish a user edit or selection synchronously.
+        context.coordinator.isApplyingSwiftUIUpdate = true
+        defer { context.coordinator.isApplyingSwiftUIUpdate = false }
         context.coordinator.attributedText = $attributedText
         context.coordinator.syncBridge = syncBridge
         context.coordinator.formattingController = formattingController
         context.coordinator.onTextChanged = onTextChanged
+        context.coordinator.pinNoteID = noteID
+        context.coordinator.onPinSelection = onPinSelection
 
         guard let textView = context.coordinator.textView ?? scrollView.documentView as? NSTextView else {
             return
@@ -97,15 +111,14 @@ struct MacTextViewRepresentable: NSViewRepresentable {
         let currentText = textView.attributedString()
         if !currentText.isEqual(to: displayText) {
             let selectedRange = textView.selectedRange()
-            context.coordinator.isApplyingSwiftUIUpdate = true
             textView.textStorage?.setAttributedString(displayText)
             textView.typingAttributes = MacEditorTextColorPolicy.normalizedTypingAttributes(textView.typingAttributes)
             textView.setSelectedRange(selectedRange.macClamped(toLength: displayText.length))
-            context.coordinator.isApplyingSwiftUIUpdate = false
             MacNoteViewZoom.apply(zoom, to: scrollView)
         }
 
-        formattingController.bind(textView: textView, noteID: noteID, enabled: editorEnabled)
+        formattingController.bind(textView: textView, noteID: noteID, enabled: editorEnabled,
+                                  deferSelectionPublication: true)
         if context.coordinator.resignFocusToggleToken != resignFocusToggleToken {
             context.coordinator.resignFocusToggleToken = resignFocusToggleToken
             MacMarkdownPreviewFocusResignation.resignIfOwned(window: textView.window, textView: textView)
@@ -118,6 +131,8 @@ struct MacTextViewRepresentable: NSViewRepresentable {
         var syncBridge: MacEditorSyncBridge
         var formattingController: MacFormattingController
         var onTextChanged: () -> Void
+        var pinNoteID: UUID?
+        var onPinSelection: (() -> Void)?
         weak var textView: NSTextView?
         var isApplyingSwiftUIUpdate = false
         var resignFocusToggleToken = 0
@@ -186,9 +201,29 @@ struct MacTextViewRepresentable: NSViewRepresentable {
             isApplyingSwiftUIUpdate = false
         }
 
+        // Native text-menu extension: preserve AppKit's Copy/Paste/lookup items.
+        func textView(_ textView: NSTextView, menu: NSMenu, for event: NSEvent, at charIndex: Int) -> NSMenu? {
+            guard onPinSelection != nil, let pinNoteID,
+                  self.textView === textView, formattingController.textView === textView,
+                  formattingController.selectedTextForPin(noteID: pinNoteID) != nil else { return menu }
+            let item = NSMenuItem(title: "Pin Selection", action: #selector(pinSelectionFromMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = pinNoteID
+            menu.addItem(.separator())
+            menu.addItem(item)
+            return menu
+        }
+
+        @objc private func pinSelectionFromMenu(_ sender: NSMenuItem) {
+            guard let pinNoteID, sender.representedObject as? UUID == pinNoteID,
+                  let textView, formattingController.textView === textView,
+                  formattingController.selectedTextForPin(noteID: pinNoteID) != nil else { return }
+            onPinSelection?()
+        }
+
         func textViewDidChangeSelection(_ notification: Notification) {
             guard !isApplyingSwiftUIUpdate, !syncBridge.isApplyingRemoteSync else { return }
-            formattingController.refreshSelection()
+            formattingController.scheduleSelectionRefresh()
         }
 
         private func publishCurrentText(from textView: NSTextView) {
@@ -203,20 +238,23 @@ struct MacTextViewRepresentable: NSViewRepresentable {
 
         func refreshDisplayText() {
             guard let textView else { return }
+            // Appearance changes may be nested inside make/updateNSView.
+            // Restore the outer guard rather than unconditionally clearing it.
+            let previousUpdateState = isApplyingSwiftUIUpdate
+            isApplyingSwiftUIUpdate = true
+            defer { isApplyingSwiftUIUpdate = previousUpdateState }
 
             let displayText = MacStructuralFormattingAdapter.applyingDefaultBodyFontIfMissing(
                 MacEditorTextColorPolicy.normalizedForDisplay(attributedText.wrappedValue)
             )
             let selectedRange = textView.selectedRange()
-            isApplyingSwiftUIUpdate = true
             textView.textStorage?.setAttributedString(displayText)
             textView.typingAttributes = MacEditorTextColorPolicy.normalizedTypingAttributes(textView.typingAttributes)
             textView.setSelectedRange(selectedRange.macClamped(toLength: displayText.length))
-            isApplyingSwiftUIUpdate = false
             if let scrollView = textView.enclosingScrollView as? MacNoteReflowingScrollView {
                 scrollView.applyZoomAndReflow()
             }
-            formattingController.refreshSelection()
+            formattingController.scheduleSelectionRefresh()
         }
     }
 }

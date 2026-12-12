@@ -259,9 +259,9 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
         XCTAssertFalse(registry.isBootstrapCapabilityResolved(forPeerDeviceID: "peer"))
     }
 
-    func testDiscoveryLossBeforeConnectionDoesNotCreateBootstrapSessionEvidence() async {
+    func testDiscoveryLossBeforeConnectionDoesNotCreateBootstrapSessionEvidence() async throws {
         let transport = CapabilityRecordingTransport()
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let localPeerID = MCPeerID(displayName: "Local|local-device")
         let remotePeerID = MCPeerID(displayName: "Remote|never-connected-bootstrap")
         let browser = MCNearbyServiceBrowser(
@@ -309,7 +309,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     func testBootstrapCapablePeerWithholdsBatchesUntilPositiveAckAndPrunesOnlyCapturedIDs() async throws {
         let peer = MCPeerID(displayName: "Remote|bootstrap-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let snapshotID = UUID()
         controller.buildBootstrapSnapshot = {
             SyncPeerBootstrapSnapshot(id: snapshotID, folders: [], notes: [])
@@ -339,7 +339,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     func testFormattingCapablePeerRequiresFormattingCoverageBeforeOpeningBootstrapBarrier() async throws {
         let peer = MCPeerID(displayName: "Remote|formatting-bootstrap-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let snapshotID = UUID(
             uuidString: "22700000-0000-0000-0000-000000000801"
         )!
@@ -393,7 +393,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     func testMissingFormattingBaselineDoesNotBlockLaterCompatibleWorkForCapablePeer() async throws {
         let peer = MCPeerID(displayName: "Remote|partial-formatting-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let snapshotID = UUID()
         let noteID = UUID()
         controller.buildBootstrapSnapshot = {
@@ -430,7 +430,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
 
     func testFormattingAcknowledgementCannotClaimPayloadAbsentFromFrozenSnapshot() async throws {
         let peer = MCPeerID(displayName: "Remote|missing-formatting-payload")
-        let controller = makeController(transport: CapabilityRecordingTransport(connectedPeers: [peer]))
+        let controller = try makeController(transport: CapabilityRecordingTransport(connectedPeers: [peer]))
         let snapshotID = UUID()
         let noteID = UUID()
         controller.buildBootstrapSnapshot = {
@@ -453,7 +453,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     func testManifestedButUncoveredHistoryContinuesIncrementalReplayAfterBarrier() async throws {
         let peer = MCPeerID(displayName: "Remote|behind-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let snapshotID = UUID()
         let noteID = UUID()
         controller.buildBootstrapSnapshot = {
@@ -496,7 +496,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     func testPartialBootstrapNoteCoverageReplaysBaselineSafeHistoryWithoutOpeningBarrier() async throws {
         let peer = MCPeerID(displayName: "Remote|partial-bootstrap-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let snapshotID = UUID()
         let coveredNoteID = UUID()
         let uncoveredNoteID = UUID()
@@ -566,7 +566,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     func testOrdinaryBatchAcknowledgementWakesPendingLocalConvergence() async throws {
         let peer = MCPeerID(displayName: "Remote|ack-wake-peer")
         let transport = CapabilityRecordingTransport()
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         var flushCount = 0
         controller.onFlushLocalConvergenceRequested = {
             flushCount += 1
@@ -588,7 +588,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     func testMYR229ReconnectRetriesProviderBeforeSendingLaterAnchoredDependent() async throws {
         let peer = MCPeerID(displayName: "Remote|myr-229-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let connectedLifecycleStarted = expectation(
             description: "Connected lifecycle announces bootstrap capability"
         )
@@ -738,7 +738,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     func testCapturedButUnmanifestedCoverageAcknowledgementFailsClosed() async throws {
         let peer = MCPeerID(displayName: "Remote|unmanifested-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let snapshotID = UUID()
         controller.buildBootstrapSnapshot = {
             SyncPeerBootstrapSnapshot(id: snapshotID, folders: [], notes: [])
@@ -765,7 +765,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     func testUncoveredBootstrapHistoryIsWithheldAfterBarrierOpens() async throws {
         let peer = MCPeerID(displayName: "Remote|bootstrap-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let snapshotID = UUID()
         controller.buildBootstrapSnapshot = {
             SyncPeerBootstrapSnapshot(id: snapshotID, folders: [], notes: [])
@@ -787,7 +787,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     func testBootstrapPruningFailureKeepsBarrierClosedAndHistoryQueued() async throws {
         let peer = MCPeerID(displayName: "Remote|bootstrap-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let snapshotID = UUID()
         controller.buildBootstrapSnapshot = {
             SyncPeerBootstrapSnapshot(id: snapshotID, folders: [], notes: [])
@@ -814,7 +814,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     func testInvalidBootstrapCoverageAcknowledgementFailsClosed() async throws {
         let peer = MCPeerID(displayName: "Remote|bootstrap-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let snapshotID = UUID()
         controller.buildBootstrapSnapshot = {
             SyncPeerBootstrapSnapshot(id: snapshotID, folders: [], notes: [])
@@ -840,7 +840,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     func testCapabilityAnnouncementResolvesPeerAndStartsBootstrapBeforeBatchSync() async throws {
         let peer = MCPeerID(displayName: "Remote|announcement-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         controller.buildBootstrapSnapshot = {
             SyncPeerBootstrapSnapshot(id: UUID(), folders: [], notes: [])
         }
@@ -857,7 +857,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     func testUnresolvedPeerFallsBackBeforeReceivingBatchSyncAndLateSupportStartsBootstrap() async throws {
         let peer = MCPeerID(displayName: "Remote|fallback-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         controller.buildBootstrapSnapshot = {
             SyncPeerBootstrapSnapshot(id: UUID(), folders: [], notes: [])
         }
@@ -875,7 +875,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     func testMYR238ReceiverDiagnosticsCorrelatePartialCoverageWithStructuralConflictWithoutMutation() async throws {
         let peer = MCPeerID(displayName: "Mac|23800000-0000-0000-0000-000000000701")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let coveredID = UUID(uuidString: "23800000-0000-0000-0000-000000000702")!
         let uncoveredID = UUID(uuidString: "23800000-0000-0000-0000-000000000703")!
         let snapshotID = UUID(uuidString: "23800000-0000-0000-0000-000000000704")!
@@ -928,7 +928,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     }
 
     func testMYR238ReceiverDiagnosticsShowEightDurableUnsentBatchesWithoutRelease() async throws {
-        let controller = makeController(transport: CapabilityRecordingTransport())
+        let controller = try makeController(transport: CapabilityRecordingTransport())
         for suffix in 238_710...238_717 {
             try await controller.acceptLocalBatch(makeV1Batch(idSuffix: suffix))
         }
@@ -948,7 +948,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     func testConflictResolutionReappliesBlockedBootstrapAndSendsUpdatedAcknowledgement() async throws {
         let peer = MCPeerID(displayName: "Remote|conflict-resolution-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let noteID = UUID(uuidString: "23300000-0000-0000-0000-0000000002A1")!
         let snapshot = try makeBootstrapSnapshot(id: UUID(), noteID: noteID)
         var conflictResolved = false
@@ -979,7 +979,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
         let peer = MCPeerID(displayName: "Remote|retry-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
         transport.failNextBootstrapSnapshotSend = true
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let snapshot = SyncPeerBootstrapSnapshot(id: UUID(), folders: [], notes: [])
         controller.recordBootstrapCapabilityForTesting("1", forPeerDeviceID: "retry-peer")
         controller.buildBootstrapSnapshot = { snapshot }
@@ -1013,7 +1013,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     func testBootstrapAckTimeoutRetransmitsSameSnapshotUntilAck() async throws {
         let peer = MCPeerID(displayName: "Remote|ack-timeout-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let snapshot = SyncPeerBootstrapSnapshot(id: UUID(), folders: [], notes: [])
         controller.recordBootstrapCapabilityForTesting("1", forPeerDeviceID: "ack-timeout-peer")
         controller.buildBootstrapSnapshot = { snapshot }
@@ -1044,11 +1044,11 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
         XCTAssertTrue(controller.isOrdinarySyncReadyForTesting(peerDeviceID: "ack-timeout-peer"))
     }
 
-    func testBootstrapAckSendLossIsRecoveredByDuplicateSnapshot() async {
+    func testBootstrapAckSendLossIsRecoveredByDuplicateSnapshot() async throws {
         let peer = MCPeerID(displayName: "Remote|ack-loss-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
         transport.failNextBootstrapAcknowledgementSend = true
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let snapshot = SyncPeerBootstrapSnapshot(id: UUID(), folders: [], notes: [])
         var applyCount = 0
         var resumeCount = 0
@@ -1079,7 +1079,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     func testDisconnectCancelsPendingBootstrapRetry() async throws {
         let peer = MCPeerID(displayName: "Remote|disconnect-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         controller.buildBootstrapSnapshot = {
             SyncPeerBootstrapSnapshot(id: UUID(), folders: [], notes: [])
         }
@@ -1101,10 +1101,10 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
         XCTAssertEqual(transport.attemptedBootstrapSnapshots.count, attemptsBeforeDisconnect)
     }
 
-    func testReceiveBootstrapOrdersApplyThenAcknowledgementThenResume() async {
+    func testReceiveBootstrapOrdersApplyThenAcknowledgementThenResume() async throws {
         let peer = MCPeerID(displayName: "Remote|ordering-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [peer])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         var events: [String] = []
         transport.onSendKind = { kind in
             if kind == .bootstrapAcknowledgement { events.append("ack") }
@@ -1355,7 +1355,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
 
     func testControllerAdvertisesAndInvitesWithCanonicalV1AndV2Context() async throws {
         let transport = CapabilityRecordingTransport()
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let peerID = MCPeerID(displayName: "Remote|capability-peer")
 
         let browser = MCNearbyServiceBrowser(peer: MCPeerID(displayName: "Local"), serviceType: "myram-verify")
@@ -1384,11 +1384,11 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
         XCTAssertEqual(transport.invitationContexts, [Data("1,2".utf8)])
     }
 
-    func testControllerReconnectRebindsWithoutRediscoveryAndUpdatesRevokeImmediately() async {
+    func testControllerReconnectRebindsWithoutRediscoveryAndUpdatesRevokeImmediately() async throws {
         let localPeerID = MCPeerID(displayName: "Local|local-device")
         let remotePeerID = MCPeerID(displayName: "Remote|capability-peer")
         let transport = CapabilityRecordingTransport(connectedPeers: [remotePeerID])
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let browser = MCNearbyServiceBrowser(
             peer: localPeerID,
             serviceType: "myram-sync"
@@ -1459,7 +1459,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
         let transport = CapabilityRecordingTransport(
             connectedPeers: [firstPeer, secondPeer]
         )
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         controller.recordBootstrapCapabilityForTesting(nil, forPeerDeviceID: "first-device")
         controller.recordBootstrapCapabilityForTesting(nil, forPeerDeviceID: "second-device")
         let batch = makeV1Batch(idSuffix: 1)
@@ -1474,7 +1474,7 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
         let transport = CapabilityRecordingTransport(
             connectedPeers: [remotePeerID]
         )
-        let controller = makeController(transport: transport)
+        let controller = try makeController(transport: transport)
         let localPeerID = MCPeerID(displayName: "Local|local-device")
         let browser = MCNearbyServiceBrowser(
             peer: localPeerID,
@@ -1547,13 +1547,15 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
 
     private func makeController(
         transport: CapabilityRecordingTransport
-    ) -> MyRAMSyncController {
-        MyRAMSyncController(
+    ) throws -> MyRAMSyncController {
+        let controller = MyRAMSyncController(
             unsentBatchQueueFileURL: temporaryQueueFileURL(),
             pendingChangesFileURL: temporaryQueueFileURL(),
             startsNetworking: false,
             transport: transport
         )
+        try PinnedTextOutboundOwnerTestHost.attach(to: controller, retainedBy: self)
+        return controller
     }
 
     private func makeV1Batch(idSuffix: Int) -> SyncBatch {
@@ -1722,18 +1724,18 @@ private final class CapabilityRecordingTransport: MyRAMSyncTransporting {
                     from: message.payload
                 )
             )
-        case .bootstrapSnapshot:
+        case .bootstrapSnapshot, .protectedBootstrapSnapshot:
             sentBootstrapSnapshots.append(
                 try JSONDecoder().decode(SyncPeerBootstrapSnapshot.self, from: message.payload)
             )
-        case .bootstrapAcknowledgement:
+        case .bootstrapAcknowledgement, .protectedBootstrapAcknowledgement:
             sentBootstrapAcknowledgements.append(
                 try JSONDecoder().decode(
                     SyncPeerBootstrapAcknowledgement.self,
                     from: message.payload
                 )
             )
-        case .legacySyncEnvelope, .bootstrapCapability:
+        case .legacySyncEnvelope, .bootstrapCapability, .pinnedTextTransfer, .pinnedTextTransferAcknowledgement:
             break
         }
     }

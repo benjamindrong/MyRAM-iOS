@@ -1,3 +1,4 @@
+import AnchoredSequenceCore
 import Combine
 import MultipeerConnectivity
 import NearbySyncCore
@@ -1565,6 +1566,315 @@ final class MyRAMSyncControllerTests: XCTestCase {
         XCTAssertEqual(controller.pendingSyncStatus.totalOutboundItems, 0)
     }
 
+    func testMYR226IOSDispatchWithholdsCoupledOrdinaryWorkWithoutCapability() async throws {
+        let fixture = try makeMYR226DispatchFixture()
+        let transport = FakeMyRAMSyncTransport(connectedPeers: [Self.remotePeerID])
+        let controller = try makeController(unsentBatchQueueFileURL: temporaryQueueFileURL(), transport: transport)
+        let owner = fixture.owner
+        configureMYR226Dispatch(controller, fixture: fixture)
+        let original = fixture.note.content
+        let committed = try await owner.captureAndCommitTransfer(noteID: fixture.note.id, expectedBody: original,
+            request: .pinSelection(range: NSRange(location: 0, length: 5), expectedText: "same "),
+            operationIDReserver: fixture.reserver)
+        XCTAssertTrue(committed)
+        await controller.refreshPendingSyncStatus()
+        XCTAssertEqual(controller.pendingSyncStatus.totalOutboundItems, 1)
+        controller.recordBootstrapCapabilityForTesting(nil, forPeerDeviceID: "remote-device")
+        let pin = try XCTUnwrap(fixture.note.pinnedThoughts.first)
+        let other = Note(title: "Other", content: "other")
+        controller.recordLocalChange(entityType: .item, entityID: fixture.note.id.uuidString,
+            payload: try MyRAMSyncPayloadCoding.encode(MyRAMNoteSyncPayload(note: fixture.note)), updatedAt: .now)
+        controller.recordLocalChange(entityType: .marker, entityID: pin.id.uuidString,
+            payload: try MyRAMSyncPayloadCoding.encode(MyRAMPinnedThoughtSyncPayload(thought: pin)), updatedAt: .now)
+        controller.recordLocalChange(entityType: .item, entityID: other.id.uuidString,
+            payload: try MyRAMSyncPayloadCoding.encode(MyRAMNoteSyncPayload(note: other)), updatedAt: .now)
+        await waitUntil { controller.pendingSyncStatus.legacyChanges == 4 }
+        XCTAssertEqual(controller.pendingSyncStatus.legacyChanges, 4)
+        await controller.flushOrdinaryLegacyForTesting()
+        XCTAssertFalse(transport.sentLegacyEnvelopes.isEmpty)
+        XCTAssertEqual(Set(transport.sentLegacyEnvelopes.flatMap(\.changes).map(\.entityID)), [other.id.uuidString])
+        let blocked = makeBodyInsertBatch(idSuffix: 226501, noteID: fixture.note.id, base: fixture.note.content, inserted: "later")
+        let unrelated = makeBodyInsertBatch(idSuffix: 226502, noteID: other.id, base: other.content, inserted: "later")
+        try await controller.acceptLocalBatch(blocked)
+        try await controller.acceptLocalBatch(unrelated)
+        XCTAssertEqual(transport.sentBatchEnvelopes.map(\.batch), [unrelated])
+        XCTAssertEqual(Set(controller.unsentBatchQueueSnapshot().pendingBatches.map(\.id)), [blocked.id, unrelated.id])
+        XCTAssertTrue(transport.sentPinnedTextTransfers.isEmpty)
+        XCTAssertEqual(try owner.pendingCount(), 1)
+        XCTAssertEqual(fixture.note.content, "same 🌱")
+    }
+
+    func testMYR226IOSLegacyPredecessorDispatchUsesExactFrozenPinAndDoesNotStarve() async throws {
+        let fixture = try makeMYR226DispatchFixture()
+        XCTAssertTrue(try fixture.owner.mutate(noteID: fixture.note.id, .add("legacy predecessor")))
+        let predecessor = try XCTUnwrap(fixture.owner.prepareDispatch(noteID: fixture.note.id).first)
+        XCTAssertEqual(try fixture.owner.acknowledge([predecessor.id]), 1)
+        let pin = try XCTUnwrap(fixture.note.pinnedThoughts.first)
+        let expectedBody = fixture.note.content
+        let committed = try await fixture.owner.captureAndCommitTransfer(noteID: fixture.note.id,
+            expectedBody: expectedBody, request: .unpin(.init(pin)), operationIDReserver: fixture.reserver)
+        XCTAssertTrue(committed)
+        let transfer = try XCTUnwrap(fixture.owner.prepareTransferDelivery(noteID: fixture.note.id))
+        let projection = try MyRAMSyncPayloadCoding.decodePinnedThought(from: predecessor.payload)
+        let blocked = try (0..<100).map { index in
+            let id = UUID()
+            let payload = MyRAMPinnedThoughtSyncPayload(id: id, noteID: fixture.note.id, text: "unrepresented \(index)",
+                order: index, isCollapsed: false, createdAt: projection.createdAt, modifiedAt: projection.modifiedAt,
+                isDeleted: false, baseText: nil, formatting: nil)
+            return try MyRAMLegacySyncPayloadBuilder.change(entityType: .marker, entityID: id, operation: .upsert,
+                payload: MyRAMSyncPayloadCoding.encode(payload), updatedAt: payload.modifiedAt, originDeviceID: predecessor.originDeviceID)
+        }
+        let other = Note(title: "Independent", content: "unrelated")
+        let independent = try MyRAMLegacySyncPayloadBuilder.change(entityType: .item, entityID: other.id, operation: .upsert,
+            payload: MyRAMSyncPayloadCoding.encode(MyRAMNoteSyncPayload(note: other)), updatedAt: other.modifiedAt,
+            originDeviceID: predecessor.originDeviceID)
+        let queueURL = temporaryQueueFileURL()
+        let changes = blocked + [predecessor, independent]
+        XCTAssertTrue(FileBackedSyncQueuePersistence(fileURL: queueURL)
+            .saveSnapshot(.init(pendingChanges: changes)).didPersist)
+        let transport = FakeMyRAMSyncTransport(connectedPeers: [])
+        let controller = try makeController(pendingChangesFileURL: queueURL, transport: transport)
+        configureMYR226Dispatch(controller, fixture: fixture)
+        let peerID = UUID().uuidString
+        let peer = MCPeerID(displayName: "Remote|\(peerID)")
+        await connectMYR226DispatchPeer(controller, transport: transport, peer: peer, deviceID: peerID)
+        await controller.flushOrdinaryLegacyForTesting()
+        XCTAssertEqual(Set(transport.sentLegacyEnvelopes.flatMap(\.changes).map(\.id)), [predecessor.id, independent.id])
+        XCTAssertTrue(transport.sentPinnedTextTransfers.allSatisfy { $0 == transfer })
+        let retained = await controller.legacyQueueSnapshot()
+        XCTAssertEqual(retained.pendingChanges, changes)
+        XCTAssertEqual(try fixture.owner.pendingCount(), 1)
+        transport.connectedPeers = []
+        controller.handlePeerDisconnectForTesting(peerDeviceID: peerID)
+    }
+
+    func testMYR226IOSProtectedBootstrapRetiresOnlyExactCoveredLegacyHistory() async throws {
+        let fixture = try makeMYR226DispatchFixture()
+        let owner = fixture.owner
+        XCTAssertTrue(try owner.mutate(noteID: fixture.note.id, .add("legacy predecessor")))
+        let predecessor = try XCTUnwrap(owner.prepareDispatch(noteID: fixture.note.id).first)
+        XCTAssertEqual(try owner.acknowledge([predecessor.id]), 1)
+        let priorNote = try MyRAMLegacySyncPayloadBuilder.change(entityType: .item, entityID: fixture.note.id, operation: .upsert,
+            payload: MyRAMSyncPayloadCoding.encode(MyRAMNoteSyncPayload(note: fixture.note)), updatedAt: fixture.note.modifiedAt,
+            originDeviceID: predecessor.originDeviceID)
+        let pin = try XCTUnwrap(fixture.note.pinnedThoughts.first)
+        let committed = try await owner.captureAndCommitTransfer(noteID: fixture.note.id, expectedBody: fixture.note.content,
+            request: .unpin(.init(pin)), operationIDReserver: fixture.reserver)
+        XCTAssertTrue(committed)
+        let unrelated = Note(title: "Independent", content: "retained")
+        let other = try MyRAMLegacySyncPayloadBuilder.change(entityType: .item, entityID: unrelated.id, operation: .upsert,
+            payload: MyRAMSyncPayloadCoding.encode(MyRAMNoteSyncPayload(note: unrelated)), updatedAt: unrelated.modifiedAt,
+            originDeviceID: predecessor.originDeviceID)
+        let queueURL = temporaryQueueFileURL()
+        let persistence = FileBackedSyncQueuePersistence(fileURL: queueURL)
+        XCTAssertTrue(persistence.saveSnapshot(.init(pendingChanges: [priorNote, predecessor, other])).didPersist)
+        let transport = FakeMyRAMSyncTransport(connectedPeers: [])
+        let controller = try makeController(pendingChangesFileURL: queueURL, transport: transport)
+        configureMYR226Dispatch(controller, fixture: fixture)
+        let peerID = UUID().uuidString
+        let peer = MCPeerID(displayName: "Remote|\(peerID)")
+        await connectMYR226DispatchPeer(controller, transport: transport, peer: peer, deviceID: peerID)
+        let snapshot = try XCTUnwrap(transport.sentProtectedSnapshots.last)
+        XCTAssertEqual(snapshot.pendingTransferBaselineNoteIDs, [fixture.note.id])
+        let coverage: Set<UUID> = [fixture.note.id]
+        let malformed = SyncPeerBootstrapAcknowledgement(snapshotID: snapshot.id, coveredBatchIDs: [], coveredNoteIDs: coverage,
+            coveredFormattingNoteIDs: [], coveredLegacyNoteIDs: coverage)
+        await controller.handleBootstrapAcknowledgementForTesting(malformed, from: peer, protectedWire: true)
+        XCTAssertEqual(persistence.loadSnapshotResult().snapshot.pendingChanges, [priorNote, predecessor, other])
+        let partial = SyncPeerBootstrapAcknowledgement(snapshotID: snapshot.id, coveredBatchIDs: [], coveredNoteIDs: coverage,
+            coveredFormattingNoteIDs: coverage)
+        await controller.handleBootstrapAcknowledgementForTesting(partial, from: peer, protectedWire: true)
+        // Sequence coverage alone does not prove the peer holds the same pins:
+        // without its exact committed projection no marker history is retired.
+        XCTAssertEqual(persistence.loadSnapshotResult().snapshot.pendingChanges, [priorNote, predecessor, other])
+        let complete = SyncPeerBootstrapAcknowledgement(snapshotID: snapshot.id, coveredBatchIDs: [], coveredNoteIDs: coverage,
+            coveredFormattingNoteIDs: coverage, coveredLegacyNoteIDs: coverage)
+        await controller.handleBootstrapAcknowledgementForTesting(complete, from: peer, protectedWire: true)
+        XCTAssertEqual(persistence.loadSnapshotResult().snapshot.pendingChanges, [other])
+        XCTAssertEqual(try owner.pendingCount(), 1)
+        XCTAssertTrue(transport.sentLegacyEnvelopes.flatMap(\.changes).contains(other))
+        transport.connectedPeers = []
+        controller.handlePeerDisconnectForTesting(peerDeviceID: peerID)
+    }
+
+    func testMYR226IOSWholeAckRetiresExactPredecessorAndFencesUnprovenMarker() async throws {
+        let fixture = try makeMYR226DispatchFixture()
+        let owner = fixture.owner
+        XCTAssertTrue(try owner.mutate(noteID: fixture.note.id, .add("legacy predecessor")))
+        let predecessor = try XCTUnwrap(owner.prepareDispatch(noteID: fixture.note.id).first)
+        XCTAssertEqual(try owner.acknowledge([predecessor.id]), 1)
+        let pin = try XCTUnwrap(fixture.note.pinnedThoughts.first)
+        let committed = try await owner.captureAndCommitTransfer(noteID: fixture.note.id, expectedBody: fixture.note.content,
+            request: .unpin(.init(pin)), operationIDReserver: fixture.reserver)
+        XCTAssertTrue(committed)
+        let removed = try MyRAMSyncPayloadCoding.decodePinnedThought(from: predecessor.payload)
+        let id = UUID()
+        let unknownPayload = MyRAMPinnedThoughtSyncPayload(id: id, noteID: fixture.note.id, text: "unproven", order: 0,
+            isCollapsed: false, createdAt: removed.createdAt, modifiedAt: removed.modifiedAt, isDeleted: false, baseText: nil, formatting: nil)
+        let unknown = try MyRAMLegacySyncPayloadBuilder.change(entityType: .marker, entityID: id, operation: .upsert,
+            payload: MyRAMSyncPayloadCoding.encode(unknownPayload), updatedAt: unknownPayload.modifiedAt, originDeviceID: predecessor.originDeviceID)
+        let independent = Note(title: "Independent", content: "retained")
+        let other = try MyRAMLegacySyncPayloadBuilder.change(entityType: .item, entityID: independent.id, operation: .upsert,
+            payload: MyRAMSyncPayloadCoding.encode(MyRAMNoteSyncPayload(note: independent)), updatedAt: independent.modifiedAt,
+            originDeviceID: predecessor.originDeviceID)
+        let queueURL = temporaryQueueFileURL()
+        let persistence = FileBackedSyncQueuePersistence(fileURL: queueURL)
+        XCTAssertTrue(persistence.saveSnapshot(.init(pendingChanges: [predecessor, unknown, other])).didPersist)
+        let transport = FakeMyRAMSyncTransport(connectedPeers: [])
+        let controller = try makeController(pendingChangesFileURL: queueURL, transport: transport)
+        configureMYR226Dispatch(controller, fixture: fixture)
+        let peerID = UUID().uuidString
+        let peer = MCPeerID(displayName: "Remote|\(peerID)")
+        await connectMYR226DispatchPeer(controller, transport: transport, peer: peer, deviceID: peerID)
+        let delivery = try XCTUnwrap(transport.sentPinnedTextTransfers.first)
+        // Lost bootstrap ACK: the authenticated whole group proves only the
+        // exact predecessor of its own marker, not arbitrary absent pins.
+        await controller.receivePinnedTextTransferAcknowledgementForTesting(.init(delivery: delivery), from: peer)
+        XCTAssertEqual(try owner.pendingCount(), 0)
+        XCTAssertEqual(persistence.loadSnapshotResult().snapshot.pendingChanges, [unknown, other])
+        let current = try XCTUnwrap(transport.sentProtectedSnapshots.last)
+        XCTAssertEqual(current.pendingTransferBaselineNoteIDs, [])
+        let coverage: Set<UUID> = [fixture.note.id]
+        await controller.handleBootstrapAcknowledgementForTesting(.init(snapshotID: current.id, coveredBatchIDs: [],
+            coveredNoteIDs: coverage, coveredFormattingNoteIDs: coverage, coveredLegacyNoteIDs: coverage), from: peer, protectedWire: true)
+        await controller.flushOrdinaryLegacyForTesting()
+        XCTAssertFalse(transport.sentLegacyEnvelopes.flatMap(\.changes).contains(unknown))
+        XCTAssertTrue(transport.sentLegacyEnvelopes.flatMap(\.changes).contains(other))
+        XCTAssertEqual(persistence.loadSnapshotResult().snapshot.pendingChanges, [unknown, other])
+        transport.connectedPeers = []
+        controller.handlePeerDisconnectForTesting(peerDeviceID: peerID)
+    }
+
+    func testMYR226IOSDispatchRefreshesBootstrapWhenFirstTransferIsCommitted() async throws {
+        let fixture = try makeMYR226DispatchFixture()
+        let transport = FakeMyRAMSyncTransport(connectedPeers: [])
+        let controller = try makeController(transport: transport)
+        configureMYR226Dispatch(controller, fixture: fixture)
+        let peerID = UUID().uuidString
+        let peer = MCPeerID(displayName: "Remote|\(peerID)")
+        await connectMYR226DispatchPeer(controller, transport: transport, peer: peer, deviceID: peerID)
+        let before = try XCTUnwrap(transport.sentProtectedSnapshots.last)
+        XCTAssertTrue(before.protectedNoteIDs.isEmpty)
+        XCTAssertTrue(transport.sentPinnedTextTransfers.isEmpty)
+        let original = fixture.note.content
+        let committed = try await fixture.owner.captureAndCommitTransfer(noteID: fixture.note.id, expectedBody: original,
+            request: .pinSelection(range: NSRange(location: 5, length: 5), expectedText: "same "),
+            operationIDReserver: fixture.reserver)
+        XCTAssertTrue(committed)
+        await controller.flushPinnedTextTransfersForTesting()
+        let after = try XCTUnwrap(transport.sentProtectedSnapshots.last)
+        XCTAssertNotEqual(after.id, before.id)
+        XCTAssertEqual(after.pendingTransferBaselineNoteIDs, [fixture.note.id])
+        let baseline = try XCTUnwrap(after.notes.first { $0.id == fixture.note.id })
+        XCTAssertEqual(baseline.body, original)
+        XCTAssertEqual(baseline.pinnedText?.count, 0)
+        let delivery = try XCTUnwrap(transport.sentPinnedTextTransfers.last)
+        XCTAssertEqual(delivery, try fixture.owner.prepareTransferDelivery(noteID: fixture.note.id))
+        XCTAssertTrue(transport.sentLegacyEnvelopes.isEmpty)
+        XCTAssertTrue(transport.sentBatchEnvelopes.isEmpty)
+        XCTAssertEqual(try fixture.owner.pendingCount(), 1)
+        transport.connectedPeers = []
+        controller.handlePeerDisconnectForTesting(peerDeviceID: peerID)
+    }
+
+    func testMYR226IOSDispatchRetriesExactGroupAndAcceptsOnlyCurrentPeerWholeAck() async throws {
+        let fixture = try makeMYR226DispatchFixture()
+        let transport = FakeMyRAMSyncTransport(connectedPeers: [])
+        let controller = try makeController(transport: transport)
+        configureMYR226Dispatch(controller, fixture: fixture)
+        let committed = try await fixture.owner.captureAndCommitTransfer(noteID: fixture.note.id, expectedBody: fixture.note.content,
+            request: .pinSelection(range: NSRange(location: 0, length: 5), expectedText: "same "),
+            operationIDReserver: fixture.reserver)
+        XCTAssertTrue(committed)
+        let peerID = UUID().uuidString
+        let peer = MCPeerID(displayName: "Remote|\(peerID)")
+        // The explicit current-session announcement authorizes dispatch.
+        await connectMYR226DispatchPeer(controller, transport: transport, peer: peer, deviceID: peerID)
+        let first = try XCTUnwrap(transport.sentPinnedTextTransfers.first)
+        XCTAssertEqual(try fixture.owner.prepareTransferDelivery(noteID: fixture.note.id), first)
+        let ack = SyncConvergencePinnedTextTransferAcknowledgement(delivery: first)
+        let wrongPeer = MCPeerID(displayName: "Other|\(UUID().uuidString)")
+        await controller.receivePinnedTextTransferAcknowledgementForTesting(ack, from: wrongPeer)
+        var json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(ack)) as? [String: Any])
+        json["identityDigest"] = String(repeating: "0", count: 64)
+        let mismatched = try JSONDecoder().decode(SyncConvergencePinnedTextTransferAcknowledgement.self,
+            from: JSONSerialization.data(withJSONObject: json))
+        await controller.receivePinnedTextTransferAcknowledgementForTesting(mismatched, from: peer)
+        await controller.handleBatchAcknowledgementForTesting(.init(batchID: first.bodyBatchID), from: peer)
+        XCTAssertEqual(try fixture.owner.pendingCount(), 1)
+        transport.connectedPeers = []
+        controller.handlePeerDisconnectForTesting(peerDeviceID: peerID)
+        let countBeforeRestart = transport.sentPinnedTextTransfers.count
+        let context = ModelContext(fixture.container)
+        context.autosaveEnabled = false
+        let restarted = MacLegacyOutboundOwner(context: context, conflictStore: fixture.conflicts,
+            deviceID: controller.currentDeviceID)
+        controller.pinnedTextOutboundOwner = restarted
+        controller.buildProtectedBootstrapSnapshot = { try restarted.buildProtectedBootstrapSnapshot() }
+        transport.connectedPeers = [peer]
+        // No current-session capability or outstanding reservation exists yet.
+        await controller.receivePinnedTextTransferAcknowledgementForTesting(ack, from: peer)
+        await controller.flushPinnedTextTransfersForTesting()
+        XCTAssertEqual(transport.sentPinnedTextTransfers.count, countBeforeRestart)
+        XCTAssertEqual(try restarted.pendingCount(), 1)
+        await connectMYR226DispatchPeer(controller, transport: transport, peer: peer, deviceID: peerID)
+        XCTAssertGreaterThan(transport.sentPinnedTextTransfers.count, countBeforeRestart)
+        XCTAssertTrue(transport.sentPinnedTextTransfers.allSatisfy { $0 == first })
+        await controller.receivePinnedTextTransferAcknowledgementForTesting(ack, from: peer)
+        XCTAssertEqual(try restarted.pendingCount(), 0)
+        XCTAssertEqual(controller.pendingSyncStatus.totalOutboundItems, 0)
+        XCTAssertEqual(try restarted.protectedTransferNoteIDs(), [fixture.note.id])
+        XCTAssertEqual(transport.sentProtectedSnapshots.last?.pendingTransferBaselineNoteIDs, [])
+        XCTAssertTrue(transport.sentLegacyEnvelopes.isEmpty)
+        XCTAssertTrue(transport.sentBatchEnvelopes.isEmpty)
+        transport.connectedPeers = []
+        controller.handlePeerDisconnectForTesting(peerDeviceID: peerID)
+    }
+
+    private struct MYR226DispatchFixture {
+        let container: ModelContainer
+        let note: Note
+        let owner: MacLegacyOutboundOwner
+        let conflicts: SyncConflictStore
+        let reserver: MYR226IOSDispatchReserver
+    }
+
+    private func makeMYR226DispatchFixture() throws -> MYR226DispatchFixture {
+        let container = try makeContainer()
+        let context = container.mainContext
+        context.autosaveEnabled = false
+        let note = Note(title: "Atomic transfer", content: "same same 🌱")
+        let prepared = try NoteSequenceStateBootstrapPersistence.prepareInitialState(noteID: note.id, body: note.content)
+        try NoteSequenceStateFullBodyIntegration.insertNewNote(note, preparedState: prepared, in: context)
+        try context.save()
+        let conflicts = SyncConflictStore(fileURL: temporaryQueueFileURL())
+        let owner = MacLegacyOutboundOwner(context: context, conflictStore: conflicts,
+            deviceID: MyRAMDeviceIdentity.currentDeviceID())
+        return .init(container: container, note: note, owner: owner, conflicts: conflicts,
+                     reserver: MYR226IOSDispatchReserver())
+    }
+
+    private func configureMYR226Dispatch(_ controller: MyRAMSyncController, fixture: MYR226DispatchFixture) {
+        controller.pinnedTextOutboundOwner = fixture.owner
+        controller.pinnedTextOutboundReady = { true }
+        controller.onPinnedTextTransferReceived = { _, _ in nil }
+        controller.buildProtectedBootstrapSnapshot = { try fixture.owner.buildProtectedBootstrapSnapshot() }
+        controller.buildBootstrapSnapshot = { try SyncPeerBootstrapSnapshotPersistence.build(from: fixture.container.mainContext) }
+        controller.applyBootstrapSnapshot = { _ in
+            XCTFail("Unexpected inbound bootstrap in outbound-only test")
+            return .init(coveredBatchIDs: [], insertedNoteIDs: [], presentationRefreshRequired: false)
+        }
+        controller.setBootstrapRetryDelayNanosecondsForTesting([60_000_000_000])
+    }
+
+    private func connectMYR226DispatchPeer(_ controller: MyRAMSyncController, transport: FakeMyRAMSyncTransport,
+                                          peer: MCPeerID, deviceID: String) async {
+        transport.connectedPeers = [peer]
+        controller.recordPinnedTextTransferPeerDiscoveryForTesting(deviceID: deviceID)
+        await controller.handleBootstrapCapabilityAnnouncementForTesting(from: peer,
+            announcement: .init(pinnedTextTransferSchemaVersion: SyncPinnedTextTransferTransportCapability.schemaVersion), currentSession: true)
+    }
+
     // MARK: - Helpers
 
     private static let remotePeerID = MCPeerID(displayName: "Remote|remote-device")
@@ -1574,12 +1884,14 @@ final class MyRAMSyncControllerTests: XCTestCase {
         pendingChangesFileURL: URL? = nil,
         transport: FakeMyRAMSyncTransport
     ) throws -> MyRAMSyncController {
-        MyRAMSyncController(
+        let controller = MyRAMSyncController(
             unsentBatchQueueFileURL: unsentBatchQueueFileURL,
             pendingChangesFileURL: pendingChangesFileURL ?? temporaryQueueFileURL(),
             startsNetworking: false,
             transport: transport
         )
+        try PinnedTextOutboundOwnerTestHost.attach(to: controller, retainedBy: self)
+        return controller
     }
 
     private func assertInvalidOuterBatchSchemaRejected(
@@ -1794,6 +2106,8 @@ private final class FakeMyRAMSyncTransport: MyRAMSyncTransporting {
     private(set) var sentLegacyEnvelopes: [SyncEnvelope] = []
     private(set) var sentBatchEnvelopes: [SyncBatchEnvelope] = []
     private(set) var sentBatchAcknowledgements: [SyncBatchAcknowledgement] = []
+    private(set) var sentPinnedTextTransfers: [SyncConvergencePinnedTextTransferDelivery] = []
+    private(set) var sentProtectedSnapshots: [SyncPeerBootstrapSnapshot] = []
     private(set) var invitedPeerIDs: [MCPeerID] = []
     private(set) var activeLegacySendCount = 0
     private(set) var maximumConcurrentLegacySends = 0
@@ -1846,7 +2160,11 @@ private final class FakeMyRAMSyncTransport: MyRAMSyncTransporting {
             )
         case .batchAcknowledgement:
             sentBatchAcknowledgements.append(try JSONDecoder().decode(SyncBatchAcknowledgement.self, from: message.payload))
-        case .bootstrapCapability, .bootstrapSnapshot, .bootstrapAcknowledgement:
+        case .pinnedTextTransfer:
+            sentPinnedTextTransfers.append(try MultipeerSyncMessageCoding.decodePinnedTextTransferPayload(message.payload))
+        case .protectedBootstrapSnapshot:
+            sentProtectedSnapshots.append(try MultipeerSyncMessageCoding.decodeProtectedBootstrapSnapshot(message.payload))
+        case .bootstrapCapability, .bootstrapSnapshot, .bootstrapAcknowledgement, .protectedBootstrapAcknowledgement, .pinnedTextTransferAcknowledgement:
             break
         }
     }
@@ -1858,5 +2176,15 @@ private final class FakeMyRAMSyncTransport: MyRAMSyncTransporting {
 
     func removeAllSentLegacyEnvelopes() {
         sentLegacyEnvelopes.removeAll()
+    }
+}
+
+private actor MYR226IOSDispatchReserver: SyncOperationIDReserving {
+    private let deviceID = UUID()
+    private var counter: UInt64 = 0
+
+    func reserveOperationID() async throws -> SyncOperationID {
+        counter += 1
+        return SyncOperationID(deviceID: deviceID, localCounter: counter)
     }
 }

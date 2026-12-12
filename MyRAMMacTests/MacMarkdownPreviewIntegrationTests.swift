@@ -1,5 +1,7 @@
 import AppKit
+import AnchoredSequenceCore
 import Foundation
+import SwiftData
 import SwiftUI
 import XCTest
 @testable import MyRAMMac
@@ -127,6 +129,465 @@ private struct MacMarkdownPreviewHostedEditor: View {
 
 @MainActor
 final class MacMarkdownPreviewIntegrationTests: XCTestCase {
+
+    func testPinnedTextSelectionCopiesUnicodeMultilineWithoutEditing() throws {
+        let controller = MacFormattingController()
+        let view = NSTextView()
+        let noteID = UUID()
+        let text = "Before 🌱\nsecond line after"
+        view.string = text
+        let range = (text as NSString).range(of: "🌱\nsecond line")
+        view.setSelectedRange(range)
+        controller.bind(textView: view, noteID: noteID, enabled: true)
+        XCTAssertTrue(controller.hasPinnableSelection)
+        XCTAssertEqual(controller.selectedTextForPin(noteID: noteID), "🌱\nsecond line")
+        XCTAssertEqual(view.string, text)
+        XCTAssertEqual(view.selectedRange(), range)
+        XCTAssertNil(controller.selectedTextForPin(noteID: UUID()))
+        controller.bind(textView: view, noteID: noteID, enabled: false)
+        XCTAssertFalse(controller.hasPinnableSelection)
+        XCTAssertNil(controller.selectedTextForPin(noteID: noteID))
+        XCTAssertEqual(view.selectedRange(), range)
+        XCTAssertEqual(view.string, text)
+    }
+
+    func testPinnedTextViewBindingDefersPublicationAndRevalidatesOwnership() async throws {
+        let controller = MacFormattingController()
+        let view = NSTextView()
+        let firstID = UUID()
+        view.string = "Before 🌱 after"
+        view.setSelectedRange((view.string as NSString).range(of: "🌱"))
+        controller.bind(textView: view, noteID: firstID, enabled: true,
+                        deferSelectionPublication: true)
+        // No observed state publication may occur in the representable update.
+        XCTAssertFalse(controller.selection.enabled)
+        XCTAssertFalse(controller.hasPinnableSelection)
+        XCTAssertEqual(controller.selectedTextForPin(noteID: firstID), "🌱")
+        func nextMainQueueTurn() async {
+            await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        await nextMainQueueTurn()
+        XCTAssertTrue(controller.selection.enabled)
+        XCTAssertTrue(controller.hasPinnableSelection)
+
+        let second = NSTextView()
+        let secondID = UUID()
+        second.string = "No selection"
+        second.setSelectedRange(NSRange(location: 0, length: 0))
+        controller.bind(textView: view, noteID: firstID, enabled: false,
+                        deferSelectionPublication: true)
+        controller.bind(textView: second, noteID: secondID, enabled: true,
+                        deferSelectionPublication: true)
+        XCTAssertNil(controller.selectedTextForPin(noteID: firstID))
+        XCTAssertNil(controller.selectedTextForPin(noteID: secondID))
+        await nextMainQueueTurn()
+        XCTAssertTrue(controller.selection.enabled)
+        XCTAssertFalse(controller.hasPinnableSelection)
+        XCTAssertTrue(controller.textView === second)
+        XCTAssertEqual(view.string, "Before 🌱 after")
+    }
+
+    func testMyRAMAboutUsesBundleVersionAndVerificationRevision() throws {
+        let revision = String(repeating: "a", count: 40)
+        let info: [String: Any] = ["CFBundleShortVersionString": "2.3.4", "CFBundleVersion": "567",
+                                    "MyRAMVerificationCandidateSHA": revision]
+        let options = MyRAMMacAboutInformation.options(info: info)
+        XCTAssertEqual(options[.applicationName] as? String, "MyRAM")
+        XCTAssertEqual(options[.applicationVersion] as? String, "2.3.4")
+        XCTAssertEqual(options[.version] as? String, "567")
+        let credits = try XCTUnwrap(options[.credits] as? NSAttributedString).string
+        XCTAssertTrue(credits.contains("North Signal Studio"))
+        XCTAssertTrue(credits.contains(revision))
+        let production = MyRAMMacAboutInformation.options(info: ["CFBundleShortVersionString": "2.3.4"])
+        XCTAssertNil(production[.version])
+        XCTAssertFalse(try XCTUnwrap(production[.credits] as? NSAttributedString).string.contains("Verification build"))
+    }
+
+    func testPinnedTextIndividualDisclosureAndGlobalReset() {
+        let first = UUID(), second = UUID()
+        var state = MacPinnedTextRowDisclosure()
+        XCTAssertFalse(state.isExpanded(first, allExpanded: false))
+        XCTAssertFalse(state.isExpanded(second, allExpanded: false))
+        state.toggle(first)
+        XCTAssertTrue(state.isExpanded(first, allExpanded: false))
+        XCTAssertFalse(state.isExpanded(second, allExpanded: false))
+        state.reset()
+        XCTAssertTrue(state.isExpanded(first, allExpanded: true))
+        XCTAssertTrue(state.isExpanded(second, allExpanded: true))
+        state.toggle(first)
+        XCTAssertFalse(state.isExpanded(first, allExpanded: true))
+        XCTAssertTrue(state.isExpanded(second, allExpanded: true))
+        state.reset()
+        XCTAssertFalse(state.isExpanded(first, allExpanded: false))
+        XCTAssertFalse(state.isExpanded(second, allExpanded: false))
+        state.toggle(second)
+        state.toggle(second)
+        XCTAssertFalse(state.isExpanded(second, allExpanded: false))
+    }
+
+    func testPinnedTextNeutralPaletteAndOriginalMenuSymbol() throws {
+        let dark = MacPinnedTextPalette(darkAppearance: true)
+        let light = MacPinnedTextPalette(darkAppearance: false)
+        func brightness(_ color: NSColor) throws -> CGFloat {
+            let rgb = try XCTUnwrap(color.usingColorSpace(.sRGB))
+            return 0.2126 * rgb.redComponent + 0.7152 * rgb.greenComponent + 0.0722 * rgb.blueComponent
+        }
+        XCTAssertGreaterThan(try brightness(dark.highlight), 0.8)
+        XCTAssertLessThan(try brightness(dark.ink), 0.2)
+        XCTAssertLessThan(try brightness(light.highlight), 0.3)
+        XCTAssertGreaterThan(try brightness(light.ink), 0.9)
+        XCTAssertFalse(try XCTUnwrap(dark.menuIcon()).isTemplate)
+        XCTAssertFalse(try XCTUnwrap(light.menuIcon()).isTemplate)
+    }
+
+    func testMyRAMAboutActionOpensNativePanel() throws {
+        let existing = Set(NSApplication.shared.windows.filter(\.isVisible).map(ObjectIdentifier.init))
+        MyRAMMacAboutInformation.show()
+        drainMainRunLoop()
+        let opened = NSApplication.shared.windows.filter { $0.isVisible && !existing.contains(ObjectIdentifier($0)) }
+        defer { opened.forEach { $0.orderOut(nil) } }
+        XCTAssertEqual(opened.count, 1, "About action must open exactly one native window")
+        let panel = try XCTUnwrap(opened.first)
+        MyRAMMacAboutInformation.show()
+        drainMainRunLoop()
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertEqual(NSApplication.shared.windows.filter { $0.isVisible && !existing.contains(ObjectIdentifier($0)) }.count, 1)
+    }
+
+    func testPinnedTextUsesAvailableWidthAndStillTruncatesWhenCollapsed() throws {
+        let schema = Schema(MyRAMModelRegistry.models)
+        let configuration = ModelConfiguration("MYR226-responsive-row", schema: schema, isStoredInMemoryOnly: true)
+        let container = try ModelContainer(for: schema, configurations: configuration)
+        let context = container.mainContext
+        context.autosaveEnabled = false
+        let note = Note(title: "Responsive fixture", content: "Unchanged body")
+        context.insert(note)
+        let pin = PinnedThought(text: "A long pinned sentence uses all the space available when the window is wide.", order: 0)
+        context.insert(pin)
+        pin.note = note
+        if !note.pinnedThoughts.contains(where: { $0.id == pin.id }) { note.pinnedThoughts.append(pin) }
+        try context.save()
+        defer { withExtendedLifetime(container) {} }
+
+        func fittingHeight(width: CGFloat, expanded: Bool) -> CGFloat {
+            autoreleasepool {
+                let section = MacPinnedTextSection(
+                    note: note, enabled: true, hasSelection: false,
+                    mutate: { _, _ in XCTFail("Resizing must not mutate pins") },
+                    pinSelection: {}, hasConflict: { _ in false },
+                    isBusy: .constant(false), errorMessage: .constant(nil),
+                    draft: .constant(nil), expanded: .constant(expanded))
+                let host = NSHostingView(rootView: AnyView(section
+                    .frame(width: width).fixedSize(horizontal: false, vertical: true)))
+                defer { host.rootView = AnyView(EmptyView()); drainMainRunLoop() }
+                let size = host.fittingSize
+                host.frame = NSRect(origin: .zero, size: size)
+                host.layoutSubtreeIfNeeded()
+                return host.fittingSize.height
+            }
+        }
+
+        let narrowCollapsed = fittingHeight(width: 320, expanded: false)
+        let narrowExpanded = fittingHeight(width: 320, expanded: true)
+        let wideCollapsed = fittingHeight(width: 720, expanded: false)
+        let wideExpanded = fittingHeight(width: 720, expanded: true)
+        XCTAssertGreaterThan(narrowExpanded, narrowCollapsed)
+        XCTAssertEqual(wideExpanded, wideCollapsed, accuracy: 1)
+        XCTAssertEqual(note.content, "Unchanged body")
+        XCTAssertFalse(context.hasChanges)
+    }
+
+    func testPinnedTextDisclosureKeepsEveryRowAndExpandsAllLines() throws {
+        let schema = Schema(MyRAMModelRegistry.models)
+        let configuration = ModelConfiguration("MYR226-disclosure", schema: schema, isStoredInMemoryOnly: true)
+        let container = try ModelContainer(for: schema, configurations: configuration)
+        let context = container.mainContext
+        context.autosaveEnabled = false
+        let note = Note(title: "Disclosure fixture", content: "Unchanged body")
+        context.insert(note)
+        defer { withExtendedLifetime(container) {} }
+
+        func addPin(_ text: String, order: Int, collapsed: Bool) throws {
+            let pin = PinnedThought(text: text, order: order)
+            context.insert(pin)
+            pin.note = note
+            if !note.pinnedThoughts.contains(where: { $0.id == pin.id }) {
+                note.pinnedThoughts.append(pin)
+            }
+            pin.isCollapsed = collapsed
+            try context.save()
+        }
+
+        func height(expanded: Bool) -> CGFloat {
+            autoreleasepool {
+                let section = MacPinnedTextSection(
+                    note: note, enabled: true, hasSelection: false,
+                    mutate: { _, _ in XCTFail("Disclosure must not mutate persisted pins") },
+                    pinSelection: {}, hasConflict: { _ in false },
+                    isBusy: .constant(false), errorMessage: .constant(nil),
+                    draft: .constant(nil), expanded: .constant(expanded))
+                let host = NSHostingView(rootView: AnyView(section
+                    .frame(width: 600).fixedSize(horizontal: false, vertical: true)))
+                defer { host.rootView = AnyView(EmptyView()); drainMainRunLoop() }
+                let fitting = host.fittingSize
+                host.frame = NSRect(origin: .zero, size: fitting)
+                host.layoutSubtreeIfNeeded()
+                return host.fittingSize.height
+            }
+        }
+
+        let empty = height(expanded: false)
+        try addPin("First\nSecond", order: 0, collapsed: false)
+        let one = height(expanded: false)
+        let fullOne = height(expanded: true)
+        try addPin("Fourth\nFifth", order: 1, collapsed: true)
+        let two = height(expanded: false)
+        let full = height(expanded: true)
+        XCTAssertGreaterThan(one, empty, "A collapsed section must still show the first pin")
+        XCTAssertGreaterThan(fullOne, one, "The first pin must expose all its lines")
+        XCTAssertGreaterThan(two, one, "A collapsed section must show every pin")
+        XCTAssertGreaterThan(full, two, "One expansion must expose additional lines across all pins")
+        XCTAssertGreaterThan(full - two, fullOne - one, "The second pin must also expand")
+        XCTAssertEqual(height(expanded: false), two)
+        XCTAssertEqual(note.content, "Unchanged body")
+        XCTAssertEqual(note.pinnedThoughts.sorted { $0.order < $1.order }.map(\.isCollapsed), [false, true])
+        XCTAssertFalse(context.hasChanges)
+    }
+
+    func testPinnedTextNativeContextMenuUsesLiveSelection() throws {
+        let noteID = UUID()
+        let source = "Before 🌱\nsecond line after"
+        let editor = NSTextView()
+        editor.string = source
+        let formatting = MacFormattingController()
+        let coordinator = MacTextViewRepresentable.Coordinator(
+            attributedText: .constant(NSAttributedString(string: source)),
+            syncBridge: MacEditorSyncBridge(), formattingController: formatting, onTextChanged: {})
+        coordinator.textView = editor
+        coordinator.pinNoteID = noteID
+        var copied: [String] = []
+        coordinator.onPinSelection = {
+            if let selected = formatting.selectedTextForPin(noteID: noteID) { copied.append(selected) }
+        }
+        let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: .zero,
+            modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil,
+            eventNumber: 0, clickCount: 1, pressure: 1))
+        func menu() throws -> NSMenu {
+            let original = NSMenu()
+            original.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "")
+            return try XCTUnwrap(coordinator.textView(editor, menu: original, for: event, at: 0))
+        }
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        formatting.bind(textView: editor, noteID: noteID, enabled: true)
+        XCTAssertNil(try menu().item(withTitle: "Pin Selection"))
+        let range = (source as NSString).range(of: "🌱\nsecond line")
+        editor.setSelectedRange(range)
+        formatting.refreshSelection()
+        let selectedMenu = try menu()
+        XCTAssertNotNil(selectedMenu.item(withTitle: "Copy"))
+        let item = try XCTUnwrap(selectedMenu.item(withTitle: "Pin Selection"))
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item))
+        XCTAssertEqual(copied, ["🌱\nsecond line"])
+        XCTAssertEqual(editor.string, source)
+        XCTAssertEqual(editor.selectedRange(), range)
+        editor.setSelectedRange(NSRange(location: 0, length: 0))
+        _ = NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item)
+        XCTAssertEqual(copied.count, 1)
+        editor.setSelectedRange(range)
+        formatting.bind(textView: editor, noteID: noteID, enabled: false)
+        XCTAssertNil(try menu().item(withTitle: "Pin Selection"))
+        formatting.bind(textView: editor, noteID: noteID, enabled: true)
+        coordinator.onPinSelection = nil
+        XCTAssertNil(try menu().item(withTitle: "Pin Selection"))
+    }
+
+    private struct PinnedTextHostedEditor: View {
+        @ObservedObject var state: MacMarkdownPreviewHostState
+        @ObservedObject var controller: MacSyncBatchController
+        // The hosted view owns the container as long as any SwiftData model is rendered.
+        let modelContainer: ModelContainer
+        let note: Note?
+        var onPinCommitted: (() -> Void)? = nil
+
+        var body: some View {
+            if let note {
+                MacNoteEditorView(note: note, title: .constant(note.title),
+                    attributedText: $state.attributedText, markdownEditorMode: state.modeBinding,
+                    syncBridge: state.syncBridge, formattingController: state.formattingController,
+                    loadError: nil, saveError: nil, onTextChanged: { state.recorder.recordTextChanged() },
+                    resignFocusToggleToken: state.resignFocusToggleToken, noteViewZoom: state.zoom,
+                    markdownPreviewBuilder: state.previewBuilder,
+                    pinnedTextEnabled: controller.applicationSyncEnabled,
+                    mutatePinnedText: { id, mutation in _ = try controller.mutatePinnedText(noteID: id, mutation) },
+                    pinSelection: { id in
+                        guard let view = state.syncBridge.textView,
+                              let selected = state.formattingController.selectedTextForPin(noteID: id) else {
+                            throw CancellationError()
+                        }
+                        let range = view.selectedRange()
+                        let body = view.string
+                        return {
+                            _ = try await controller.commitPinnedTextTransfer(noteID: id, expectedBody: body,
+                                request: .pinSelection(range: range, expectedText: selected),
+                                operationIDReserver: HostedTransferReserver(),
+                                validateEditor: { state.syncBridge.textView === view && view.string == body && view.selectedRange() == range },
+                                didCommit: { committed in
+                                    let rendered = MacNotePersistenceAdapter(context: modelContainer.mainContext)
+                                        .attributedContent(for: committed)
+                                    let display = MacStructuralFormattingAdapter.applyingDefaultBodyFontIfMissing(
+                                        MacEditorTextColorPolicy.normalizedForDisplay(rendered))
+                                    state.syncBridge.publishCommittedTransfer(display, caret: range.location)
+                                })
+                            onPinCommitted?()
+                        }
+                    }, pinHasConflict: { _ in false })
+                    .modelContainer(modelContainer)
+                    .frame(width: 700, height: 600)
+            }
+        }
+    }
+
+    private actor HostedTransferReserver: SyncOperationIDReserving {
+        let id = UUID()
+        var counter: UInt64 = 0
+        func reserveOperationID() async throws -> SyncOperationID {
+            counter += 1
+            return .init(deviceID: id, localCounter: counter)
+        }
+    }
+
+    func testPinnedTextHostedEditorMovesSelectionAndPreservesNativeIdentityAcrossMarkerChanges() throws {
+        let schema = Schema(MyRAMModelRegistry.models)
+        let configuration = ModelConfiguration("MYR226-hosted", schema: schema, isStoredInMemoryOnly: true)
+        let container = try ModelContainer(for: schema, configurations: configuration)
+        let context = container.mainContext
+        context.autosaveEnabled = false
+        let text = "Before 🌱\nsecond line after"
+        let note = Note(title: "Original title", content: text)
+        let prepared = try NoteSequenceStateBootstrapPersistence.prepareInitialState(noteID: note.id, body: text)
+        try NoteSequenceStateFullBodyIntegration.insertNewNote(note, preparedState: prepared, in: context)
+        try context.save()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SyncConflictStore(fileURL: directory.appendingPathComponent("conflicts.json"), fileIO: .live)
+        let controller = MacSyncBatchController(context: context, conflictStore: store,
+            unsentBatchQueueFileURL: nil, startsNetworking: false, exclusivePeerCaptureMode: false,
+            connectedPeersProvider: { [] })
+        defer { controller.stopNetworking() }
+        let state = MacMarkdownPreviewHostState(text: text)
+        let menuPinCommitted = expectation(description: "Native context menu committed pin")
+        let hosting = NSHostingView(rootView: PinnedTextHostedEditor(
+            state: state, controller: controller, modelContainer: container, note: note,
+            onPinCommitted: { menuPinCommitted.fulfill() }))
+        // Match the existing native editor test harness: retain an ordinary NSView
+        // container and give the hosting view an explicit, nonzero layout frame.
+        let nativeContainer = NSView(frame: NSRect(x: 0, y: 0, width: 700, height: 600))
+        hosting.frame = nativeContainer.bounds
+        hosting.autoresizingMask = [.width, .height]
+        nativeContainer.addSubview(hosting)
+        let window = NSWindow(contentRect: nativeContainer.bounds,
+            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.contentView = nativeContainer
+        window.makeKeyAndOrderFront(nil)
+        defer {
+            // Remove the model-bearing SwiftUI root before releasing its store.
+            // orderOut alone leaves the native hosting hierarchy alive.
+            withExtendedLifetime(container) {
+                hosting.rootView = PinnedTextHostedEditor(
+                    state: state, controller: controller, modelContainer: container, note: nil)
+                hosting.layoutSubtreeIfNeeded()
+                drainMainRunLoop()
+                window.orderOut(nil)
+                hosting.removeFromSuperview()
+                window.contentView = nil
+                window.close()
+                drainMainRunLoop()
+            }
+        }
+        hosting.layoutSubtreeIfNeeded()
+        drainMainRunLoop()
+        let editor = try XCTUnwrap(state.syncBridge.textView)
+        let storage = try XCTUnwrap(editor.textStorage)
+        let undo = editor.undoManager
+        let selection = (text as NSString).range(of: "🌱\nsecond line")
+        editor.setSelectedRange(selection)
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        // The in-process NSAccessibility traversal does not expose the SwiftUI
+        // controls on this host. Record actual window-content pixels instead;
+        // visual/control acceptance is a separate gate, not inferred from these
+        // model and AppKit identity assertions. Never capture the whole screen.
+        func recordPins(_ expected: [UUID], stage: String,
+                        file: StaticString = #filePath, line: UInt = #line) throws {
+            hosting.layoutSubtreeIfNeeded()
+            drainMainRunLoop()
+            let actual = note.pinnedThoughts.sorted { $0.order < $1.order }.map(\.id)
+            XCTAssertEqual(actual, expected, file: file, line: line)
+            XCTAssertTrue(editor.window === window, file: file, line: line)
+            let bounds = nativeContainer.bounds
+            let bitmap = try XCTUnwrap(nativeContainer.bitmapImageRepForCachingDisplay(in: bounds),
+                                       file: file, line: line)
+            nativeContainer.cacheDisplay(in: bounds, to: bitmap)
+            XCTAssertGreaterThan(bitmap.pixelsWide, 0, file: file, line: line)
+            XCTAssertGreaterThan(bitmap.pixelsHigh, 0, file: file, line: line)
+            let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]),
+                                     file: file, line: line)
+            let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+            attachment.name = "myr226-hosted-window-" + stage
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        try recordPins([], stage: "01-empty")
+        func verifyEditor() {
+            hosting.layoutSubtreeIfNeeded()
+            drainMainRunLoop()
+            XCTAssertTrue(state.syncBridge.textView === editor)
+            XCTAssertTrue(editor.textStorage === storage)
+            XCTAssertTrue(editor.undoManager === undo)
+            XCTAssertEqual(editor.string, "Before  after")
+            XCTAssertEqual(editor.selectedRange(), NSRange(location: selection.location, length: 0))
+            XCTAssertTrue(window.firstResponder === editor)
+            XCTAssertEqual(note.title, "Original title")
+            XCTAssertEqual(note.content, "Before  after")
+            XCTAssertEqual(state.recorder.onTextChangedCount, 0)
+        }
+        let nativeCoordinator = try XCTUnwrap(editor.delegate as? MacTextViewRepresentable.Coordinator)
+        let event = try XCTUnwrap(NSEvent.mouseEvent(with: .rightMouseDown, location: .zero,
+            modifierFlags: [], timestamp: 0, windowNumber: window.windowNumber, context: nil,
+            eventNumber: 0, clickCount: 1, pressure: 1))
+        let nativeMenu = try XCTUnwrap(nativeCoordinator.textView(editor, menu: NSMenu(), for: event, at: selection.location))
+        let pinItem = try XCTUnwrap(nativeMenu.item(withTitle: "Pin Selection"))
+        XCTAssertTrue(NSApp.sendAction(try XCTUnwrap(pinItem.action), to: pinItem.target, from: pinItem))
+        wait(for: [menuPinCommitted], timeout: 2)
+        verifyEditor()
+        let first = try XCTUnwrap(note.pinnedThoughts.first)
+        XCTAssertEqual(first.text, "🌱\nsecond line")
+        let firstID = first.id
+        try recordPins([firstID], stage: "02-one")
+        XCTAssertTrue(try controller.mutatePinnedText(noteID: note.id, .add("Second")))
+        verifyEditor()
+        let second = try XCTUnwrap(note.pinnedThoughts.first { $0.id != firstID })
+        let secondID = second.id
+        try recordPins([firstID, secondID], stage: "03-two")
+        XCTAssertTrue(try controller.mutatePinnedText(noteID: note.id, .move(.init(second), up: true)))
+        XCTAssertTrue(try controller.mutatePinnedText(noteID: note.id, .collapse(.init(first), true)))
+        XCTAssertTrue(try controller.mutatePinnedText(noteID: note.id, .edit(.init(first), "Edited")))
+        verifyEditor()
+        XCTAssertEqual(note.pinnedThoughts.sorted { $0.order < $1.order }.map(\.id), [secondID, firstID])
+        XCTAssertTrue(first.isCollapsed)
+        XCTAssertEqual(first.text, "Edited")
+        try recordPins([secondID, firstID], stage: "04-reordered-edited-collapsed")
+        XCTAssertTrue(try controller.mutatePinnedText(noteID: note.id, .remove(.init(second))))
+        verifyEditor()
+        try recordPins([firstID], stage: "05-removed-one")
+        XCTAssertTrue(try controller.mutatePinnedText(noteID: note.id, .remove(.init(first))))
+        verifyEditor()
+        try recordPins([], stage: "06-removed-all")
+        XCTAssertTrue(note.pinnedThoughts.isEmpty)
+    }
 
     func testMYR225ProductionHostedEditorHasNoZoomScaledTextInset() throws {
         let host = makeHostedEditor(text: "A long note body")

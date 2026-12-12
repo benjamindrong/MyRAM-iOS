@@ -145,6 +145,7 @@ final class SyncConvergenceRuntime {
     )
     private lazy var pendingPostCommitSource = SwiftDataSyncConvergencePostCommitStore(context: ModelContext(container))
     private var isDraining = false
+    private var activeTransferComponentIDs: Set<UUID> = []
     private var drainRequestedWhileActive = false
     private var activeDrainWaiters: [CheckedContinuation<SyncConvergenceDrainCompletion, Never>] = []
     private var activeDrainSuccessfullyCompletedBatchIDs: Set<UUID> = []
@@ -188,6 +189,104 @@ final class SyncConvergenceRuntime {
         }
     }
 
+    /// Ordinary receipt/capture and ACK admission share the same durable
+    /// authority. A failed lookup cannot authorize independent delivery.
+    func permitsOrdinaryRemoteBatch(_ batchID: UUID) -> Bool {
+        guard !activeTransferComponentIDs.contains(batchID) else { return false }
+        let transaction = SwiftDataSyncConvergencePersistenceTransaction(context: ModelContext(container))
+        do { return try !transaction.ownsTransferComponent(batchID: batchID) }
+        catch { return false }
+    }
+
+    /// The sender owns retry until the entire receipt is complete. Do not
+    /// enqueue its constituents in the ordinary incoming queue, even on retry.
+    /// The same drain owner serializes local evidence, incorporation and
+    /// component post-commit work; only this entry returns a transfer ACK.
+    func submitPinnedTextTransfer(
+        _ delivery: SyncConvergencePinnedTextTransferDelivery,
+        allowsNewIncorporation: Bool,
+        isTextApplicationUnsafe: @escaping (SyncConflictEntityType, UUID, SyncConflictField) -> Bool
+    ) async throws -> SyncConvergencePinnedTextTransferAcknowledgement? {
+        guard !isDraining else { return nil }
+        guard let transferConflicts = conflictStore as? SyncConflictStore else {
+            throw SyncConvergencePinnedTextTransferError.unsafeNote
+        }
+        let activationEnabled = SyncBatchAnchoredPayloadCapability.isEnabled
+        for batch in delivery.batches {
+            try SyncBatchAnchoredPayloadPolicy.validateConvergenceCore(batch, activationEnabled: activationEnabled)
+        }
+        beginOwnedDrain()
+        activeTransferComponentIDs = Set(delivery.batches.map(\.id))
+        var outcome: SyncConvergenceRuntimeOutcome = .drained(appliedBatchIDs: [])
+        defer { _ = finishOwnedDrain(outcome) }
+        do {
+            let receiptContext = ModelContext(container)
+            receiptContext.autosaveEnabled = false
+            let receiptTransaction = SwiftDataSyncConvergencePersistenceTransaction(context: receiptContext)
+            if try !receiptTransaction.hasTransferReceipt(matching: delivery) {
+                // A reconnect may lose the earlier bootstrap ACK even though the
+                // complete transfer was committed. Receipt replay is safe before
+                // bootstrap; a new incorporation is not.
+                guard allowsNewIncorporation else { return nil }
+                guard [PersistedQueueHealth.healthy, .fileMissing].contains(convergenceQueue.snapshot().health),
+                      [PersistedQueueHealth.healthy, .fileMissing].contains(localObligationQueue.snapshot().health) else {
+                    throw SyncConvergencePinnedTextTransferError.unsafeNote
+                }
+                // A component must never have an independent durable queue owner.
+                guard delivery.batches.allSatisfy({ !convergenceQueue.contains($0.id) && !localObligationQueue.contains($0.id) }) else {
+                    throw SyncConvergencePinnedTextTransferError.independentlyIncorporatedComponent
+                }
+                outcome = await performOwnedDrain(activationEnabled: activationEnabled)
+                guard case .drained = outcome else { return nil }
+                switch await satisfyIncomingLocalBoundary(batchID: delivery.bodyBatchID,
+                                                          noteIDs: [delivery.transfer.noteID]) {
+                case .ready: break
+                case .evidenceRegistered:
+                    outcome = await performOwnedDrain(activationEnabled: activationEnabled)
+                    return nil
+                case .cannotProceed(let blocked):
+                    outcome = blocked
+                    return nil
+                }
+                // Recheck after the asynchronous local boundary. No suspension
+                // is permitted between these checks and the atomic save.
+                guard !context.hasChanges,
+                      !convergenceQueue.pendingBatches.contains(where: {
+                          Self.affectedNoteIDs(in: $0).contains(delivery.transfer.noteID) ||
+                              activeTransferComponentIDs.contains($0.id)
+                      }),
+                      !localObligationQueue.pendingObligations.contains(where: {
+                          Self.affectedNoteIDs(in: $0.batch).contains(delivery.transfer.noteID) ||
+                              activeTransferComponentIDs.contains($0.id)
+                      }) else {
+                    outcome = .blocked(SyncBatchDrainFailure(batchID: delivery.bodyBatchID, kind: .staleAuthoritativeState))
+                    return nil
+                }
+                let transferContext = ModelContext(container)
+                transferContext.autosaveEnabled = false
+                _ = try incorporationExecutor.incorporatePinnedTextTransfer(
+                    delivery, transaction: .init(context: transferContext),
+                    conflictStore: transferConflicts, committedAt: Date(),
+                    activationEnabled: activationEnabled,
+                    planningInput: { try self.makePlanningInput(for: $0, in: transferContext) },
+                    isTextApplicationUnsafe: isTextApplicationUnsafe
+                )
+            }
+            let baselineContext = ModelContext(container)
+            baselineContext.autosaveEnabled = false
+            try SwiftDataSyncConvergencePersistenceTransaction(context: baselineContext)
+                .materializeTransferMarkerBaselines(delivery, conflictStore: transferConflicts)
+            outcome = await performOwnedDrain(activationEnabled: activationEnabled)
+            let completionContext = ModelContext(container)
+            completionContext.autosaveEnabled = false
+            return try SwiftDataSyncConvergencePersistenceTransaction(context: completionContext)
+                .completedTransferAcknowledgement(delivery)
+        } catch {
+            outcome = .blocked(SyncBatchDrainFailure(batchID: delivery.bodyBatchID, kind: .persistence))
+            throw error
+        }
+    }
+
     func submitRemoteBatch(_ batch: SyncBatch) async -> SyncConvergenceRuntimeOutcome {
         await submitRemoteBatchCore(
             batch,
@@ -224,6 +323,9 @@ final class SyncConvergenceRuntime {
         _ batch: SyncBatch,
         activationEnabled: Bool
     ) async -> SyncConvergenceRuntimeOutcome {
+        guard permitsOrdinaryRemoteBatch(batch.id) else {
+            return .blocked(SyncBatchDrainFailure(batchID: batch.id, kind: .invalidMergePlan))
+        }
         do {
             try SyncBatchAnchoredPayloadPolicy.validateConvergenceCore(
                 batch,
@@ -453,14 +555,41 @@ final class SyncConvergenceRuntime {
             drainRequestedWhileActive = true
             return .alreadyDraining
         }
+        beginOwnedDrain()
+        let outcome = await performOwnedDrain(activationEnabled: activationEnabled)
+        return finishOwnedDrain(outcome)
+    }
+
+    private func beginOwnedDrain() {
         isDraining = true
         lastCompletedDrainCompletion = nil
         activeDrainSuccessfullyCompletedBatchIDs = []
-        let outcome = await performOwnedDrain(activationEnabled: activationEnabled)
+    }
+
+    private func finishOwnedDrain(_ proposedOutcome: SyncConvergenceRuntimeOutcome) -> SyncConvergenceRuntimeOutcome {
+        var outcome = proposedOutcome
+        // All completion exits, including restart-driven post-commit recovery,
+        // publish only ordinary identities. Group-owned IDs remain in durable
+        // history but are never exposed as independent ACK candidates.
+        let transaction = SwiftDataSyncConvergencePersistenceTransaction(context: ModelContext(container))
+        do {
+            activeDrainSuccessfullyCompletedBatchIDs = try Set(activeDrainSuccessfullyCompletedBatchIDs.filter {
+                try !transaction.ownsTransferComponent(batchID: $0)
+            })
+            if case .drained(let applied) = outcome {
+                outcome = .drained(appliedBatchIDs: try Set(applied.filter {
+                    try !transaction.ownsTransferComponent(batchID: $0)
+                }))
+            }
+        } catch {
+            activeDrainSuccessfullyCompletedBatchIDs = []
+            outcome = .blocked(SyncBatchDrainFailure(batchID: nil, kind: .persistence))
+        }
         if !activeDrainSuccessfullyCompletedBatchIDs.isEmpty {
             (localBatchTransportAdapter as? SyncConvergenceRemoteAcknowledgementRetaining)?
                 .retainCompletedRemoteBatchAcknowledgements(activeDrainSuccessfullyCompletedBatchIDs)
         }
+        activeTransferComponentIDs = []
         isDraining = false
         let completion = SyncConvergenceDrainCompletion(
             outcome: outcome,
@@ -1040,7 +1169,8 @@ final class SyncConvergenceRuntime {
         }
     }
 
-    private func makePlanningInput(for batch: SyncBatch) throws -> SyncConvergencePlanningInput {
+    private func makePlanningInput(for batch: SyncBatch, in planningContext: ModelContext? = nil) throws -> SyncConvergencePlanningInput {
+        let planningContext = planningContext ?? context
         let queued = convergenceQueue.pendingBatches.enumerated().map {
             SyncConvergenceQueuedBatch(batch: $0.element, queuePosition: $0.offset)
         }
@@ -1058,7 +1188,7 @@ final class SyncConvergenceRuntime {
             }
         })
         let anchoredSequenceSnapshots = try loadAnchoredSequenceSnapshots(
-            noteIDs: anchoredNoteIDs
+            noteIDs: anchoredNoteIDs, in: planningContext
         )
         let anchoredRecoverySnapshot: SyncBatchAnchoredRecoveryStoreSnapshot?
         if anchoredNoteIDs.isEmpty {
@@ -1069,16 +1199,16 @@ final class SyncConvergenceRuntime {
 
         return SyncConvergencePlanningInput(
             incomingBatch: batch,
-            currentNotes: try loadCurrentNotes(noteIDs: noteIDs),
-            currentFolderIDs: try loadCurrentFolderIDs(),
-            retainedSnapshots: try loadRetainedSnapshots(noteIDs: noteIDs),
-            retainedLocalOperations: try loadRetainedOperations(noteIDs: noteIDs, source: .local),
-            retainedRemoteOperations: try loadRetainedOperations(noteIDs: noteIDs, source: .remote),
+            currentNotes: try loadCurrentNotes(noteIDs: noteIDs, in: planningContext),
+            currentFolderIDs: try loadCurrentFolderIDs(in: planningContext),
+            retainedSnapshots: try loadRetainedSnapshots(noteIDs: noteIDs, in: planningContext),
+            retainedLocalOperations: try loadRetainedOperations(noteIDs: noteIDs, source: .local, in: planningContext),
+            retainedRemoteOperations: try loadRetainedOperations(noteIDs: noteIDs, source: .remote, in: planningContext),
             queuedBatches: queued,
-            persistedTitleWinners: try loadTitleWinners(noteIDs: noteIDs),
-            incorporatedBatches: try loadIncorporatedBatches(batchIDs: Set(queued.map(\.batch.id)).union([batch.id])),
-            incorporatedTombstones: try loadIncorporatedTombstones(batchIDs: Set(queued.map(\.batch.id)).union([batch.id])),
-            historyStates: try loadHistoryStates(noteIDs: noteIDs),
+            persistedTitleWinners: try loadTitleWinners(noteIDs: noteIDs, in: planningContext),
+            incorporatedBatches: try loadIncorporatedBatches(batchIDs: Set(queued.map(\.batch.id)).union([batch.id]), in: planningContext),
+            incorporatedTombstones: try loadIncorporatedTombstones(batchIDs: Set(queued.map(\.batch.id)).union([batch.id]), in: planningContext),
+            historyStates: try loadHistoryStates(noteIDs: noteIDs, in: planningContext),
             anchoredSequenceSnapshots: anchoredSequenceSnapshots,
             anchoredRecoverySnapshot: anchoredRecoverySnapshot,
             candidateQueuePosition: queued.first(where: { $0.batch.id == batch.id })?.queuePosition
@@ -1098,7 +1228,7 @@ final class SyncConvergenceRuntime {
     }
 
     private func loadAnchoredSequenceSnapshots(
-        noteIDs: Set<UUID>
+        noteIDs: Set<UUID>, in context: ModelContext
     ) throws -> [NoteSequenceStateMutationSnapshot] {
         var snapshots: [NoteSequenceStateMutationSnapshot] = []
         for noteID in noteIDs.sorted(by: { $0.uuidString < $1.uuidString }) {
@@ -1473,7 +1603,7 @@ final class SyncConvergenceRuntime {
         }
     }
 
-    private func loadCurrentNotes(noteIDs: Set<UUID>) throws -> [SyncConvergenceProjectedNote] {
+    private func loadCurrentNotes(noteIDs: Set<UUID>, in context: ModelContext) throws -> [SyncConvergenceProjectedNote] {
         let transaction = SwiftDataSyncConvergencePersistenceTransaction(context: context)
         return try noteIDs.compactMap { noteID in
             try transaction.loadNote(id: noteID).map {
@@ -1489,16 +1619,16 @@ final class SyncConvergenceRuntime {
         }
     }
 
-    private func loadCurrentFolderIDs() throws -> Set<UUID> {
+    private func loadCurrentFolderIDs(in context: ModelContext) throws -> Set<UUID> {
         Set(try context.fetch(FetchDescriptor<Folder>()).map(\.id))
     }
 
-    private func loadTitleWinners(noteIDs: Set<UUID>) throws -> [SyncConvergenceTitleWinnerProjection] {
+    private func loadTitleWinners(noteIDs: Set<UUID>, in context: ModelContext) throws -> [SyncConvergenceTitleWinnerProjection] {
         let transaction = SwiftDataSyncConvergencePersistenceTransaction(context: context)
         return try noteIDs.compactMap { try transaction.loadTitleWinner(noteID: $0) }
     }
 
-    private func loadIncorporatedBatches(batchIDs: Set<UUID>) throws -> [SyncConvergenceIncorporatedBatchProjection] {
+    private func loadIncorporatedBatches(batchIDs: Set<UUID>, in context: ModelContext) throws -> [SyncConvergenceIncorporatedBatchProjection] {
         let transaction = SwiftDataSyncConvergencePersistenceTransaction(context: context)
         return try batchIDs.compactMap { batchID -> SyncConvergenceIncorporatedBatchProjection? in
             guard let root = try transaction.loadIncorporatedBatch(batchID: batchID) else {
@@ -1519,7 +1649,7 @@ final class SyncConvergenceRuntime {
         }
     }
 
-    private func loadIncorporatedTombstones(batchIDs: Set<UUID>) throws -> [SyncConvergenceIncorporatedBatchProjection] {
+    private func loadIncorporatedTombstones(batchIDs: Set<UUID>, in context: ModelContext) throws -> [SyncConvergenceIncorporatedBatchProjection] {
         let transaction = SwiftDataSyncConvergencePersistenceTransaction(context: context)
         return try batchIDs.compactMap { batchID -> SyncConvergenceIncorporatedBatchProjection? in
             guard let tombstone = try transaction.loadTombstone(batchID: batchID) else {
@@ -1540,7 +1670,7 @@ final class SyncConvergenceRuntime {
         }
     }
 
-    private func loadRetainedSnapshots(noteIDs: Set<UUID>) throws -> [SyncConvergenceRetainedSnapshot] {
+    private func loadRetainedSnapshots(noteIDs: Set<UUID>, in context: ModelContext) throws -> [SyncConvergenceRetainedSnapshot] {
         try noteIDs.flatMap { noteID -> [SyncConvergenceRetainedSnapshot] in
             let descriptor = FetchDescriptor<NoteContentSnapshot>(
                 predicate: #Predicate { $0.noteID == noteID },
@@ -1559,7 +1689,8 @@ final class SyncConvergenceRuntime {
 
     private func loadRetainedOperations(
         noteIDs: Set<UUID>,
-        source: SyncConvergenceRetainedOperationSource
+        source: SyncConvergenceRetainedOperationSource,
+        in context: ModelContext
     ) throws -> [SyncConvergenceRetainedOperation] {
         try noteIDs.flatMap { noteID -> [SyncConvergenceRetainedOperation] in
             let sourceRaw = source.rawValue
@@ -1590,7 +1721,7 @@ final class SyncConvergenceRuntime {
         }
     }
 
-    private func loadHistoryStates(noteIDs: Set<UUID>) throws -> [SyncConvergenceHistoryAccountingProjection] {
+    private func loadHistoryStates(noteIDs: Set<UUID>, in context: ModelContext) throws -> [SyncConvergenceHistoryAccountingProjection] {
         try noteIDs.map { noteID in
             let snapshots = try context.fetch(FetchDescriptor<NoteContentSnapshot>(
                 predicate: #Predicate { $0.noteID == noteID }
@@ -1681,7 +1812,7 @@ final class SyncConvergenceRuntime {
 #if DEBUG
     /// Exposes the production history projection to structural scalability tests.
     func loadHistoryStatesForTesting(noteIDs: Set<UUID>) throws -> [SyncConvergenceHistoryAccountingProjection] {
-        try loadHistoryStates(noteIDs: noteIDs)
+        try loadHistoryStates(noteIDs: noteIDs, in: context)
     }
 #endif
 

@@ -205,6 +205,7 @@ final class NotesViewModel: ObservableObject {
     private let context: ModelContext
     private let syncController: MyRAMSyncControlling?
     private let syncConflictStore: SyncConflictStore
+    private let pinnedTextOutboundOwner: MacLegacyOutboundOwner
     private let syncConflictService: MyRAMSyncConflictService
     private let saveContext: () throws -> Void
     private let saveLegacyIncomingApplyContext: (ModelContext) throws -> Void
@@ -284,6 +285,11 @@ final class NotesViewModel: ObservableObject {
         isStartupSyncRecoveryPending = defersModelInitializationUntilMigration
         self.syncController = syncController
         self.syncConflictStore = syncConflictStore
+        self.pinnedTextOutboundOwner = MacLegacyOutboundOwner(
+            context: context, conflictStore: syncConflictStore,
+            deviceID: (syncController as? MyRAMSyncController)?.currentDeviceID ?? MyRAMDeviceIdentity.currentDeviceID(),
+            performSave: resolvedSaveContext
+        )
         self.saveContext = resolvedSaveContext
         self.saveLegacyIncomingApplyContext = saveLegacyIncomingApplyContext ?? { try $0.save() }
         self.commitLegacyIncomingEffects = commitLegacyIncomingEffects ?? { effects in
@@ -325,6 +331,18 @@ final class NotesViewModel: ObservableObject {
             self?.durablyCaptureIncomingBatch(batch) ?? false
         }
         if let statusController = syncController as? MyRAMSyncConvergenceStatusConfiguring {
+            statusController.pinnedTextOutboundOwner = pinnedTextOutboundOwner
+            statusController.pinnedTextOutboundReady = { [weak self] in
+                self.map { !$0.isStartupSyncRecoveryPending } ?? false
+            }
+            statusController.onPinnedTextTransferReceived = { [weak self] delivery, allowsNewIncorporation in
+                guard let self, !self.isStartupSyncRecoveryPending else { return nil }
+                return try await self.syncConvergenceRuntime.submitPinnedTextTransfer(delivery,
+                    allowsNewIncorporation: allowsNewIncorporation,
+                    isTextApplicationUnsafe: { [weak self] entityType, entityID, field in
+                        self?.isIncomingTextUnsafe(entityType: entityType, entityID: entityID, field: field) ?? true
+                    })
+            }
             statusController.localConvergencePendingCountProvider = { [weak self] in
                 self?.pendingLocalConvergenceBatches.pendingCount ?? 0
             }
@@ -364,6 +382,9 @@ final class NotesViewModel: ObservableObject {
                     throw FileBackedSyncConvergenceLocalObligationQueue.QueueError.unhealthyPersistence
                 }
                 try pendingLocalConvergenceBatches.removeObligationsForBootstrapAcknowledgement(withIDs: batchIDs)
+            }
+            bootstrapController.buildProtectedBootstrapSnapshot = { [pinnedTextOutboundOwner] in
+                try pinnedTextOutboundOwner.buildProtectedBootstrapSnapshot()
             }
             bootstrapController.buildBootstrapSnapshot = { [context] in
                 try SyncPeerBootstrapSnapshotPersistence.build(from: context)
@@ -1451,6 +1472,41 @@ final class NotesViewModel: ObservableObject {
         return true
     }
 
+    /// The editor first makes its draft durable and supplies the exact displayed
+    /// body and ownership check. Publication happens in the atomic owner's
+    /// synchronous post-save callback, not in an ordinary editor mutation.
+    @discardableResult
+    func commitPinnedTextTransfer(
+        noteID: UUID, expectedBody: String, request: MacLegacyOutboundOwner.TransferRequest,
+        operationIDReserver: any SyncOperationIDReserving = MyRAMSyncOperationIDAllocator.shared,
+        validateEditor: () -> Bool = { true }, didCommit: (Note) -> Void = { _ in }
+    ) async throws -> Bool {
+        guard !isStartupSyncRecoveryPending, !isApplyingRemoteSyncChange,
+              let note = fetchNote(withID: noteID), note.deletedAt == nil,
+              mayMutateNote(note) else {
+            throw MacLegacyOutboundOwner.AdmissionError.missingNote
+        }
+        let changed = try await pinnedTextOutboundOwner.captureAndCommitTransfer(
+            noteID: noteID, expectedBody: expectedBody, request: request,
+            operationIDReserver: operationIDReserver,
+            validateEditor: {
+                !self.isStartupSyncRecoveryPending && !self.isApplyingRemoteSyncChange &&
+                    self.mayMutateNote(note) && validateEditor()
+            }, didCommit: didCommit
+        )
+        if changed {
+            recordActiveNoteTextEdited(note)
+            recordNoteEdited(note)
+            refreshCurrentFolderContent()
+            // Publication is requested only after the complete durable group
+            // has been committed. The transport consumes the existing journal.
+            (syncController as? PendingSyncQueueAdministrating)?.flushAllOutboundWork()
+        }
+        // Do not enqueue body/marker changes or an ordinary note snapshot.
+        // The single SwiftData transaction already owns every component.
+        return changed
+    }
+
     func addPinnedThought(to note: Note, text: String = "") -> PinnedThought? {
         guard note.deletedAt == nil, mayMutateNote(note) else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1474,7 +1530,7 @@ final class NotesViewModel: ObservableObject {
         guard mayMutateNote(thought.note) else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard thought.text != trimmed else { return }
-        thought.text = trimmed
+        thought.setText(trimmed, formatting: nil)
         thought.modifiedAt = .now
         thought.note?.modifiedAt = .now
         thought.note?.folder?.modifiedAt = .now
@@ -1598,10 +1654,6 @@ final class NotesViewModel: ObservableObject {
             recordFolderSyncChange(folder)
         }
         refreshCurrentFolderContent()
-    }
-
-    func unpinThought(_ thought: PinnedThought) {
-        deletePinnedParagraph(thought)
     }
 
     func deletePinnedParagraph(_ thought: PinnedThought) {
@@ -3101,6 +3153,7 @@ final class NotesViewModel: ObservableObject {
     }
 
     func applyIncomingSyncBatch(_ batch: SyncBatch) async -> SyncConvergenceRemoteBatchDisposition {
+        guard syncConvergenceRuntime.permitsOrdinaryRemoteBatch(batch.id) else { return .acknowledgementDeferred }
         guard (try? SyncBatchAnchoredPayloadPolicy.validateInbound(batch)) != nil else {
             return .acknowledgementDeferred
         }
@@ -3129,6 +3182,7 @@ final class NotesViewModel: ObservableObject {
     /// Deferred or rejected work can therefore leave the sender's durable copy
     /// available for later redelivery.
     func durablyCaptureIncomingBatch(_ batch: SyncBatch) -> Bool {
+        guard syncConvergenceRuntime.permitsOrdinaryRemoteBatch(batch.id) else { return false }
         guard (try? SyncBatchAnchoredPayloadPolicy.validateInbound(batch)) != nil else {
             return false
         }

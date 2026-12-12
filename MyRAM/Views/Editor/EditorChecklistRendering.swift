@@ -216,26 +216,19 @@ enum ChecklistItemEditor {
     }
 
     static func pinCandidate(in text: NSString, selection: NSRange) -> (text: String, sourceRange: NSRange)? {
-        guard text.length > 0,
-              selection.location != NSNotFound,
-              selection.location <= text.length else { return nil }
-
-        let lineProbeLocation = min(selection.location, max(text.length - 1, 0))
-        let lineRangeWithNewline = text.lineRange(for: NSRange(location: lineProbeLocation, length: 0))
-        let lineRange = normalizedLineRange(from: lineRangeWithNewline, in: text)
-        let line = text.substring(with: lineRange)
-        let prefixLength = checklistPrefixLength(in: line) ?? 0
-        guard lineRange.length >= prefixLength else { return nil }
-
-        let contentRange = NSRange(
-            location: lineRange.location + prefixLength,
-            length: lineRange.length - prefixLength
-        )
-        let pinnedText = text.substring(with: contentRange)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !pinnedText.isEmpty else { return nil }
-
-        return (pinnedText, lineRangeWithNewline)
+        guard text.length > 0, selection.location != NSNotFound, selection.location >= 0,
+              selection.length >= 0, selection.location <= text.length,
+              selection.length <= text.length - selection.location else { return nil }
+        // Positive selections move exactly those characters. Retain the
+        // cursor-line shortcut, but never strip characters from the range
+        // which the transaction will remove from the body.
+        let range = selection.length > 0 ? selection : text.lineRange(for: NSRange(
+            location: min(selection.location, text.length - 1), length: 0))
+        let source = text as String
+        guard let exact = SyncBatchAnchoredLocalCapture.exactCharacterRange(range, in: source) else { return nil }
+        let selected = String(source[exact])
+        guard !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return (selected, range)
     }
 
     static func isChecklistIcon(at characterIndex: Int, in text: NSString) -> Bool {

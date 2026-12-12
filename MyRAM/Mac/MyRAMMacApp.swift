@@ -13,12 +13,52 @@ struct MyRAMMacApp: App {
             )
         }
         .commands {
+            CommandGroup(replacing: .appInfo) {
+                Button("About MyRAM", action: MyRAMMacAboutInformation.show)
+            }
+            // No Help Book is shipped. Offer the real About panel here too,
+            // instead of the system's unavailable Help alert.
+            CommandGroup(replacing: .help) {
+                Button("About MyRAM", action: MyRAMMacAboutInformation.show)
+            }
             TextEditingCommands()
             MacFormattingMenuCommands()
             SidebarCommands()
             MacNoteViewZoomCommands()
             MacMarkdownFileCommands()
         }
+    }
+}
+
+/// Use the platform About panel and actual bundle metadata, never a guessed build number.
+@MainActor
+enum MyRAMMacAboutInformation {
+    static func show() {
+        NSApplication.shared.orderFrontStandardAboutPanel(
+            options: options(info: Bundle.main.infoDictionary ?? [:])
+        )
+    }
+
+    static func options(info: [String: Any]) -> [NSApplication.AboutPanelOptionKey: Any] {
+        var result: [NSApplication.AboutPanelOptionKey: Any] = [.applicationName: "MyRAM"]
+        if let version = info["CFBundleShortVersionString"] as? String, !version.isEmpty {
+            result[.applicationVersion] = version
+        }
+        if let build = info["CFBundleVersion"] as? String, !build.isEmpty {
+            result[.version] = build
+        }
+        var details = ["North Signal Studio", "Local-first notes with nearby device synchronization."]
+        if let revision = info["MyRAMVerificationCandidateSHA"] as? String, !revision.isEmpty {
+            details += ["Verification build", "Revision: \(revision)"]
+        }
+        details.append(ProcessInfo.processInfo.operatingSystemVersionString)
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        result[.credits] = NSAttributedString(
+            string: details.joined(separator: "\n\n"),
+            attributes: [.paragraphStyle: style, .font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)]
+        )
+        return result
     }
 }
 

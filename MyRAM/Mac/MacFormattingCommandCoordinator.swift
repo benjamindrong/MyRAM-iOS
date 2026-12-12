@@ -191,9 +191,11 @@ private extension MacFormattingCommand {
 @MainActor
 final class MacFormattingController: ObservableObject {
     @Published private(set) var selection = MacFormattingSelectionState()
+    @Published private(set) var hasPinnableSelection = false
     weak var textView: NSTextView?
     private var noteID: UUID?
     private var editorEnabled = false
+    private var selectionRefreshScheduled = false
     private let injectedUndoManager: UndoManager?
 
     init(undoManager: UndoManager? = nil) {
@@ -204,17 +206,50 @@ final class MacFormattingController: ObservableObject {
         injectedUndoManager ?? view.undoManager
     }
 
-    func bind(textView: NSTextView, noteID: UUID?, enabled: Bool) {
+    func bind(textView: NSTextView, noteID: UUID?, enabled: Bool,
+              deferSelectionPublication: Bool = false) {
         if self.noteID != noteID || self.textView !== textView {
             activeUndoManager(for: textView)?.removeAllActions()
         }
         self.textView = textView
         self.noteID = noteID
         editorEnabled = enabled && noteID != nil
-        refreshSelection()
+        if deferSelectionPublication {
+            scheduleSelectionRefresh()
+        } else {
+            refreshSelection()
+        }
+    }
+
+    /// AppKit can call delegates during SwiftUI layout. Publish only after that
+    /// update returns, coalescing requests and reading the latest bound editor.
+    /// Binding ownership itself is synchronous, so commands cannot use a stale note.
+    func scheduleSelectionRefresh() {
+        guard !selectionRefreshScheduled else { return }
+        selectionRefreshScheduled = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.selectionRefreshScheduled = false
+            self.refreshSelection()
+        }
+    }
+
+    /// Copy a validated UTF-16 selection from this scene's current editor only.
+    /// Neither selection nor text storage is mutated by this read.
+    func selectedTextForPin(noteID requestedNoteID: UUID) -> String? {
+        guard editorEnabled, noteID == requestedNoteID,
+              let view = textView, let storage = view.textStorage else { return nil }
+        let range = view.selectedRange()
+        guard range.location != NSNotFound, range.location >= 0, range.length > 0,
+              range.location <= storage.length, range.length <= storage.length - range.location,
+              let swiftRange = SyncBatchAnchoredLocalCapture.exactCharacterRange(range, in: storage.string) else { return nil }
+        let text = String(storage.string[swiftRange])
+        return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : text
     }
 
     func refreshSelection() {
+        let canPin = noteID.flatMap { selectedTextForPin(noteID: $0) } != nil
+        if hasPinnableSelection != canPin { hasPinnableSelection = canPin }
         guard let view = textView, let storage = view.textStorage else {
             if selection != MacFormattingSelectionState() { selection = MacFormattingSelectionState() }
             return

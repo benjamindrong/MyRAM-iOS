@@ -84,6 +84,7 @@ final class MacSyncConvergenceCoordinator {
     /// itself permit acknowledgement; the convergence disposition controls ACK,
     /// leaving the sender's durable copy available when work is deferred or rejected.
     func durablyCaptureIncomingBatch(_ batch: SyncBatch) -> Bool {
+        guard runtime.permitsOrdinaryRemoteBatch(batch.id) else { return false }
         guard (try? SyncBatchAnchoredPayloadPolicy.validateInbound(batch)) != nil else {
             return false
         }
@@ -99,8 +100,18 @@ final class MacSyncConvergenceCoordinator {
         }
     }
 
+    func submitPinnedTextTransfer(_ delivery: SyncConvergencePinnedTextTransferDelivery,
+                                  allowsNewIncorporation: Bool) async throws
+        -> SyncConvergencePinnedTextTransferAcknowledgement? {
+        // The existing incoming local boundary owns editor-save admission;
+        // the shared runtime owns atomic persistence and receipt completion.
+        try await runtime.submitPinnedTextTransfer(delivery, allowsNewIncorporation: allowsNewIncorporation,
+                                               isTextApplicationUnsafe: { _, _, _ in false })
+    }
+
     @discardableResult
     func submitRemoteBatch(_ batch: SyncBatch) async -> SyncConvergenceRemoteBatchDisposition {
+        guard runtime.permitsOrdinaryRemoteBatch(batch.id) else { return .acknowledgementDeferred }
         guard (try? SyncBatchAnchoredPayloadPolicy.validateConvergence(batch)) != nil else {
             return .acknowledgementPermitted
         }

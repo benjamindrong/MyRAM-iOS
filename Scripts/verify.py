@@ -8,6 +8,7 @@ Examples:
   python3 Scripts/verify.py mac
   python3 Scripts/verify.py all
   python3 Scripts/verify.py physical-sync
+  python3 Scripts/verify.py physical-pin-sync
 """
 from __future__ import annotations
 
@@ -46,7 +47,12 @@ SYNC_MAC_ID = "com.northsignalstudio.myram.mac.myr227.test.verification"
 SYNC_SERVICE = "_myr227-test._tcp"
 SYNC_TEST = "MyRAMUITests/MyRAMUITests/testPhysicalApplicationSyncRoundTrip"
 SYNC_RESTORE_TEST = "MyRAMUITests/MyRAMUITests/testPhysicalApplicationSyncOfflineRestoration"
-PHYSICAL_SUITES = ("physical", "physical-sync")
+PIN_TEST = "MyRAMUITests/MyRAMUITests/testPhysicalPinnedTextTransferRoundTrip"
+PIN_OFFLINE_TEST = "MyRAMUITests/MyRAMUITests/testPhysicalPinnedTextOfflineTransfer"
+PIN_RECONNECT_TEST = "MyRAMUITests/MyRAMUITests/testPhysicalPinnedTextReconnectDelivery"
+PIN_UNIT_SEPARATOR = "\u001f"
+APPLICATION_SYNC_SUITES = ("physical-sync", "physical-pin-sync")
+PHYSICAL_SUITES = ("physical", *APPLICATION_SYNC_SUITES)
 SUITE_TARGETS = {"ui": "MyRAMUITests", "ios": "MyRAMTests", "mac": "MyRAMMacTests"}
 
 
@@ -376,8 +382,8 @@ class Evidence:
         if early_failure or exit_code:
             excerpt = failure_excerpt(log.read_text(encoding="utf-8", errors="replace"))
             print(f"ERROR: {name} returned {exit_code}; log={log}\n" + "\n".join(excerpt), flush=True)
-            if self.suite == "physical-sync":
-                for phase in ("roundtrip", "restore"):
+            if self.suite in APPLICATION_SYNC_SUITES:
+                for phase in ("roundtrip", "restore", "pintransfer", "pinreconnect"):
                     print_sync_progress(self.raw / f"physical-sync-mac-{phase}.log")
             raise VerificationError(early_failure or f"Phase failed: {name} (exit {exit_code})")
         print(f"PASS: {name}", flush=True)
@@ -756,16 +762,20 @@ def wait_sync_event(process: subprocess.Popen, log: Path, token: str,
     raise VerificationError("Timed out waiting for native Mac physical sync event: " + event)
 
 
-def physical_sync_phase(evidence: Evidence, root: Path, scratch: Path,
-                        iphone: str, env: dict[str, str]) -> None:
-    # Never start a second process against the same persistent Test Host store.
-    check_running = ('import AppKit; import Darwin; '
-                     'let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "'
-                     + SYNC_MAC_ID + '"); '
-                     'for app in apps { print("BLOCKED: Quit the existing Test Host normally; PID: " '
-                     '+ String(app.processIdentifier) + " bundle: " '
-                     '+ (app.bundleURL?.path ?? "unknown")) }; exit(apps.isEmpty ? 0 : 1)')
-    evidence.run("physical-sync-existing-host-preflight", ["xcrun", "swift", "-e", check_running], env=env)
+# Never start a second process against the same persistent Test Host store.
+SYNC_HOST_RUNNING_CHECK = ('import AppKit; import Darwin; '
+                           'let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "'
+                           + SYNC_MAC_ID + '"); '
+                           'for app in apps { print("BLOCKED: Quit the existing Test Host normally; PID: " '
+                           '+ String(app.processIdentifier) + " bundle: " '
+                           '+ (app.bundleURL?.path ?? "unknown")) }; exit(apps.isEmpty ? 0 : 1)')
+
+
+def build_physical_sync_apps(evidence: Evidence, root: Path, scratch: Path,
+                             iphone: str, env: dict[str, str]) -> tuple[Path, list[str]]:
+    """Build, identify and verify the signed isolated pair; return the Mac
+    executable and the iPhone xcodebuild prefix for test-without-building."""
+    evidence.run("physical-sync-existing-host-preflight", ["xcrun", "swift", "-e", SYNC_HOST_RUNNING_CHECK], env=env)
     derived = scratch / "PhysicalSyncDerivedData"
     common = ["xcodebuild", "-project", "MyRAM.xcodeproj", "-configuration", "Debug",
               "-derivedDataPath", str(derived), "-parallel-testing-enabled", "NO"]
@@ -782,6 +792,21 @@ def physical_sync_phase(evidence: Evidence, root: Path, scratch: Path,
                      ["codesign", "--verify", "--strict", "--deep", str(app)], env=env)
     executable = mac / "Contents/MacOS/MyRAMMac"
     require(executable.is_file(), "Physical sync Mac executable missing")
+    return executable, mobile
+
+
+def require_single_native_pass(evidence: Evidence, path: Path, name: str) -> None:
+    summary = run_output("xcrun", "xcresulttool", "get", "test-results", "summary", "--path", str(path))
+    counts = validate_summary(summary)
+    require(counts["total"] == counts["passed"] == 1 and counts["skipped"] == 0,
+            "Physical sync requires exactly one passing native XCUITest per phase")
+    (evidence.raw / f"{name}-summary.json").write_text(summary + "\n", encoding="utf-8")
+
+
+def physical_sync_phase(evidence: Evidence, root: Path, scratch: Path,
+                        iphone: str, env: dict[str, str]) -> None:
+    check_running = SYNC_HOST_RUNNING_CHECK
+    executable, mobile = build_physical_sync_apps(evidence, root, scratch, iphone, env)
     token = uuid.uuid4().hex
     result = evidence.raw / "physical-sync-iphone.xcresult"
     evidence.run("physical-sync-exclusive-launch-preflight", ["xcrun", "swift", "-e", check_running], env=env)
@@ -797,11 +822,7 @@ def physical_sync_phase(evidence: Evidence, root: Path, scratch: Path,
                      env=test_env, physical_readiness=True)
         mac_body = assert_sync_roundtrip(wait_sync_event(process, log, token, evidence.sha, "drained", 180), token)
     def require_native_pass(path: Path, name: str) -> None:
-        summary = run_output("xcrun", "xcresulttool", "get", "test-results", "summary", "--path", str(path))
-        counts = validate_summary(summary)
-        require(counts["total"] == counts["passed"] == 1 and counts["skipped"] == 0,
-                "Physical sync requires exactly one passing native XCUITest per phase")
-        (evidence.raw / f"{name}-summary.json").write_text(summary + "\n", encoding="utf-8")
+        require_single_native_pass(evidence, path, name)
 
     require_native_pass(result, "physical-sync-iphone")
     # The exported copy is disposable: the original native attachment remains
@@ -836,6 +857,153 @@ def physical_sync_phase(evidence: Evidence, root: Path, scratch: Path,
                 require(not (item.get("event") == "session.state" and item.get("detail") == "state=2"),
                         "Mac restoration saw a remote connection")
     print("PASS: bidirectional title/body sync, durable queues and both offline app restarts", flush=True)
+
+
+PIN_INITIAL = "Alpha 🌱 Beta Gamma"
+PIN_MAC = "🌱 Beta "
+PIN_AFTER_MAC = "Alpha Gamma"
+PIN_AFTER_UNPIN = PIN_AFTER_MAC + "\n\n" + PIN_MAC
+
+
+def removed_once(before: str, pin: str, after: str) -> bool:
+    start = 0
+    while (found := before.find(pin, start)) != -1:
+        if before[:found] + before[found + len(pin):] == after:
+            return True
+        start = found + 1
+    return False
+
+
+def pin_list(event: dict) -> list[str]:
+    raw = event.get("pins", "")
+    pins = raw.split(PIN_UNIT_SEPARATOR) if raw else []
+    require(event.get("pin_count") == str(len(pins)), "Pinned text count/identity mismatch")
+    return pins
+
+
+def assert_pin_roundtrip(events: list[dict], token: str) -> str:
+    names = ["ready", "seed-received", "mac-bold-saved", "mac-pinned", "iphone-unpin-received",
+             "iphone-pin-received", "mac-deleted", "drained"]
+    require([e.get("event") for e in events] == names,
+            "Mac pinned-text phases missing, duplicated, or out of order")
+    by = {e["event"]: e for e in events}
+    for name in names[1:]:
+        require(by[name].get("title") == f"Pin {token}", "Pinned-text fixture identity mismatch")
+    require(by["seed-received"]["body"] == PIN_INITIAL and pin_list(by["seed-received"]) == [], "Seed differs")
+    for name in names[2:]:
+        require(by[name].get("gamma_bold") == "true", f"Formatting outside the moved text was lost: {name}")
+    # Formatting inside the moved text travels with it: body -> Mac pin ->
+    # iPhone Unpin -> body -> iPhone pin.
+    require(by["mac-bold-saved"].get("beta_bold") == "true", "Mac formatting of the moved text was not saved")
+    require(by["mac-pinned"].get("pin_beta_bold") == "true", "Mac Pin Selection dropped the moved text's formatting")
+    require(by["iphone-unpin-received"].get("beta_bold") == "true", "iPhone Unpin did not restore the moved text's formatting")
+    require(by["iphone-pin-received"].get("pin_beta_bold") == "true", "iPhone Pin Selection dropped the moved text's formatting")
+    require(by["mac-bold-saved"]["body"] == PIN_INITIAL and pin_list(by["mac-bold-saved"]) == [], "Bold save changed text")
+    require(by["mac-pinned"]["body"] == PIN_AFTER_MAC and pin_list(by["mac-pinned"]) == [PIN_MAC],
+            "Mac Pin Selection did not move the exact Unicode selection once")
+    require(by["iphone-unpin-received"]["body"] == PIN_AFTER_UNPIN
+            and pin_list(by["iphone-unpin-received"]) == [], "iPhone Unpin did not restore the exact text once")
+    phone_pins = pin_list(by["iphone-pin-received"])
+    final = by["iphone-pin-received"]["body"]
+    require(len(phone_pins) == 1 and removed_once(PIN_AFTER_UNPIN, phone_pins[0], final),
+            "iPhone Pin Selection did not move exactly one selection")
+    require(by["mac-deleted"]["body"] == final and pin_list(by["mac-deleted"]) == [],
+            "Delete restored text or kept the pin")
+    require(by["drained"]["body"] == final and pin_list(by["drained"]) == [], "Final Mac state differs")
+    assert_mac_sync_drained(by["drained"])
+    require("legacy_pending_count=0" in by["drained"].get("diagnostics", "").splitlines(),
+            "Mac pinned-text journal not drained")
+    return final
+
+
+def read_pin_attachment(directory: Path, name: str, token: str) -> dict:
+    manifest = json.loads((directory / "manifest.json").read_text(encoding="utf-8"))
+    matches = [a for test in manifest for a in test["attachments"]
+               if a["suggestedHumanReadableName"].startswith(f"{name}-{token}")]
+    require(len(matches) == 1, f"Missing or ambiguous native iPhone attachment: {name}")
+    filename = matches[0]["exportedFileName"]
+    require(Path(filename).name == filename, "Invalid attachment filename")
+    path = directory / filename
+    require(path.is_file() and not path.is_symlink(), "Invalid native attachment")
+    value = json.loads(path.read_text(encoding="utf-8"))
+    require(value.get("token") == token and isinstance(value.get("body"), str)
+            and isinstance(value.get("pins"), list), "Native iPhone attachment identity mismatch")
+    return value
+
+
+def physical_pin_sync_phase(evidence: Evidence, root: Path, scratch: Path,
+                            iphone: str, env: dict[str, str]) -> None:
+    """MYR-226: live bidirectional Pin Selection, Unpin and Delete with exact
+    Unicode and formatting, then offline pin, restart, reconnect and drain."""
+    executable, mobile = build_physical_sync_apps(evidence, root, scratch, iphone, env)
+    token = uuid.uuid4().hex
+    preflight = ["xcrun", "swift", "-e", SYNC_HOST_RUNNING_CHECK]
+
+    def export(result: Path, name: str) -> Path:
+        directory = scratch / name
+        directory.mkdir()
+        evidence.run(name, ["xcrun", "xcresulttool", "export", "attachments", "--path", str(result),
+                            "--output-path", str(directory)], env=env)
+        return directory
+
+    evidence.run("physical-pin-launch-preflight", preflight, env=env)
+    roundtrip = evidence.raw / "physical-pin-iphone.xcresult"
+    with sync_mac_process(evidence, executable, root, env, token, "pintransfer") as (process, log):
+        events = wait_sync_event(process, log, token, evidence.sha, "ready", 90)
+        require(len(events) == 1, "Unexpected Mac pinned-text activity before phone test")
+        pair = f"{evidence.sha}|{evidence.sha}|{str(uuid.UUID(events[0]['device'])).upper()}"
+        evidence.run("physical-pin-iphone", mobile + ["-resultBundlePath", str(roundtrip),
+                     "-only-testing:" + PIN_TEST, "test-without-building"], cwd=root,
+                     env=dict(env, TEST_RUNNER_MYRAM_PHYSICAL_PIN_TOKEN=token,
+                              TEST_RUNNER_MYRAM_PHYSICAL_SYNC_PAIR=pair), physical_readiness=True)
+        final = assert_pin_roundtrip(wait_sync_event(process, log, token, evidence.sha, "drained", 180), token)
+    require_single_native_pass(evidence, roundtrip, "physical-pin-iphone")
+    source = read_pin_attachment(export(roundtrip, "physical-pin-iphone-export"), "physical-pin-source-final", token)
+    require(source["body"] == final and source["pins"] == [], "Mac convergence differs from the iPhone's final state")
+
+    evidence.run("physical-pin-offline-preflight", preflight, env=env)
+    offline = evidence.raw / "physical-pin-iphone-offline.xcresult"
+    evidence.run("physical-pin-iphone-offline", mobile + ["-resultBundlePath", str(offline),
+                 "-only-testing:" + PIN_OFFLINE_TEST, "test-without-building"], cwd=root,
+                 env=dict(env, TEST_RUNNER_MYRAM_PHYSICAL_PIN_OFFLINE_TOKEN=token,
+                          TEST_RUNNER_MYRAM_PHYSICAL_PIN_EXPECTED_BODY=final), physical_readiness=True)
+    require_single_native_pass(evidence, offline, "physical-pin-iphone-offline")
+    offline_state = read_pin_attachment(export(offline, "physical-pin-offline-export"),
+                                        "physical-pin-offline-source", token)
+    require(offline_state["pins"] == ["Delta"] and offline_state["body"] == final + "\n",
+            "Offline Pin Selection state differs")
+
+    evidence.run("physical-pin-reconnect-preflight", preflight, env=env)
+    reconnect = evidence.raw / "physical-pin-iphone-reconnect.xcresult"
+    reconnect_env = dict(env, MYRAM_PHYSICAL_PIN_EXPECTED_BODY=final,
+                         MYRAM_PHYSICAL_PIN_OFFLINE_BODY=offline_state["body"], MYRAM_PHYSICAL_PIN_OFFLINE_PIN="Delta")
+    with sync_mac_process(evidence, executable, root, reconnect_env, token, "pinreconnect") as (process, log):
+        restored = wait_sync_event(process, log, token, evidence.sha, "restored", 90)
+        require(len(restored) == 1 and restored[0].get("body") == final and pin_list(restored[0]) == []
+                and restored[0].get("gamma_bold") == "true", "Fresh Mac process did not restore exact state")
+        assert_mac_sync_drained(restored[0], offline=True)
+        require(str(uuid.UUID(restored[0]["device"])).upper() == pair.rsplit("|", 1)[1],
+                "Fresh Mac process changed its durable sync identity")
+        pair_events = sync_events(log.read_text(encoding="utf-8", errors="replace"), token, evidence.sha, process.pid)
+        require(len(pair_events) == 1, "Unexpected Mac activity before reconnect")
+        evidence.run("physical-pin-iphone-reconnect", mobile + ["-resultBundlePath", str(reconnect),
+                     "-only-testing:" + PIN_RECONNECT_TEST, "test-without-building"], cwd=root,
+                     env=dict(env, TEST_RUNNER_MYRAM_PHYSICAL_PIN_RECONNECT_TOKEN=token,
+                              TEST_RUNNER_MYRAM_PHYSICAL_SYNC_PAIR=pair,
+                              TEST_RUNNER_MYRAM_PHYSICAL_PIN_OFFLINE_BODY=offline_state["body"]),
+                     physical_readiness=True)
+        events = wait_sync_event(process, log, token, evidence.sha, "drained", 180)
+        require([e.get("event") for e in events] == ["restored", "offline-transfer-received", "drained"],
+                "Reconnect phases missing, duplicated, or out of order")
+        for item in events[1:]:
+            require(item.get("body") == offline_state["body"] and pin_list(item) == ["Delta"]
+                    and item.get("gamma_bold") == "true", "Reconnect delivered a different or duplicated transfer")
+        assert_mac_sync_drained(events[-1])
+        require("legacy_pending_count=0" in events[-1].get("diagnostics", "").splitlines(),
+                "Mac pinned-text journal not drained after reconnect")
+    require_single_native_pass(evidence, reconnect, "physical-pin-iphone-reconnect")
+    print("PASS: live bidirectional Pin Selection/Unpin/Delete, exact Unicode and formatting, "
+          "offline pin, restarts, reconnect and terminal queues", flush=True)
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
@@ -873,7 +1041,7 @@ def main(argv: list[str] | None = None) -> int:
         xcode_version = run_output("xcodebuild", "-version")
         run_output("xcrun", "--find", "xcresulttool")
         print(f"candidate_sha={sha}\nnearby_sha={near_sha}\njava_home={java_home}\n{xcode_version}", flush=True)
-        profile = (SYNC_PROFILE if args.suite == "physical-sync" else
+        profile = (SYNC_PROFILE if args.suite in APPLICATION_SYNC_SUITES else
                    PHYSICAL_PROFILE if args.suite == "physical" else PROFILE)
         simid = None
         booted = True
@@ -920,12 +1088,12 @@ def main(argv: list[str] | None = None) -> int:
                             == set(isolated["generated_changed_files"]),
                             "Generated profile change scope differs from its audit")
                     generated_state = worktree_state(ios_worktree)
-                    expected_id = (SYNC_IOS_ID if args.suite == "physical-sync" else
+                    expected_id = (SYNC_IOS_ID if args.suite in APPLICATION_SYNC_SUITES else
                                    PHYSICAL_IOS_ID if args.suite == "physical" else IDENTITY)
                     require(isolated.get("source_candidate_sha") == sha and isolated.get("profile") == profile
                             and isolated.get("application_identifiers", {}).get("verification_ios") == expected_id
                             and (args.suite != "physical" or isolated.get("transport_mode") == "transportOnly")
-                            and (args.suite != "physical-sync" or (
+                            and (args.suite not in APPLICATION_SYNC_SUITES or (
                                 isolated.get("transport_mode") == "application"
                                 and isolated.get("application_identifiers", {}).get("verification_macos") == SYNC_MAC_ID)),
                             "Disposable Verification identity audit did not match exact candidate")
@@ -944,12 +1112,14 @@ def main(argv: list[str] | None = None) -> int:
                         )
                         (evidence.raw / "physical-device-identity.json").write_text(
                             json.dumps({"iphone": iphone,
-                                        "mac_bundle_id": SYNC_MAC_ID if args.suite == "physical-sync" else PHYSICAL_MAC_ID,
+                                        "mac_bundle_id": SYNC_MAC_ID if args.suite in APPLICATION_SYNC_SUITES else PHYSICAL_MAC_ID,
                                         "iphone_bundle_id": expected_id}) + "\n", encoding="utf-8"
                         )
                         print("PHYSICAL_AUTHORIZATION=Keep the iPhone unlocked during Xcode UI-test initialization. Approve required system prompts yourself; no authentication is automated.", flush=True)
                         if args.suite == "physical-sync":
                             physical_sync_phase(evidence, ios_worktree, scratch, iphone, env)
+                        elif args.suite == "physical-pin-sync":
+                            physical_pin_sync_phase(evidence, ios_worktree, scratch, iphone, env)
                         else:
                             physical_phase(evidence, ios_worktree, scratch, iphone, env)
                     suites = ([] if args.suite in PHYSICAL_SUITES else
