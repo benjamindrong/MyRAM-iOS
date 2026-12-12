@@ -729,23 +729,22 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
     }
 
     private func ownedElement(_ id: String, in surface: UIView) -> NSObject? {
-        var pending: [NSObject] = [surface]
+        guard let window = surface.window, !window.isHidden else { return nil }
+        var pending: [NSObject] = [window]
         var visited = Set<ObjectIdentifier>()
         while let node = pending.popLast() {
             guard visited.insert(ObjectIdentifier(node)).inserted else { continue }
             if let view = node as? UIView {
-                guard !view.isHidden && view.alpha > 0 && view.window === surface.window else { continue }
+                guard !view.isHidden, view.alpha > 0, view.window === window else { continue }
                 pending.append(contentsOf: view.subviews)
             }
             if (node as? UIAccessibilityIdentification)?.accessibilityIdentifier == id { return node }
-            if let explicit = node.accessibilityElements as? [NSObject] {
-                pending.append(contentsOf: explicit)
-            } else {
-                let count = node.accessibilityElementCount()
-                if count > 0 && count != NSNotFound {
-                    for index in 0..<count {
-                        if let child = node.accessibilityElement(at: index) as? NSObject { pending.append(child) }
-                    }
+            pending.append(contentsOf: (node.accessibilityElements ?? []).compactMap { $0 as? NSObject })
+            pending.append(contentsOf: (node.automationElements ?? []).compactMap { $0 as? NSObject })
+            let count = node.accessibilityElementCount()
+            if count > 0 && count != NSNotFound {
+                for index in 0..<count {
+                    if let child = node.accessibilityElement(at: index) as? NSObject { pending.append(child) }
                 }
             }
         }
