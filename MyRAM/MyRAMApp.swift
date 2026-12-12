@@ -66,6 +66,9 @@ struct MyRAMApp: App {
 
     private var notesContent: some View {
         NotesListView(state: notesState)
+#if MYRAM_INSTALLED_UI_VERIFICATION && targetEnvironment(simulator)
+            .environment(\.accessibilityEnabled, true)
+#endif
 #if !targetEnvironment(macCatalyst)
             .environmentObject(externalOpenDispatcher)
             .environmentObject(widgetCoordinator)
