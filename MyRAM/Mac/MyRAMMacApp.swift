@@ -7,10 +7,14 @@ struct MyRAMMacApp: App {
     @NSApplicationDelegateAdaptor(MyRAMMacApplicationDelegate.self) private var applicationDelegate
     var body: some Scene {
         WindowGroup {
+#if DEBUG
             MyRAMMacAppRootFactory.makeRoot(
                 environment: ProcessInfo.processInfo.environment,
                 isXCTestRuntimeLoaded: NSClassFromString("XCTestCase") != nil
             )
+#else
+            MyRAMMacProductionRoot()
+#endif
         }
         .commands {
             CommandGroup(replacing: .appInfo) {
@@ -65,14 +69,17 @@ enum MyRAMMacAboutInformation {
 @MainActor
 final class MyRAMMacApplicationDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
+#if DEBUG
         guard !MacStartupNetworkingPolicy.isHostedTest(
             environment: ProcessInfo.processInfo.environment,
             isXCTestRuntimeLoaded: NSClassFromString("XCTestCase") != nil
         ) else { return }
+#endif
         MyRAMMacProcessSyncCompositionRoot.syncController.stopNetworking()
     }
 }
 
+#if DEBUG
 enum MyRAMMacAppRootFactory {
     static func makeRoot(
         environment: [String: String],
@@ -98,7 +105,9 @@ private struct MyRAMMacHostedTestRoot: View {
     }
 }
 
-private struct MyRAMMacProductionRoot: View {
+#endif
+
+struct MyRAMMacProductionRoot: View {
     @StateObject private var markdownExternalImportCoordinator =
         MacMarkdownExternalImportCoordinator()
     @StateObject private var widgetCoordinator: MyRAMWidgetHostCoordinator
