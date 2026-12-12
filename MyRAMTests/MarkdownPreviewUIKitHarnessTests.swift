@@ -736,8 +736,8 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         XCTAssertEqual(reopened.text, source)
     }
 
-    private func press(_ identifier: String, label: String? = nil) async throws {
-        let button = try await awaitOwnedView(UIButton.self) {
+    private func press(_ identifier: String, label: String? = nil, line: UInt = #line) async throws {
+        let button = try await awaitOwnedView(UIButton.self, line: line) {
             $0.accessibilityIdentifier == identifier && $0.isEnabled && $0.window != nil &&
             (label == nil || $0.accessibilityLabel == label)
         }
@@ -751,12 +751,22 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         }
     }
 
-    private func submitName(_ name: String, placeholder: String) async throws {
+    private func submitName(_ name: String, placeholder: String, previous: String = "") async throws {
         let field = try await awaitOwnedView(UITextField.self) { $0.placeholder == placeholder && $0.isFirstResponder }
+        var presenter = field.window?.rootViewController
+        while let next = presenter?.presentedViewController { presenter = next }
+        let alert = try XCTUnwrap(presenter as? UIAlertController)
+        let creating = placeholder == "Folder Name" && previous.isEmpty
+        XCTAssertEqual(alert.title, placeholder == "Title" ? "Edit Title" : (creating ? "New Folder" : "Rename Folder"))
+        XCTAssertTrue(alert.textFields?.first === field)
+        XCTAssertEqual(field.text, previous)
         field.selectAll(nil)
         field.insertText(name)
         XCTAssertEqual(field.text, name)
+        let action = try XCTUnwrap(alert.actions.first { $0.title == (creating ? "Create" : "Save") })
+        try await waitUntil { action.isEnabled && !alert.isBeingPresented }
         field.insertText("\n")
+        try await waitUntil { alert.presentingViewController == nil && field.window == nil }
     }
 
     func testInstalledNewNoteAndTitles() async throws {
@@ -767,7 +777,7 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         var previous = "Untitled"
         for title in ["Native title verification", "Native title renamed"] {
             try await press("edit-note-title", label: previous)
-            try await submitName(title, placeholder: "Title")
+            try await submitName(title, placeholder: "Title", previous: previous == "Untitled" ? "" : previous)
             _ = try await awaitOwnedView(UIButton.self) {
                 $0.accessibilityIdentifier == "edit-note-title" && $0.accessibilityLabel == title
             }
@@ -788,7 +798,7 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         }
         row.sendActions(for: .primaryActionTriggered)
         try await press("edit-folder-title", label: name)
-        try await submitName("Renamed folder", placeholder: "Folder Name")
+        try await submitName("Renamed folder", placeholder: "Folder Name", previous: name)
         _ = try await awaitOwnedView(UIButton.self) {
             $0.accessibilityIdentifier == "edit-folder-title" && $0.accessibilityLabel == "Renamed folder"
         }
@@ -840,7 +850,11 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
     }
 
     func testInstalledKeyboardDismissal() async throws {
-        let shown = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil)
+        let shown = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil) { notice in
+            guard let end = notice.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue,
+                  let start = notice.userInfo?[UIResponder.keyboardFrameBeginUserInfoKey] as? NSValue else { return false }
+            return end.cgRectValue.height > 0 && end.cgRectValue.minY < start.cgRectValue.maxY
+        }
         let changed = NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidChangeFrameNotification, object: nil, queue: .main) { notice in
             if let value = notice.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue {
                 print("Software keyboard end frame", value.cgRectValue)
@@ -901,11 +915,27 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         XCTAssertTrue(editor.becomeFirstResponder())
         editor.insertText("Durable offline text")
         XCTAssertEqual(editor.text, "Durable offline text")
-        XCTAssertTrue(editor.resignFirstResponder())
-        try await press("topbar-new-note")
-        _ = try await awaitOwnedView(UITextView.self) {
-            $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable && $0.text.isEmpty
+        // Leave the live editor focused so backgrounding must flush pending edits.
+        let application = UIApplication.shared
+        let marker = URL.libraryDirectory.appending(path: "Application Support/editor-backgrounded")
+        let background = expectation(forNotification: UIApplication.didEnterBackgroundNotification, object: application) { _ in
+            do {
+                try Data(String(ProcessInfo.processInfo.processIdentifier).utf8).write(to: marker, options: .withoutOverwriting)
+                return true
+            } catch {
+                XCTFail("Unable to signal background transition: \(error)")
+                return false
+            }
         }
+        let active = expectation(forNotification: UIApplication.didBecomeActiveNotification, object: application)
+        let settings = try XCTUnwrap(URL(string: UIApplication.openSettingsURLString))
+        let opened = await application.open(settings)
+        XCTAssertTrue(opened)
+        await fulfillment(of: [background, active], timeout: 30, enforceOrder: true)
+        XCTAssertEqual(application.applicationState, .active)
+        XCTAssertTrue(editor.window?.isKeyWindow == true)
+        XCTAssertEqual(editor.text, "Durable offline text")
+        try FileManager.default.removeItem(at: marker)
         print("Offline write process", ProcessInfo.processInfo.processIdentifier)
     }
 
@@ -982,12 +1012,15 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         let editor = try await newEditor()
         let surface = try controllerSurface(containing: editor, window: XCTUnwrap(editor.window))
         let picker = try await previewPicker(for: editor)
-        let search = try await awaitOwnedView(UIButton.self) { $0.accessibilityIdentifier == "topbar-search-note" && $0.isEnabled }
+        _ = try await awaitOwnedView(UIButton.self) { $0.accessibilityIdentifier == "topbar-search-note" && $0.isEnabled }
         editor.insertText("First note")
         picker.selectedSegmentIndex = 1
         picker.sendActions(for: .valueChanged)
         _ = try await requireElement("markdown-preview-body", in: surface)
-        try await waitUntil { !search.isEnabled && search.window != nil && !editor.isFirstResponder }
+        _ = try await awaitOwnedView(UIButton.self) {
+            $0.window === surface.window && $0.accessibilityIdentifier == "topbar-search-note" && !$0.isEnabled
+        }
+        XCTAssertFalse(editor.isFirstResponder)
         XCTAssertNil(ownedElement("markdown-preview-fallback", in: surface))
         XCTAssertNil(ownedElement("current-note-search-field", in: surface))
         try await press("topbar-new-note")

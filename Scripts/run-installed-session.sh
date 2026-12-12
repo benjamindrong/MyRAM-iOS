@@ -50,7 +50,7 @@ cleanup() {
     grep -q 'NSPOSIXErrorDomain, code=2' "$work/absence-probe.log" || return 1
   fi
   if [[ "$owned_boot" == true ]]; then
-    xcrun simctl shutdown "$device" || return 1 || return 1
+    xcrun simctl shutdown "$device" || return 1
   fi
   if lsof -nP +D "$work" 2>/dev/null | awk 'NR>1 && $4!="cwd" {active=1} END{exit !active}'; then
     return 1
@@ -181,6 +181,8 @@ for scenario in testInstalledKeyboardDismissal testInstalledOfflineWrite testIns
   if [[ "$scenario" == testInstalledCaptured* ]]; then config="$products/captured.xctestrun"; fi
   case "$scenario" in
     testInstalledCapturedWrite)
+      installed=$(xcrun simctl get_app_container "$device" "$bundle" app)
+      [[ "$(identity "$installed")" == "$(cat "$run/manifests/build-identity.sha256")" ]]
       [[ "$(/usr/libexec/PlistBuddy -c 'Print :MyRAMVerificationOfflineRestore' "$installed/Info.plist")" == true ]]
       if journal_fixture captured >> "$run/raw/journal.log"; then
         captured_ready=true
@@ -193,10 +195,42 @@ for scenario in testInstalledKeyboardDismissal testInstalledOfflineWrite testIns
     testInstalledOfflineRead) journal_fixture check >> "$run/raw/journal.log" ;;
     testInstalledOfflineRecovered) journal_fixture recover >> "$run/raw/journal.log" ;;
   esac
-  python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=180).returncode)' \
-    xcodebuild test-without-building -xctestrun "$config" -destination "platform=iOS Simulator,id=$device" \
-    -parallel-testing-enabled NO "-only-testing:MyRAMTests/MarkdownPreviewUIKitHarnessTests/$scenario" \
-    -resultBundlePath "$run/raw/$scenario.xcresult" > "$run/raw/$scenario.log" 2>&1 || scenario_status=1
+  python3 - "$device" "$bundle" "$scenario" "$config" "$run/raw" > "$run/raw/$scenario.log" 2>&1 <<'PYCASE' || scenario_status=1
+import subprocess, sys, time
+from pathlib import Path
+device, bundle, scenario, config, output = sys.argv[1:]
+command = ["xcodebuild", "test-without-building", "-xctestrun", config,
+           "-destination", "platform=iOS Simulator,id=" + device, "-parallel-testing-enabled", "NO", "-collect-test-diagnostics", "never",
+           "-only-testing:MyRAMTests/MarkdownPreviewUIKitHarnessTests/" + scenario,
+           "-resultBundlePath", output + "/" + scenario + ".xcresult"]
+def simctl(action, *args):
+    return subprocess.check_output(["xcrun", "simctl", action, device, bundle, *args],
+                                   text=True, timeout=20).strip()
+marker = None
+if scenario in ("testInstalledOfflineWrite", "testInstalledCapturedWrite"):
+    marker = Path(simctl("get_app_container", "data")) / "Library/Application Support/editor-backgrounded"
+    if marker.exists() or marker.is_symlink():
+        raise ValueError("Stale lifecycle marker")
+deadline = time.monotonic() + 180
+with subprocess.Popen(command) as test:
+    try:
+        while marker and test.poll() is None and time.monotonic() < deadline:
+            if marker.is_file() and not marker.is_symlink():
+                pid = marker.read_text()
+                if pid:
+                    if not pid.isdecimal() or simctl("launch") != bundle + ": " + pid:
+                        raise ValueError("Did not reactivate the original editor process")
+                    print("Reactivated background editor process", pid, flush=True)
+                    break
+            try:
+                test.wait(timeout=0.1)
+            except subprocess.TimeoutExpired:
+                pass
+        sys.exit(test.wait(timeout=max(0, deadline - time.monotonic())))
+    finally:
+        if test.poll() is None:
+            test.kill()
+PYCASE
   if ! xcrun xcresulttool get test-results tests --path "$run/raw/$scenario.xcresult" > "$run/raw/$scenario.json" ||
      ! jq -e --arg name "$scenario()" '[.. | objects | select(.nodeType? == "Test Case")] |
        length == 1 and .[0].name == $name and .[0].result == "Passed"' "$run/raw/$scenario.json" >/dev/null; then
@@ -205,14 +239,14 @@ for scenario in testInstalledKeyboardDismissal testInstalledOfflineWrite testIns
 done
 python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=150).returncode)' \
   xcodebuild test-without-building -xctestrun "$unit_config" -destination "platform=iOS Simulator,id=$device" \
-  -parallel-testing-enabled NO \
+  -parallel-testing-enabled NO -collect-test-diagnostics never \
   -only-testing:MyRAMTests/MarkdownPreviewUIKitHarnessTests/testInstalledNotesListCreatesAndOpensNativeEditor \
   -only-testing:MyRAMTests/MarkdownPreviewUIKitHarnessTests/testNativeUndoSurvivesProductionResignationAndBothReconciliationPasses \
   -only-testing:MyRAMTests/MarkdownPreviewIntegrationTests \
   -only-testing:MyRAMTests/MarkdownPreviewParserTests \
   -resultBundlePath "$run/raw/test.xcresult" > "$run/raw/test.log" 2>&1
 xcrun xcresulttool get test-results summary --path "$run/raw/test.xcresult" > "$run/raw/test-summary.json"
-jq -e '.result == "Passed" and .passedTests > 1 and .failedTests == 0 and .passedTests == .totalTestCount' "$run/raw/test-summary.json"
+jq -e '.result == "Passed" and .passedTests == 34 and .failedTests == 0 and .passedTests == .totalTestCount' "$run/raw/test-summary.json"
 xcrun xcresulttool get test-results tests --path "$run/raw/test.xcresult" > "$run/raw/test-tree.json"
 for selector in testInstalledNotesListCreatesAndOpensNativeEditor \
   testNativeUndoSurvivesProductionResignationAndBothReconciliationPasses \
@@ -239,6 +273,8 @@ for phase in ("OfflineWrite", "OfflineRead", "OfflineRecovered", "CapturedWrite"
     matches = re.findall(r"^Offline (?:write|read) process (\d+)$", log, re.MULTILINE)
     if len(matches) != 1:
         raise ValueError("Missing unique process record for " + phase)
+    if phase.endswith("Write") and "Reactivated background editor process " + matches[0] not in log:
+        raise ValueError("Missing same-process foreground acceptance")
     results[phase] = int(matches[0])
 if len(set(results.values())) != len(results):
     raise ValueError("Relaunch did not produce distinct app processes")
