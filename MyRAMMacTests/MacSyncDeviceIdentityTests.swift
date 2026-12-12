@@ -166,6 +166,52 @@ final class MacSyncTransportLifecycleTests: XCTestCase {
         controller.stopNetworking()
     }
 
+    // The iPhone binds the connected Mac's candidate only from this session message,
+    // because a relaunched Mac keeps its MCPeerID and discovery can be stale.
+    @MainActor
+    func testVerificationCandidateTravelsInCurrentSessionAnnouncement() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let bundlePath = directory.appendingPathComponent("Verification.bundle")
+        try FileManager.default.createDirectory(at: bundlePath, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let info: [String: Any] = [
+            "CFBundleIdentifier": "com.northsignalstudio.myram.mac.myr227.test.verification",
+            "NSBonjourServices": ["_myr227-test._tcp"],
+            MyRAMSyncRuntimeConfiguration.candidateKey: "live-candidate"
+        ]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: bundlePath.appendingPathComponent("Info.plist"))
+        let container = try makeContainer()
+        let remote = MCPeerID(displayName: "iPhone|\(UUID().uuidString)")
+        var announcements: [SyncPeerBootstrapCapabilityAnnouncement] = []
+        let controller = MacSyncBatchController(
+            context: container.mainContext,
+            conflictStore: SyncConflictStore(fileURL: directory.appendingPathComponent("conflicts.json")),
+            unsentBatchQueueFileURL: directory.appendingPathComponent("unsent.json"), startsNetworking: false,
+            configurationBundle: try XCTUnwrap(Bundle(path: bundlePath.path)),
+            identityProvider: { MacSyncDeviceIdentity(id: UUID(), displayName: "Candidate test") },
+            connectedPeersProvider: { [remote] },
+            sendBatchDataOperation: { data, _, _ in
+                guard let message = try? MultipeerSyncMessageCoding.decodeMessage(from: data),
+                      message.kind == .bootstrapCapability,
+                      let announcement = try? JSONDecoder().decode(
+                        SyncPeerBootstrapCapabilityAnnouncement.self, from: message.payload) else { return }
+                announcements.append(announcement)
+            }
+        )
+        XCTAssertTrue(controller.applicationSyncEnabled)
+        controller.session(controller.retainedSessionForInvitationTests, peer: remote, didChange: .connected)
+        let deadline = Date().addingTimeInterval(2)
+        while announcements.isEmpty, Date() < deadline { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(announcements.map(\.verificationCandidate), ["live-candidate"])
+        XCTAssertNil(SyncPeerBootstrapCapabilityAnnouncement().verificationCandidate)
+        // Older peers omit the field; decoding must still succeed.
+        let older = Data("{\"version\":1,\"structuralMarkSchemaVersion\":1}".utf8)
+        XCTAssertNil(try JSONDecoder().decode(SyncPeerBootstrapCapabilityAnnouncement.self,
+                                              from: older).verificationCandidate)
+        controller.stopNetworking()
+    }
+
     @MainActor
     private func makeLifecycleController(
         container: ModelContainer, event: @escaping (String) -> Void

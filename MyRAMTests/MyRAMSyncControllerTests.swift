@@ -1875,6 +1875,166 @@ final class MyRAMSyncControllerTests: XCTestCase {
             announcement: .init(pinnedTextTransferSchemaVersion: SyncPinnedTextTransferTransportCapability.schemaVersion), currentSession: true)
     }
 
+    // A relaunched Mac keeps its archived MCPeerID, and the browser can report the
+    // previous process's cached discovery record for it. Only the current session's
+    // announcement may name the connected Mac's Verification candidate.
+    func testVerificationPairIgnoresDiscoveryAndUsesCurrentSessionAnnouncement() async throws {
+        let transport = FakeMyRAMSyncTransport(connectedPeers: [])
+        let controller = try makeController(
+            configurationBundle: try makeVerificationCandidateBundle(candidate: "local-candidate"),
+            transport: transport
+        )
+        let deviceID = UUID()
+        let mac = MCPeerID(displayName: "Mac|\(deviceID.uuidString)")
+        let browser = MCNearbyServiceBrowser(peer: MCPeerID(displayName: "iPhone|local"), serviceType: "myr227-test")
+        var staleDiscovery = SyncBatchPeerCapabilityCodec.productionDiscoveryInfo(for: .macResponder)
+        staleDiscovery["candidate-sha"] = "previous-process-candidate"
+        controller.browser(browser, foundPeer: mac, withDiscoveryInfo: staleDiscovery)
+        await waitUntil { controller.availablePeers.contains { $0.peerID == mac } }
+        transport.connectedPeers = [mac]
+        XCTAssertNil(controller.connectedVerificationPair)
+
+        await controller.handleBootstrapCapabilityAnnouncementForTesting(
+            from: mac, announcement: .init(verificationCandidate: "live-candidate"), currentSession: true)
+        XCTAssertEqual(controller.connectedVerificationPair,
+                       "local-candidate|live-candidate|\(deviceID.uuidString)")
+
+        // Later discovery callbacks for the same peer cannot replace the session's value.
+        controller.browser(browser, foundPeer: mac, withDiscoveryInfo: staleDiscovery)
+        controller.browser(browser, lostPeer: mac)
+        await waitUntil { controller.availablePeers.isEmpty }
+        XCTAssertEqual(controller.connectedVerificationPair,
+                       "local-candidate|live-candidate|\(deviceID.uuidString)")
+    }
+
+    func testVerificationPairBelongsOnlyToTheSessionThatAnnouncedIt() async throws {
+        let transport = FakeMyRAMSyncTransport(connectedPeers: [])
+        let controller = try makeController(
+            configurationBundle: try makeVerificationCandidateBundle(candidate: "local-candidate"),
+            transport: transport
+        )
+        let deviceID = UUID()
+        let mac = MCPeerID(displayName: "Mac|\(deviceID.uuidString)")
+        transport.connectedPeers = [mac]
+        await controller.handleBootstrapCapabilityAnnouncementForTesting(
+            from: mac, announcement: .init(verificationCandidate: "first-process"), currentSession: true)
+        XCTAssertEqual(controller.connectedVerificationPair,
+                       "local-candidate|first-process|\(deviceID.uuidString)")
+
+        // The Mac process exits; the same persistent peer reconnects as a new process.
+        transport.connectedPeers = []
+        controller.handlePeerDisconnectForTesting(peerDeviceID: deviceID.uuidString)
+        XCTAssertNil(controller.connectedVerificationPair)
+        transport.connectedPeers = [mac]
+        XCTAssertNil(controller.connectedVerificationPair)
+
+        // Neither an announcement from a retired session nor one without a candidate binds it.
+        await controller.handleBootstrapCapabilityAnnouncementForTesting(
+            from: mac, announcement: .init(verificationCandidate: "first-process"), currentSession: false)
+        await controller.handleBootstrapCapabilityAnnouncementForTesting(
+            from: mac, announcement: .init(), currentSession: true)
+        XCTAssertNil(controller.connectedVerificationPair)
+
+        await controller.handleBootstrapCapabilityAnnouncementForTesting(
+            from: mac, announcement: .init(verificationCandidate: "second-process"), currentSession: true)
+        XCTAssertEqual(controller.connectedVerificationPair,
+                       "local-candidate|second-process|\(deviceID.uuidString)")
+
+        // A peer that is no longer connected never names the pair.
+        transport.connectedPeers = []
+        XCTAssertNil(controller.connectedVerificationPair)
+    }
+
+    func testVerificationPairRequiresExactlyOneConnectedPeer() async throws {
+        let transport = FakeMyRAMSyncTransport(connectedPeers: [])
+        let controller = try makeController(
+            configurationBundle: try makeVerificationCandidateBundle(candidate: "local-candidate"),
+            transport: transport
+        )
+        let deviceID = UUID()
+        let mac = MCPeerID(displayName: "Mac|\(deviceID.uuidString)")
+        let other = MCPeerID(displayName: "iPad|\(UUID().uuidString)")
+        transport.connectedPeers = [mac, other]
+        controller.recordPeerConnectionStateForTesting(.connected, for: mac)
+        controller.recordPeerConnectionStateForTesting(.connected, for: other)
+        await controller.handleBootstrapCapabilityAnnouncementForTesting(
+            from: mac, announcement: .init(verificationCandidate: "live-candidate"),
+            receivedOn: controller.peerConnectionForTesting(mac))
+        // A second connected peer, announced or not, ends exclusive verification.
+        XCTAssertNil(controller.connectedVerificationPair)
+        transport.connectedPeers = [mac]
+        controller.recordPeerConnectionStateForTesting(.notConnected, for: other)
+        XCTAssertEqual(controller.connectedVerificationPair,
+                       "local-candidate|live-candidate|\(deviceID.uuidString)")
+    }
+
+    // The MCSession is reused and a relaunched Mac keeps its MCPeerID, so neither
+    // identifies the process. Only the connection a message arrived on does.
+    func testVerificationPairAndCapabilitiesIgnoreAnnouncementFromEarlierConnectionOfSamePeer() async throws {
+        let transport = FakeMyRAMSyncTransport(connectedPeers: [])
+        let controller = try makeController(
+            configurationBundle: try makeVerificationCandidateBundle(candidate: "local-candidate"),
+            transport: transport
+        )
+        let deviceID = UUID()
+        let mac = MCPeerID(displayName: "Mac|\(deviceID.uuidString)")
+        transport.connectedPeers = [mac]
+        controller.recordPeerConnectionStateForTesting(.connected, for: mac)
+        controller.recordPinnedTextTransferPeerDiscoveryForTesting(deviceID: deviceID.uuidString)
+        let first = try XCTUnwrap(controller.peerConnectionForTesting(mac))
+        await controller.handleBootstrapCapabilityAnnouncementForTesting(
+            from: mac, announcement: .init(verificationCandidate: "first-process"), receivedOn: first)
+        XCTAssertEqual(controller.connectedVerificationPair,
+                       "local-candidate|first-process|\(deviceID.uuidString)")
+
+        // The same MCPeerID reconnects as a new process. Before its own
+        // announcement arrives, the earlier process's value is not current.
+        controller.recordPeerConnectionStateForTesting(.notConnected, for: mac)
+        controller.recordPeerConnectionStateForTesting(.connected, for: mac)
+        let second = try XCTUnwrap(controller.peerConnectionForTesting(mac))
+        XCTAssertNotEqual(first, second)
+        XCTAssertNil(controller.connectedVerificationPair)
+
+        // A message that arrived on the earlier connection but is processed
+        // after the reconnect binds neither the candidate nor capability.
+        await controller.handleBootstrapCapabilityAnnouncementForTesting(
+            from: mac, announcement: .init(pinnedTextTransferSchemaVersion: SyncPinnedTextTransferTransportCapability.schemaVersion,
+                                           verificationCandidate: "first-process"), receivedOn: first)
+        XCTAssertNil(controller.connectedVerificationPair)
+        XCTAssertFalse(controller.hasCurrentSessionPinnedTextTransferSupportForTesting(peer: mac))
+
+        await controller.handleBootstrapCapabilityAnnouncementForTesting(
+            from: mac, announcement: .init(verificationCandidate: "second-process"), receivedOn: second)
+        XCTAssertEqual(controller.connectedVerificationPair,
+                       "local-candidate|second-process|\(deviceID.uuidString)")
+        XCTAssertTrue(controller.hasCurrentSessionPinnedTextTransferSupportForTesting(peer: mac))
+    }
+
+    func testProductionControllerNeverRecordsAnnouncedVerificationCandidate() async throws {
+        let transport = FakeMyRAMSyncTransport(connectedPeers: [])
+        let controller = try makeController(transport: transport)
+        let mac = MCPeerID(displayName: "Mac|\(UUID().uuidString)")
+        transport.connectedPeers = [mac]
+        await controller.handleBootstrapCapabilityAnnouncementForTesting(
+            from: mac, announcement: .init(verificationCandidate: "candidate"), currentSession: true)
+        XCTAssertNil(controller.connectedVerificationPair)
+    }
+
+    private func makeVerificationCandidateBundle(candidate: String) throws -> Bundle {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let bundlePath = directory.appendingPathComponent("Verification.bundle")
+        try FileManager.default.createDirectory(at: bundlePath, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let info: [String: Any] = [
+            "CFBundleIdentifier": "com.northsignalstudio.myram.myr227.test.verification",
+            "NSBonjourServices": ["_myr227-test._tcp"],
+            MyRAMSyncRuntimeConfiguration.candidateKey: candidate
+        ]
+        try PropertyListSerialization.data(fromPropertyList: info, format: .xml, options: 0)
+            .write(to: bundlePath.appendingPathComponent("Info.plist"))
+        return try XCTUnwrap(Bundle(path: bundlePath.path))
+    }
+
     // MARK: - Helpers
 
     private static let remotePeerID = MCPeerID(displayName: "Remote|remote-device")
@@ -1882,12 +2042,14 @@ final class MyRAMSyncControllerTests: XCTestCase {
     private func makeController(
         unsentBatchQueueFileURL: URL? = nil,
         pendingChangesFileURL: URL? = nil,
+        configurationBundle: Bundle = .main,
         transport: FakeMyRAMSyncTransport
     ) throws -> MyRAMSyncController {
         let controller = MyRAMSyncController(
             unsentBatchQueueFileURL: unsentBatchQueueFileURL,
             pendingChangesFileURL: pendingChangesFileURL ?? temporaryQueueFileURL(),
             startsNetworking: false,
+            configurationBundle: configurationBundle,
             transport: transport
         )
         try PinnedTextOutboundOwnerTestHost.attach(to: controller, retainedBy: self)
@@ -2132,6 +2294,8 @@ private final class FakeMyRAMSyncTransport: MyRAMSyncTransporting {
     func hasConnectedPeer(_ peerID: MCPeerID) -> Bool {
         connectedPeers.contains(peerID)
     }
+
+    var currentConnectedPeers: [MCPeerID] { connectedPeers }
 
     func connectedPeers() async -> [MCPeerID] {
         if suspendConnectedPeerLookups {

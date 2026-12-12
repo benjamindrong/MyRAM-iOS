@@ -6,7 +6,6 @@ import CryptoKit
 /// Defaults/preferences and launch arguments cannot enable it in a production app.
 struct MyRAMSyncRuntimeConfiguration {
     static let candidateKey = "MyRAMVerificationCandidateSHA"
-    static let candidateDiscoveryKey = "candidate-sha"
     static let transportOnlyKey = "MyRAMVerificationTransportOnly"
     static let offlineRestoreKey = "MyRAMVerificationOfflineRestore"
     // A bundle may advertise only the service assigned to its registered verification profile.

@@ -189,6 +189,11 @@ struct SyncPeerBootstrapCapabilityAnnouncement: Codable, Equatable, Sendable {
     let version: Int
     let structuralMarkSchemaVersion: Int?
     let pinnedTextTransferSchemaVersion: Int?
+    /// The sender process's Verification candidate; never set by production builds.
+    /// It travels in the session, not in Multipeer discovery info: a relaunched peer
+    /// keeps its archived MCPeerID, so the browser can report an earlier process's
+    /// cached discovery record with no later update for the same peer.
+    let verificationCandidate: String?
 
     init(
         version: Int = Self.currentVersion,
@@ -197,11 +202,13 @@ struct SyncPeerBootstrapCapabilityAnnouncement: Codable, Equatable, Sendable {
                 ? SyncStructuralMarkTransportSchemaVersion.v1.rawValue
                 : nil,
         pinnedTextTransferSchemaVersion: Int? = SyncPinnedTextTransferTransportCapability.isEnabled
-            ? SyncPinnedTextTransferTransportCapability.schemaVersion : nil
+            ? SyncPinnedTextTransferTransportCapability.schemaVersion : nil,
+        verificationCandidate: String? = nil
     ) {
         self.version = version
         self.structuralMarkSchemaVersion = structuralMarkSchemaVersion
         self.pinnedTextTransferSchemaVersion = pinnedTextTransferSchemaVersion
+        self.verificationCandidate = verificationCandidate
     }
 }
 

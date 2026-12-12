@@ -927,6 +927,8 @@ private final class BenchmarkRecordingTransport: MyRAMSyncTransporting {
         connectedPeers.contains(peerID)
     }
 
+    var currentConnectedPeers: [MCPeerID] { connectedPeers }
+
     func send(
         _ data: Data,
         toPeers peers: [MCPeerID],

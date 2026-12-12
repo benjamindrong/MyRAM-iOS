@@ -43,8 +43,10 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
 
     private let runtimeConfiguration: MyRAMSyncRuntimeConfiguration
     private let exclusivePeerCaptureMode: Bool
+    private let verificationCandidate: String?
     var requiresExclusivePeerAuthorization: Bool { exclusivePeerCaptureMode }
     nonisolated private let transportDiagnostics: MyRAMSyncTransportDiagnostics
+    nonisolated private let connectionLedger = SyncPeerConnectionLedger()
     var applicationSyncEnabled: Bool { runtimeConfiguration.applicationSyncEnabled }
 
     private let serviceType = "myram-sync"
@@ -159,6 +161,7 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         // Only validated Verification identities may bind the isolated MPC service.
         let effectiveServiceType = configuration.verificationServiceType ?? serviceType
         runtimeConfiguration = configuration
+        verificationCandidate = configuration.testHostCandidate(bundle: configurationBundle)
         self.exclusivePeerCaptureMode = exclusivePeerCaptureMode
         transportDiagnostics = MyRAMSyncTransportDiagnostics(configuration: configuration)
         let identity = identityProvider()
@@ -168,11 +171,9 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
             securityIdentity: nil,
             encryptionPreference: .required
         )
-        var discoveryInfo = SyncBatchPeerCapabilityCodec.productionDiscoveryInfo(for: .macResponder)
-        discoveryInfo[MyRAMSyncRuntimeConfiguration.candidateDiscoveryKey] = configuration.testHostCandidate(bundle: configurationBundle)
         let retainedAdvertiser = MCNearbyServiceAdvertiser(
             peer: retainedPeerID,
-            discoveryInfo: discoveryInfo,
+            discoveryInfo: SyncBatchPeerCapabilityCodec.productionDiscoveryInfo(for: .macResponder),
             serviceType: effectiveServiceType
         )
         let retainedBrowser = MCNearbyServiceBrowser(
@@ -626,9 +627,32 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         peerCapabilityRegistry.recordBootstrapDiscoveryValue(info[SyncBatchPeerCapabilityCodec.bootstrapDiscoveryInfoKey], forPeerDeviceID: deviceID)
         peerCapabilityRegistry.recordStructuralMarkDiscoveryValue(info[SyncBatchPeerCapabilityCodec.structuralMarkDiscoveryInfoKey], forPeerDeviceID: deviceID)
         peerCapabilityRegistry.bindCurrentSessionV2Support(forPeerDeviceID: deviceID)
+        if connectionLedger.connection(for: peer) == nil {
+            connectionLedger.recordState(.connected, for: peer)
+        }
         await handleBootstrapCapabilityAnnouncement(
             .init(pinnedTextTransferSchemaVersion: SyncPinnedTextTransferTransportCapability.schemaVersion),
-            from: peer, currentSession: true)
+            from: peer, connection: connectionLedger.connection(for: peer))
+    }
+
+    func recordPeerConnectionStateForTesting(_ state: MCSessionState, for peerID: MCPeerID) {
+        connectionLedger.recordState(state, for: peerID)
+    }
+
+    func peerConnectionForTesting(_ peerID: MCPeerID) -> SyncPeerConnectionLedger.Connection? {
+        connectionLedger.connection(for: peerID)
+    }
+
+    func handleBootstrapCapabilityAnnouncementForTesting(
+        from peerID: MCPeerID,
+        announcement: SyncPeerBootstrapCapabilityAnnouncement,
+        receivedOn connection: SyncPeerConnectionLedger.Connection?
+    ) async {
+        await handleBootstrapCapabilityAnnouncement(announcement, from: peerID, connection: connection)
+    }
+
+    func permitsPinnedTextTransferForTesting(with peerID: MCPeerID) -> Bool {
+        permitsPinnedTextTransfer(with: peerID)
     }
 #endif
 
@@ -1819,7 +1843,8 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
     private func sendBootstrapCapabilityAnnouncement(to peerID: MCPeerID) {
         guard applicationSyncEnabled else { return }
         do {
-            let payload = try JSONEncoder().encode(SyncPeerBootstrapCapabilityAnnouncement())
+            let payload = try JSONEncoder().encode(SyncPeerBootstrapCapabilityAnnouncement(
+                verificationCandidate: verificationCandidate))
             let data = try MultipeerSyncMessageCoding.encode(
                 kind: .bootstrapCapability,
                 payload: payload
@@ -1866,10 +1891,12 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         pendingReceivedBootstrapByPeerDeviceID.removeValue(forKey: peerDeviceID)
     }
 
+    /// `connection` is the live connection the announcement arrived on, captured
+    /// when the transport delivered it; nil for any other session.
     private func handleBootstrapCapabilityAnnouncement(
         _ announcement: SyncPeerBootstrapCapabilityAnnouncement,
         from peerID: MCPeerID,
-        currentSession: Bool
+        connection: SyncPeerConnectionLedger.Connection?
     ) async {
         guard announcement.version == SyncPeerBootstrapCapabilityAnnouncement.currentVersion else {
             return
@@ -1880,9 +1907,12 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
             announcement.structuralMarkSchemaVersion,
             forPeerDeviceID: deviceID
         )
-        if currentSession && connectedPeersProvider().contains(peerID) {
+        // A message from an earlier connection of the same MCPeerID can be
+        // processed after a reconnect; it describes the earlier process.
+        if let connection, connectionLedger.isCurrent(connection, for: peerID),
+           connectedPeersProvider().contains(peerID) {
             peerCapabilityRegistry.recordPinnedTextTransferSchemaVersion(
-                announcement.pinnedTextTransferSchemaVersion, forPeerDeviceID: deviceID
+                announcement.pinnedTextTransferSchemaVersion, forPeerDeviceID: deviceID, connection: connection
             )
         }
         if permitsPinnedTextTransfer(with: peerID),
@@ -2099,6 +2129,7 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         return peerCapabilityRegistry.permitsPinnedTextTransfer(
             forPeerDeviceID: MacSyncPeerIdentity(peerID: peerID).deviceID,
             connectedPeerDeviceIDs: connected.map { MacSyncPeerIdentity(peerID: $0).deviceID },
+            currentConnection: connectionLedger.connection(for: peerID),
             activationEnabled: pinnedTextTransferActivationEnabled
         )
     }
@@ -2341,6 +2372,8 @@ extension MacSyncBatchController: SyncConvergenceRemoteAcknowledgementRetaining 
 extension MacSyncBatchController: MCSessionDelegate {
     nonisolated func session(_ session: MCSession, peer peerID: MCPeerID, didChange state: MCSessionState) {
         transportDiagnostics.record("session.callback", session: session, peer: peerID, detail: "state=\(state.rawValue)")
+        // Record transport order before any actor hop can reorder delivery.
+        connectionLedger.recordState(state, for: peerID)
         Task { @MainActor in
             guard networkingLifecycle != .stopped else { return }
             guard session === self.session else {
@@ -2405,6 +2438,7 @@ extension MacSyncBatchController: MCSessionDelegate {
     }
 
     nonisolated func session(_ session: MCSession, didReceive data: Data, fromPeer peerID: MCPeerID) {
+        let receivedOn = connectionLedger.connection(for: peerID)
         Task { @MainActor in
             guard networkingLifecycle != .stopped else { return }
             guard !exclusivePeerCaptureMode ||
@@ -2503,7 +2537,8 @@ extension MacSyncBatchController: MCSessionDelegate {
                     SyncPeerBootstrapCapabilityAnnouncement.self,
                     from: message.payload
                 ) else { return }
-                await handleBootstrapCapabilityAnnouncement(announcement, from: peerID, currentSession: session === self.session)
+                await handleBootstrapCapabilityAnnouncement(
+                    announcement, from: peerID, connection: session === self.session ? receivedOn : nil)
             case .bootstrapSnapshot:
                 guard let snapshot = try? MultipeerSyncMessageCoding.decodeLegacyBootstrapSnapshot(message.payload)
                 else { return }

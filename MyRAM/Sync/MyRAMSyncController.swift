@@ -56,6 +56,8 @@ protocol MyRAMSyncTransporting: AnyObject {
     )
     func connectedPeers() async -> [MCPeerID]
     func hasConnectedPeer(_ peerID: MCPeerID) -> Bool
+    /// The session's connected peers now, for synchronous exclusivity decisions.
+    var currentConnectedPeers: [MCPeerID] { get }
     func send(_ data: Data, toPeers peers: [MCPeerID], mode: MCSessionSendDataMode) async throws
 }
 
@@ -101,6 +103,8 @@ private final class MyRAMMultipeerTransport: MyRAMSyncTransporting {
     func hasConnectedPeer(_ peerID: MCPeerID) -> Bool {
         session.connectedPeers.contains(peerID)
     }
+
+    var currentConnectedPeers: [MCPeerID] { session.connectedPeers }
 
     func send(_ data: Data, toPeers peers: [MCPeerID], mode: MCSessionSendDataMode) async throws {
         try await withCheckedThrowingContinuation { continuation in
@@ -301,6 +305,7 @@ final class MyRAMSyncController: NSObject, ObservableObject {
 
     private let runtimeConfiguration: MyRAMSyncRuntimeConfiguration
     nonisolated private let transportDiagnostics: MyRAMSyncTransportDiagnostics
+    nonisolated private let connectionLedger = SyncPeerConnectionLedger()
     var applicationSyncEnabled: Bool { runtimeConfiguration.applicationSyncEnabled }
 
     private let serviceType = "myram-sync"
@@ -375,7 +380,13 @@ final class MyRAMSyncController: NSObject, ObservableObject {
     private var recoveryRequested = false
     private var hasStartedNetworking = false
     private let verificationCandidate: String?
-    @Published private var discoveredMacCandidateByPeerID: [MCPeerID: String] = [:]
+    /// Verification candidates announced on a live connection, by peer device.
+    /// Discovery info is not used: it can describe an earlier process of a peer
+    /// that kept its MCPeerID. Each value is bound to the connection it arrived
+    /// on, so a reconnect of the same MCPeerID can never read the previous
+    /// process's value. Disconnect also clears it.
+    @Published private var currentSessionVerificationCandidateByPeerDeviceID:
+        [String: (peerID: MCPeerID, candidate: String, connection: SyncPeerConnectionLedger.Connection)] = [:]
     private var pendingIncomingBatchWork: [IncomingBatchWork] = []
     private var isProcessingIncomingBatchWork = false
     private var pendingReceivedBootstrapByPeerDeviceID: [String: PendingReceivedBootstrap] = [:]
@@ -479,12 +490,15 @@ final class MyRAMSyncController: NSObject, ObservableObject {
     }
 
     var connectedVerificationPair: String? {
-        guard let verificationCandidate,
-              session.connectedPeers.count == 1,
-              let peer = session.connectedPeers.first,
-              let peerCandidate = discoveredMacCandidateByPeerID[peer],
-              let peerID = UUID(uuidString: MyRAMPeerIdentity(peerID: peer).deviceID) else { return nil }
-        return "\(verificationCandidate)|\(peerCandidate)|\(peerID.uuidString)"
+        // Verification is exclusive: exactly one connected peer, which announced
+        // its candidate on the connection that is live now.
+        let peers = transport.currentConnectedPeers
+        guard let verificationCandidate, peers.count == 1, let peer = peers.first,
+              let peerID = UUID(uuidString: MyRAMPeerIdentity(peerID: peer).deviceID),
+              let announced = currentSessionVerificationCandidateByPeerDeviceID[peerID.uuidString],
+              announced.peerID == peer,
+              connectionLedger.isCurrent(announced.connection, for: peer) else { return nil }
+        return "\(verificationCandidate)|\(announced.candidate)|\(peerID.uuidString)"
     }
 
     /// No network operations, conflict resolution, queue drains, or writes.
@@ -709,12 +723,40 @@ final class MyRAMSyncController: NSObject, ObservableObject {
         peerCapabilityRegistry.isBootstrapCapabilityResolved(forPeerDeviceID: peerDeviceID)
     }
 
+    /// `currentSession` delivers the announcement on the peer's live connection,
+    /// first recording that connection when the test has not.
     func handleBootstrapCapabilityAnnouncementForTesting(
         from peerID: MCPeerID,
         announcement: SyncPeerBootstrapCapabilityAnnouncement = .init(),
         currentSession: Bool = false
     ) async {
-        await handleBootstrapCapabilityAnnouncement(announcement, from: peerID, currentSession: currentSession)
+        if currentSession, connectionLedger.connection(for: peerID) == nil {
+            connectionLedger.recordState(.connected, for: peerID)
+        }
+        await handleBootstrapCapabilityAnnouncement(announcement, from: peerID,
+            connection: currentSession ? connectionLedger.connection(for: peerID) : nil)
+    }
+
+    func hasCurrentSessionPinnedTextTransferSupportForTesting(peer peerID: MCPeerID) -> Bool {
+        peerCapabilityRegistry.hasCurrentSessionPinnedTextTransferSupport(
+            forPeerDeviceID: MyRAMPeerIdentity(peerID: peerID).deviceID,
+            currentConnection: connectionLedger.connection(for: peerID))
+    }
+
+    func recordPeerConnectionStateForTesting(_ state: MCSessionState, for peerID: MCPeerID) {
+        connectionLedger.recordState(state, for: peerID)
+    }
+
+    func peerConnectionForTesting(_ peerID: MCPeerID) -> SyncPeerConnectionLedger.Connection? {
+        connectionLedger.connection(for: peerID)
+    }
+
+    func handleBootstrapCapabilityAnnouncementForTesting(
+        from peerID: MCPeerID,
+        announcement: SyncPeerBootstrapCapabilityAnnouncement,
+        receivedOn connection: SyncPeerConnectionLedger.Connection?
+    ) async {
+        await handleBootstrapCapabilityAnnouncement(announcement, from: peerID, connection: connection)
     }
 
 #if DEBUG
@@ -2266,16 +2308,19 @@ final class MyRAMSyncController: NSObject, ObservableObject {
         outstandingPinnedTextTransfers.invalidateSession(forPeerDeviceID: peerDeviceID)
         cancelPinnedTextTransferRetry()
         peerCapabilityRegistry.clearCurrentSessionEvidence(forPeerDeviceID: peerDeviceID)
+        currentSessionVerificationCandidateByPeerDeviceID.removeValue(forKey: peerDeviceID)
         bootstrapStateByPeerDeviceID.removeValue(forKey: peerDeviceID)
         inboundFormattingBaselineCoveredNoteIDsByPeerDeviceID[peerDeviceID] = nil
         inboundProtectedBootstrapNoteIDsByPeerDeviceID[peerDeviceID] = nil
         pendingReceivedBootstrapByPeerDeviceID.removeValue(forKey: peerDeviceID)
     }
 
+    /// `connection` is the live connection the announcement arrived on, captured
+    /// when the transport delivered it; nil for any other session.
     private func handleBootstrapCapabilityAnnouncement(
         _ announcement: SyncPeerBootstrapCapabilityAnnouncement,
         from peerID: MCPeerID,
-        currentSession: Bool = false
+        connection: SyncPeerConnectionLedger.Connection?
     ) async {
         guard announcement.version == SyncPeerBootstrapCapabilityAnnouncement.currentVersion else {
             return
@@ -2286,10 +2331,15 @@ final class MyRAMSyncController: NSObject, ObservableObject {
             announcement.structuralMarkSchemaVersion,
             forPeerDeviceID: deviceID
         )
-        if currentSession && transport.hasConnectedPeer(peerID) {
+        // A message from an earlier connection of the same MCPeerID can be
+        // processed after a reconnect; it describes the earlier process.
+        if let connection, connectionLedger.isCurrent(connection, for: peerID), transport.hasConnectedPeer(peerID) {
             peerCapabilityRegistry.recordPinnedTextTransferSchemaVersion(
-                announcement.pinnedTextTransferSchemaVersion, forPeerDeviceID: deviceID
+                announcement.pinnedTextTransferSchemaVersion, forPeerDeviceID: deviceID, connection: connection
             )
+            if verificationCandidate != nil, let candidate = announcement.verificationCandidate {
+                currentSessionVerificationCandidateByPeerDeviceID[deviceID] = (peerID, candidate, connection)
+            }
         }
         if await permitsPinnedTextTransfer(with: peerID),
            bootstrapStateByPeerDeviceID[deviceID]?.snapshot.pinnedTextSchemaVersion == nil {
@@ -2522,6 +2572,8 @@ extension MyRAMSyncController: SyncConvergenceRemoteAcknowledgementRetaining {
 extension MyRAMSyncController: MCSessionDelegate {
     nonisolated func session(_ session: MCSession, peer peerID: MCPeerID, didChange state: MCSessionState) {
         transportDiagnostics.record("session.callback", session: session, peer: peerID, detail: "state=\(state.rawValue)")
+        // Record transport order before any actor hop can reorder delivery.
+        connectionLedger.recordState(state, for: peerID)
         Task { @MainActor in
             recordReconnectState("session.actor.entered", peer: peerID, callbackSession: session, callbackState: state)
             defer {
@@ -2583,6 +2635,7 @@ extension MyRAMSyncController: MCSessionDelegate {
     }
 
     nonisolated func session(_ session: MCSession, didReceive data: Data, fromPeer peerID: MCPeerID) {
+        let receivedOn = connectionLedger.connection(for: peerID)
         Task { @MainActor in
             transportDiagnostics.record("application.received", session: session, peer: peerID, detail: "bytes=\(data.count)")
             guard applicationSyncEnabled else { return }
@@ -2678,7 +2731,8 @@ extension MyRAMSyncController: MCSessionDelegate {
                     SyncPeerBootstrapCapabilityAnnouncement.self,
                     from: message.payload
                 ) else { return }
-                await handleBootstrapCapabilityAnnouncement(announcement, from: peerID, currentSession: session === self.session)
+                await handleBootstrapCapabilityAnnouncement(announcement, from: peerID,
+                    connection: session === self.session ? receivedOn : nil)
             case .bootstrapSnapshot:
                 guard let snapshot = try? MultipeerSyncMessageCoding.decodeLegacyBootstrapSnapshot(message.payload)
                 else { return }
@@ -2719,6 +2773,7 @@ extension MyRAMSyncController: MCSessionDelegate {
         return peerCapabilityRegistry.permitsPinnedTextTransfer(
             forPeerDeviceID: MyRAMPeerIdentity(peerID: peerID).deviceID,
             connectedPeerDeviceIDs: connectedPeers.map { MyRAMPeerIdentity(peerID: $0).deviceID },
+            currentConnection: connectionLedger.connection(for: peerID),
             activationEnabled: canUsePinnedTextTransfer
         )
     }
@@ -2991,11 +3046,6 @@ extension MyRAMSyncController: MCNearbyServiceBrowserDelegate {
             if let existing = availablePeers.first(where: { $0.deviceID == identity.deviceID }),
                existing.peerID != peerID {
                 invitationRoleByPeerID.removeValue(forKey: existing.peerID)
-                discoveredMacCandidateByPeerID.removeValue(forKey: existing.peerID)
-            }
-            if verificationCandidate != nil,
-               SyncBatchPeerCapabilityCodec.invitationRole(from: info) == .macResponder {
-                discoveredMacCandidateByPeerID[peerID] = info?[MyRAMSyncRuntimeConfiguration.candidateDiscoveryKey]
             }
             addOrUpdateAvailablePeer(discoveredPeer)
             // A discovered Mac responder remains a responder for this exact
@@ -3049,7 +3099,6 @@ extension MyRAMSyncController: MCNearbyServiceBrowserDelegate {
             let identity = MyRAMPeerIdentity(peerID: peerID)
             guard availablePeers.contains(where: { $0.deviceID == identity.deviceID && $0.peerID == peerID }) else { return }
             lastConnectionEvent = "Lost \(identity.displayName)"
-            discoveredMacCandidateByPeerID.removeValue(forKey: peerID)
             invitationRoleByPeerID.removeValue(forKey: peerID)
             // Discovery loss cancels a queued retry but never resets the
             // invitation's terminality or replenishes its retry budget.
