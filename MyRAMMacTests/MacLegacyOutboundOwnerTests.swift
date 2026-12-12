@@ -484,6 +484,78 @@ final class MacLegacyOutboundOwnerTests: XCTestCase {
         }
     }
 
+    /// A formatted Unpin is a body insertion plus a structural formatting
+    /// component. A peer's snapshot proves the transfer only when it holds
+    /// every component: the body operation alone, without the transfer's
+    /// mark operations, never retires it. Later legitimate body and
+    /// formatting edits add operations and never remove that proof.
+    func testPendingTransferRetirementRequiresEveryStructuralFormattingOperation() async throws {
+        try await withTransferFixture { sender, conflicts, directory, note, reserver in
+            let context = sender.mainContext
+            let owner = MacLegacyOutboundOwner(context: context, conflictStore: conflicts, deviceID: transferOrigin.uuidString)
+            let plain = try NoteSequenceStateFullBodyIntegration.loadMutationSnapshot(for: note, in: context)
+            let bold = try SyncTextMarkOperation(operationID: await reserver.reserveOperationID(), logicalClock: 1,
+                key: .bold, assignment: .enabled,
+                startAnchor: plain.state.operationAnchor(atVisibleUTF16Offset: 8),
+                endAnchor: plain.state.operationAnchor(atVisibleUTF16Offset: 10))
+            _ = try NoteSequenceStateFullBodyIntegration.stageStructuralFormattingMutation(
+                of: note, expected: plain,
+                finalMarkState: plain.markState.merging(with: SyncTextMarkState(operations: [bold])), in: context)
+            try context.save()
+            let pinCapture = try await captureTransfer(.pinSelection(range: NSRange(location: 8, length: 5),
+                expectedText: "🌱\ne\u{301}"), note: note, context: context, reserver: reserver)
+            XCTAssertTrue(try owner.commitPreparedTransfer(noteID: note.id, .pinSelection(pinCapture)))
+            XCTAssertTrue(try owner.acknowledgeTransfer(.init(delivery: XCTUnwrap(owner.prepareTransferDelivery(noteID: note.id)))))
+            let pin = try XCTUnwrap(pins(note).first)
+            let unpin = try await captureTransfer(.unpinAppend(text: pin.text, formatting: pin.formatting),
+                note: note, context: context, reserver: reserver)
+            XCTAssertTrue(try owner.commitPreparedTransfer(noteID: note.id, .unpin(.init(pin), unpin)))
+            let pending = try XCTUnwrap(owner.pendingTransfer(noteID: note.id))
+            XCTAssertEqual(pending.bodyChanges.count, 2, "The formatted Unpin carries a formatting component")
+
+            // The pre-transfer projection holds neither component.
+            let frozen = try owner.buildProtectedBootstrapSnapshot()
+            XCTAssertNil(try owner.representedPendingTransferDelivery(in: frozen))
+
+            // Body insertion and pin removal present, formatting component absent.
+            let complete = try SyncPeerBootstrapSnapshotPersistence.build(from: context, includePinnedText: true)
+            let frozenNote = try XCTUnwrap(frozen.notes.first { $0.id == note.id })
+            var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(complete)) as? [String: Any])
+            var notes = try XCTUnwrap(object["notes"] as? [[String: Any]])
+            let index = try XCTUnwrap(notes.firstIndex { ($0["id"] as? String) == note.id.uuidString })
+            let frozenObject = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(frozenNote)) as? [String: Any])
+            notes[index]["markStatePayloadData"] = frozenObject["markStatePayloadData"]
+            notes[index]["markRevision"] = frozenObject["markRevision"]
+            object["notes"] = notes
+            let incomplete = try JSONDecoder().decode(SyncPeerBootstrapSnapshot.self,
+                                                      from: JSONSerialization.data(withJSONObject: object))
+            XCTAssertNotEqual(incomplete, complete)
+            XCTAssertNil(try owner.representedPendingTransferDelivery(in: incomplete))
+            XCTAssertNotNil(try owner.pendingTransfer(noteID: note.id))
+
+            // Every component present: the transfer is proven.
+            XCTAssertNotNil(try owner.representedPendingTransferDelivery(in: complete))
+
+            // Later edits: clear the restored bold and extend the body.
+            let current = try NoteSequenceStateFullBodyIntegration.loadMutationSnapshot(for: note, in: context)
+            let end = current.body.utf16.count
+            let clear = try SyncTextMarkOperation(operationID: await reserver.reserveOperationID(),
+                logicalClock: current.markState.nextLogicalClock(), key: .bold, assignment: .clear,
+                startAnchor: current.state.operationAnchor(atVisibleUTF16Offset: end - 5),
+                endAnchor: current.state.operationAnchor(atVisibleUTF16Offset: end))
+            _ = try NoteSequenceStateFullBodyIntegration.stageStructuralFormattingMutation(
+                of: note, expected: current,
+                finalMarkState: current.markState.merging(with: SyncTextMarkState(operations: [clear])), in: context)
+            try context.save()
+            _ = try NoteSequenceStateFullBodyIntegration.replaceBody(of: note, with: note.content + " later", in: context)
+            try context.save()
+            let edited = try SyncPeerBootstrapSnapshotPersistence.build(from: context, includePinnedText: true)
+            let delivery = try XCTUnwrap(owner.representedPendingTransferDelivery(in: edited))
+            XCTAssertTrue(try owner.acknowledgeTransfer(.init(delivery: delivery)))
+            XCTAssertNil(try owner.pendingTransfer(noteID: note.id))
+        }
+    }
+
     func testPendingTransferBootstrapMissingOrContradictoryBaselineFailsClosed() async throws {
         try await withTransferFixture { sender, conflicts, directory, note, reserver in
             let context = sender.mainContext

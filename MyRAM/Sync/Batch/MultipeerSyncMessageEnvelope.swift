@@ -787,19 +787,29 @@ enum SyncPeerBootstrapSnapshotPersistence {
         }
     }
 
-    /// True when the peer's snapshot proves it already holds this transfer's
-    /// exact effects: the transfer's own anchored body operation and its own
-    /// marker identity. Both identities are reserved by the transfer and exist
-    /// nowhere else, so this is proof of incorporation, not a matching string.
-    /// Later edits by anyone (a pin edited or deleted after the pin selection)
-    /// do not undo that proof.
+    /// True when the peer's snapshot proves it durably holds every component
+    /// of this transfer: its own anchored body operation, its own marker
+    /// identity and every one of its structural formatting operations. Each
+    /// identity is reserved by the transfer and exists nowhere else, so this is
+    /// proof of incorporation, not a matching string. Tombstones and mark
+    /// operations are never discarded, so later edits by anyone (a pin edited
+    /// or deleted, formatting changed again) do not undo that proof. Missing or
+    /// unrecognized evidence for any component never proves the transfer.
     static func snapshot(_ snapshot: SyncPeerBootstrapSnapshot, represents transfer: MyRAMPinnedTextTransfer) -> Bool {
-        guard snapshot.pinnedTextSchemaVersion != nil,
+        guard snapshot.pinnedTextSchemaVersion != nil, (1...2).contains(transfer.bodyChanges.count),
               let note = snapshot.notes.first(where: { $0.id == transfer.noteID }), note.deletedAt == nil,
               let pins = note.pinnedText, let markerChange = transfer.markerChanges.first,
               let marker = try? MyRAMSyncPayloadCoding.decodePinnedThought(from: markerChange.payload),
               let state = try? NoteSequenceStatePersistenceCodec.decodeStructurallyValidatedState(
                 record: makeRecord(from: note), noteID: note.id) else { return false }
+        if transfer.bodyChanges.count == 2 {
+            guard case .noteStructuralMarksChanged(let formatting) = transfer.bodyChanges[1].change,
+                  formatting.noteID == transfer.noteID, !formatting.operations.isEmpty,
+                  let marks = try? NoteStructuralFormattingPersistence.decode(record: makeRecord(from: note),
+                                                                              pairedWith: state) else { return false }
+            let held = Set(marks.operations)
+            guard formatting.operations.allSatisfy(held.contains) else { return false }
+        }
         switch transfer.bodyChanges.first?.change {
         case .noteBodyTextInsertedAnchored(let change):
             // Unpin: the pin is gone and the transfer's inserted run exists.
