@@ -627,6 +627,130 @@ final class MacMarkdownPreviewIntegrationTests: XCTestCase {
             XCTAssertFalse(previewScrollView.hasHorizontalScroller)
         }
         XCTAssertEqual(host.state.recorder.onTextChangedCount, 0)
+
+        // Capture the production editor hosted by this exact synthetic window,
+        // not the display, a window chosen by title, or another app.
+        try attachEditorWindow(host.window, named: "MyRAM-Mac-preview-window")
+    }
+
+    private func editorWindowPNG(_ window: NSWindow, content: NSView) throws -> Data {
+        guard window.contentView === content, content.window === window,
+              window.isVisible, !window.isMiniaturized else {
+            throw NSError(domain: "MyRAMTestCapture", code: 1)
+        }
+        content.layoutSubtreeIfNeeded()
+        let bounds = content.bounds
+        guard !bounds.isEmpty else {
+            throw NSError(domain: "MyRAMTestCapture", code: 1)
+        }
+        let bitmap = try XCTUnwrap(content.bitmapImageRepForCachingDisplay(in: bounds))
+        content.cacheDisplay(in: bounds, to: bitmap)
+        let png = try XCTUnwrap(bitmap.representation(using: .png, properties: [:]))
+        guard bitmap.pixelsWide > 0, bitmap.pixelsHigh > 0, !png.isEmpty else {
+            throw NSError(domain: "MyRAMTestCapture", code: 1)
+        }
+        return png
+    }
+
+    private func attachEditorWindow(_ window: NSWindow, named name: String) throws {
+        let content = try XCTUnwrap(window.contentView)
+        let png = try editorWindowPNG(window, content: content)
+        let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    func testEditorWindowCaptureExcludesOverlappingWindowAndRejectsWrongTarget() throws {
+        // Inverse spatial patterns are independent of display color transforms
+        // and avoid editor caret/selection changes between captures.
+        let frame = NSRect(x: 100, y: 100, width: 160, height: 120)
+        func makeWindow(inverted: Bool) -> (NSWindow, NSView) {
+            let window = NSWindow(contentRect: frame, styleMask: [.borderless],
+                                  backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.isOpaque = true
+            let background = inverted ? NSColor.white : NSColor.black
+            let foreground = inverted ? NSColor.black : NSColor.white
+            window.backgroundColor = background
+            let content = NSView(frame: NSRect(origin: .zero, size: frame.size))
+            content.wantsLayer = true
+            content.layer?.backgroundColor = background.cgColor
+            let left = NSView(frame: NSRect(x: 0, y: 0, width: frame.width / 2, height: frame.height))
+            left.wantsLayer = true
+            left.layer?.backgroundColor = foreground.cgColor
+            content.addSubview(left)
+            window.contentView = content
+            return (window, content)
+        }
+        func pixel(_ image: NSBitmapImageRep, _ x: Int, _ y: Int) throws -> NSColor {
+            try XCTUnwrap(image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB))
+        }
+        func distance(_ a: NSColor, _ b: NSColor) -> CGFloat {
+            [abs(a.redComponent - b.redComponent), abs(a.greenComponent - b.greenComponent),
+             abs(a.blueComponent - b.blueComponent), abs(a.alphaComponent - b.alphaComponent)].max() ?? 1
+        }
+        func validatePattern(_ image: NSBitmapImageRep, inverted: Bool, label: String) throws {
+            guard image.pixelsWide >= 8, image.pixelsHigh >= 8 else {
+                throw NSError(domain: "MyRAMTestCapture", code: 2,
+                              userInfo: [NSLocalizedDescriptionKey: "Invalid synthetic image dimensions: \(label)"])
+            }
+            func brightness(_ color: NSColor) -> CGFloat {
+                (color.redComponent + color.greenComponent + color.blueComponent) / 3
+            }
+            for row in [image.pixelsHigh / 4, image.pixelsHigh / 2, image.pixelsHigh * 3 / 4] {
+                let left = try pixel(image, image.pixelsWide / 4, row)
+                let right = try pixel(image, image.pixelsWide * 3 / 4, row)
+                let contrast = inverted ? brightness(right) - brightness(left) : brightness(left) - brightness(right)
+                print("Synthetic \(label) row=\(row) left=\(left) right=\(right) contrast=\(contrast)")
+                guard left.alphaComponent > 0.9, right.alphaComponent > 0.9, contrast.isFinite, contrast > 0.5 else {
+                    throw NSError(domain: "MyRAMTestCapture", code: 3,
+                                  userInfo: [NSLocalizedDescriptionKey: "Synthetic \(label) has invalid or reversed spatial pattern"])
+                }
+            }
+        }
+        let (target, content) = makeWindow(inverted: false)
+        let (covering, marker) = makeWindow(inverted: true)
+        defer {
+            covering.close()
+            target.close()
+        }
+        target.orderFrontRegardless()
+        target.displayIfNeeded()
+        drainMainRunLoop()
+        let before = try XCTUnwrap(NSBitmapImageRep(data: editorWindowPNG(target, content: content)))
+        try validatePattern(before, inverted: false, label: "target-before-overlap")
+
+        covering.level = .floating
+        covering.setFrame(target.frame, display: true)
+        covering.orderFrontRegardless()
+        covering.displayIfNeeded()
+        drainMainRunLoop()
+        XCTAssertTrue(covering.isVisible)
+        XCTAssertGreaterThan(covering.level.rawValue, target.level.rawValue)
+        XCTAssertEqual(covering.frame, target.frame)
+        let foreign = try XCTUnwrap(NSBitmapImageRep(data: editorWindowPNG(covering, content: marker)))
+        try validatePattern(foreign, inverted: true, label: "covering-window")
+
+        let after = try XCTUnwrap(NSBitmapImageRep(data: editorWindowPNG(target, content: content)))
+        try validatePattern(after, inverted: false, label: "target-after-overlap")
+        XCTAssertEqual(after.pixelsWide, before.pixelsWide)
+        XCTAssertEqual(after.pixelsHigh, before.pixelsHigh)
+        guard after.pixelsWide == before.pixelsWide, after.pixelsHigh == before.pixelsHigh else { return }
+        // Every decoded pixel must remain stable, not just the center or a hash.
+        for y in 0..<after.pixelsHigh {
+            for x in 0..<after.pixelsWide {
+                let expected = try pixel(before, x, y)
+                let actual = try pixel(after, x, y)
+                guard distance(actual, expected) <= 0.05 else {
+                    XCTFail("Target pixel changed or covering marker leaked at (\(x), \(y)): \(expected) -> \(actual)")
+                    return
+                }
+            }
+        }
+        XCTAssertThrowsError(try editorWindowPNG(target, content: marker))
+        target.orderOut(nil)
+        XCTAssertThrowsError(try editorWindowPNG(target, content: content))
     }
 
     // MARK: - MYR-196 Production mode binding
