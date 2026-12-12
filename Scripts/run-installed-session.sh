@@ -34,33 +34,8 @@ bundle=${NATIVE_UI_BUNDLE:?Missing scoped bundle identity}
 printf '%s\n' "$candidate" > "$run/manifests/candidate-sha.txt"
 printf '%s\n' "$work" > "$run/manifests/disposable-path.txt"
 initial=$(cat "$run/raw/device-initial.json")
-owned_boot=false
-owned_app=false
-cleanup() {
-  local verdict=$?
-  set +e
-  cd "$source_root" || return 1
-  if [[ "$owned_app" == true ]]; then
-    local installed
-    if installed=$(xcrun simctl get_app_container "$device" "$bundle" app 2>"$work/container-probe.log"); then
-      [[ "$(identity "$installed")" == "$(cat "$run/manifests/build-identity.sha256")" ]] || return 1
-      xcrun simctl uninstall "$device" "$bundle" || return 1
-    fi
-    if xcrun simctl get_app_container "$device" "$bundle" app > "$work/absence-probe.log" 2>&1; then return 1; fi
-    grep -q 'NSPOSIXErrorDomain, code=2' "$work/absence-probe.log" || return 1
-  fi
-  if [[ "$owned_boot" == true ]]; then
-    xcrun simctl shutdown "$device" || return 1
-  fi
-  if lsof -nP +D "$work" 2>/dev/null | awk 'NR>1 && $4!="cwd" {active=1} END{exit !active}'; then
-    return 1
-  fi
-  python3 "$source_root/Scripts/retire-verification-worktree.py" "$work" "$run" "$candidate" || return 1
-  rm -r "$work" || return 1
-  printf '%s\n' 'Disposable installation removed and original simulator state restored.'
-  return "$verdict"
-}
-trap 'cleanup > "$run/raw/cleanup.log" 2>&1' EXIT
+# The supervisor owns installation, simulator, and scratch retirement under
+# the device lock, including when this worker is interrupted.
 trap 'exit 130' INT
 trap 'exit 143' TERM
 git clone --quiet --shared --no-checkout "$source_root" "$work/repository"
@@ -69,7 +44,6 @@ cd "$work/source"
 if [[ "$(jq -r .state <<< "$initial")" == Shutdown ]]; then
   : > "$run/manifests/boot-intent"
   xcrun simctl boot "$device"
-  owned_boot=true
   xcrun simctl bootstatus "$device" -b > "$run/raw/boot.log" 2>&1
 fi
 scope="${owner:0:8}"
@@ -113,7 +87,6 @@ identity() {
   (cd "$1" && shasum -a 256 Info.plist MyRAM PlugIns/MyRAMTests.xctest/MyRAMTests)
 }
 identity "$app" > "$run/manifests/build-identity.sha256"
-owned_app=true
 xcrun simctl install "$device" "$app"
 installed=$(xcrun simctl get_app_container "$device" "$bundle" app)
 identity "$installed" > "$run/manifests/installed-identity.sha256"
