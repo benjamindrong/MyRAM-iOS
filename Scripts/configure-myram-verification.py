@@ -573,6 +573,12 @@ def audit(root: Path, identity: dict[str, Any], source_sha: str, fixture: dict[s
     }
     expected_changed_files = (FIXED_CHANGED_FILES | EXPECTED_STORAGE_ROOT_FILES
                               | EXPECTED_TEST_STORAGE_ROOT_FILES)
+    if profile == "automated" and re.fullmatch(r"com\.northsignalstudio\.myram\.automated\.verification\.s[0-9a-f]{8}", ios["app_bundle_identifier"]):
+        runtime = "MyRAM/Sync/MyRAMSyncRuntimeConfiguration.swift"
+        expected_changed_files = expected_changed_files | {runtime}
+        registration = f'"{ios["app_bundle_identifier"]}": "{identity["multipeer_service_type"]}",'
+        if (root / runtime).read_text().count(registration) != 1 or ios_plist.get("MyRAMVerificationOfflineRestore") is not True:
+            fail("Scoped simulator registration or offline guard is missing.")
     if changed_files != expected_changed_files:
         fail(
             "Generated change surface drifted. "
