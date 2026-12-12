@@ -170,12 +170,20 @@ else:
 print(mode, "verified isolated journal")
 PYJOURNAL
 }
+focus=${MYRAM_INSTALLED_FOCUS:-all}
+case "$focus" in
+  all|controls) printf '%s\n' "$focus" > "$run/manifests/test-scope.txt" ;;
+  *) exit 2 ;;
+esac
 scenario_status=0
 captured_ready=false
-for scenario in testInstalledKeyboardDismissal testInstalledOfflineWrite testInstalledOfflineRead testInstalledOfflineRecovered \
+for scenario in testInstalledAccessibleFormatting testInstalledKeyboardDismissal testInstalledOfflineWrite testInstalledOfflineRead testInstalledOfflineRecovered \
   testInstalledHeadingAndList testInstalledNestedList testInstalledPreviewSearchAndSelection testInstalledRapidToggle \
   testInstalledNewNoteAndTitles testInstalledFolderRename testInstalledListDiagnostics testInstalledEditorDiagnostics \
   testInstalledFormattingOverflow testInstalledRenderedPreview testInstalledCapturedWrite testInstalledCapturedRead; do
+  if [[ "$focus" == controls ]]; then
+    case "$scenario" in testInstalledKeyboardDismissal|testInstalledRapidToggle) continue ;; esac
+  fi
   config="$unit_config"
   if [[ "$scenario" == testInstalledOffline* ]]; then config="$products/offline.xctestrun"; fi
   if [[ "$scenario" == testInstalledCaptured* ]]; then config="$products/captured.xctestrun"; fi
@@ -252,6 +260,7 @@ PYCASE
     scenario_status=1
   fi
 done
+if [[ "$focus" == all ]]; then
 python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=150).returncode)' \
   xcodebuild test-without-building -xctestrun "$unit_config" -destination "platform=iOS Simulator,id=$device" \
   -parallel-testing-enabled NO -collect-test-diagnostics never \
@@ -277,6 +286,7 @@ for image in "${attachments[@]}"; do
 done
 ! cmp -s "${attachments[0]}" "${attachments[1]}"
 (cd "$run" && shasum -a 256 raw/attachments/* > manifests/PNG-SHA256SUMS && shasum -a 256 -c manifests/PNG-SHA256SUMS)
+fi
 
 python3 - "$run/raw" <<'PYPROCESSES'
 import json, re, sys

@@ -1471,7 +1471,8 @@ struct NotesListView: View {
     private func folderRow(_ folder: Folder) -> some View {
         let noteCount = vm.activeNoteCount(in: folder)
 
-        return NativeEditorButton(identifier: "folder-row-"+folder.id.uuidString, title: folder.name) {
+        return NativeEditorButton(identifier: "folder-row-" + folder.id.uuidString, title: folder.name,
+                                  value: noteCount == 1 ? "1 note" : "\(noteCount) notes") {
             if editMode.isEditing { return }
             vm.openFolder(folder)
             selectedNoteIDs.removeAll()
@@ -1534,7 +1535,9 @@ struct NotesListView: View {
                         .highPriorityGesture(noteLongPressGesture(for: note))
                 }
             } else {
-                NativeEditorButton(identifier: "note-row-"+note.id.uuidString, title: note.title.isEmpty ? "Untitled" : note.title) {
+                NativeEditorButton(identifier: "note-row-" + note.id.uuidString,
+                                   title: note.title.isEmpty ? "Untitled" : note.title,
+                                   value: noteRowAccessibilityValue(for: note)) {
                     handleNotePrimaryAction(note)
                 } label: {
                     noteRowContent(note)
@@ -1547,6 +1550,20 @@ struct NotesListView: View {
         .listRowSeparatorTint(.secondary.opacity(0.3))
         .listRowBackground(Color.clear)
 #endif
+    }
+
+    private func noteRowAccessibilityValue(for note: Note) -> String? {
+        var details: [String] = []
+        if let folder = pinnedNoteFolderHint(for: note) {
+            details.append("Pinned note from " + folder)
+        } else if note.isPinned == true {
+            details.append("Pinned")
+        }
+        let pinned = pinnedThoughtPreviewText(for: note)
+        if !pinned.isEmpty { details.append("Pinned text: " + pinned) }
+        let preview = noteContentPreviewText(for: note)
+        if !preview.isEmpty { details.append(preview) }
+        return details.isEmpty ? nil : details.joined(separator: ", ")
     }
 
     private func noteRowContent(_ note: Note) -> some View {

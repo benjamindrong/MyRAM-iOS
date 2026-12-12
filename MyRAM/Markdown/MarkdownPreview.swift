@@ -693,20 +693,34 @@ private struct NativePreviewText: UIViewRepresentable {
     var spoken: String? = nil
     var bold = false
 
-    func makeUIView(context: Context) -> UILabel {
-        let label = UILabel()
-        label.numberOfLines = 0
-        label.adjustsFontForContentSizeCategory = true
-        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        return label
+    func makeUIView(context: Context) -> UITextView {
+        let text = UITextView()
+        text.isEditable = false
+        text.isSelectable = true
+        text.isScrollEnabled = false
+        text.backgroundColor = .clear
+        text.textContainerInset = .zero
+        text.textContainer.lineFragmentPadding = 0
+        text.adjustsFontForContentSizeCategory = true
+        text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return text
     }
 
-    func updateUIView(_ label: UILabel, context: Context) {
-        let font = UIFont.preferredFont(forTextStyle: style)
-        label.font = bold ? UIFont(descriptor: font.fontDescriptor.withSymbolicTraits(.traitBold) ?? font.fontDescriptor, size: 0) : font
-        label.attributedText = NSAttributedString(content)
-        label.accessibilityIdentifier = identifier
-        label.accessibilityLabel = spoken ?? String(content.characters)
+    func updateUIView(_ text: UITextView, context: Context) {
+        let font = UIFont.preferredFont(forTextStyle: style, compatibleWith: text.traitCollection)
+        let descriptor = font.fontDescriptor.withSymbolicTraits(.traitBold) ?? font.fontDescriptor
+        let base = bold ? UIFont(descriptor: descriptor, size: 0) : font
+        let rendered = NSMutableAttributedString(attributedString: NSAttributedString(content))
+        let range = NSRange(location: 0, length: rendered.length)
+        rendered.addAttributes([.font: base, .foregroundColor: UIColor.label], range: range)
+        // Reassigning attributedText on unrelated SwiftUI updates clears the selection.
+        if !rendered.isEqual(to: text.attributedText) {
+            text.attributedText = rendered
+        }
+        text.accessibilityIdentifier = identifier
+        text.accessibilityLabel = spoken ?? String(content.characters)
+        if bold { text.accessibilityTraits.insert(.header) }
+        else { text.accessibilityTraits.remove(.header) }
     }
 }
 #endif

@@ -697,6 +697,42 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         XCTAssertNil(ownedElement("keyboard-control-overflow-panel", in: surface))
     }
 
+    func testInstalledAccessibleFormatting() async throws {
+        let editor = try await newEditor()
+        XCTAssertTrue(editor.becomeFirstResponder())
+        let toggle = try await awaitOwnedView(UIButton.self) {
+            $0.accessibilityIdentifier == "keyboard-control-overflow-toggle" && $0.isEnabled
+        }
+        XCTAssertTrue(toggle.isAccessibilityElement)
+        XCTAssertTrue(toggle.accessibilityTraits.contains(.button))
+        XCTAssertEqual(toggle.accessibilityLabel, "Show Formatting")
+        XCTAssertTrue(toggle.accessibilityActivate())
+        let bold = try await awaitOwnedView(UIButton.self) { $0.accessibilityIdentifier == "format-bold-toggle" }
+        XCTAssertEqual(bold.accessibilityLabel, "Bold")
+        XCTAssertFalse(bold.isSelected)
+        XCTAssertTrue(bold.accessibilityActivate())
+        try await waitUntil { bold.isSelected && bold.accessibilityTraits.contains(.selected) }
+        let font = try XCTUnwrap(editor.typingAttributes[.font] as? UIFont)
+        XCTAssertTrue(font.fontDescriptor.symbolicTraits.contains(.traitBold))
+        bold.sendActions(for: .primaryActionTriggered)
+        try await waitUntil { !bold.isSelected && !bold.accessibilityTraits.contains(.selected) }
+        XCTAssertEqual(toggle.accessibilityLabel, "Hide Formatting")
+        XCTAssertTrue(toggle.accessibilityActivate())
+        try await waitUntil { bold.window == nil }
+    }
+
+    private func assertSelectable(_ element: NSObject, expected: String) throws {
+        let text = try XCTUnwrap(element as? UITextView)
+        XCTAssertTrue(text.isSelectable && text.isUserInteractionEnabled)
+        XCTAssertFalse(text.isEditable)
+        XCTAssertFalse(text.isScrollEnabled)
+        XCTAssertEqual(text.text, expected)
+        text.selectedRange = NSRange(location: 0, length: expected.utf16.count)
+        let selection = try XCTUnwrap(text.selectedTextRange)
+        XCTAssertEqual(text.text(in: selection), expected)
+        text.selectedRange = NSRange(location: 0, length: 0)
+    }
+
     func testInstalledRenderedPreview() async throws {
         let window = try await awaitOwnedView(UIWindow.self) { $0.isKeyWindow }
         let create = try await awaitOwnedView(UIButton.self) {
@@ -726,6 +762,7 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         for (id, label) in [("0-0", "Name"), ("0-1", "Status"), ("1-0", "Alpha"), ("1-1", "Ready"), ("2-0", "Beta"), ("2-1", "Pending")] {
             let cell = try await requireElement("markdown-preview-table-cell-" + id, in: surface)
             XCTAssertEqual(cell.accessibilityLabel, label)
+            try assertSelectable(cell, expected: label)
         }
         XCTAssertNil(ownedElement("markdown-preview-fallback", in: surface))
         picker.selectedSegmentIndex = 0
@@ -833,7 +870,9 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         let row = try await awaitOwnedView(UIButton.self) {
             $0.accessibilityIdentifier?.hasPrefix("folder-row-") == true && $0.accessibilityLabel == name
         }
-        row.sendActions(for: .primaryActionTriggered)
+        XCTAssertTrue(row.isAccessibilityElement && row.accessibilityTraits.contains(.button))
+        XCTAssertEqual(row.accessibilityValue, "0 notes")
+        XCTAssertTrue(row.accessibilityActivate())
         try await press("edit-folder-title", label: name)
         try await submitName("Renamed folder", placeholder: "Folder Name", previous: name)
         _ = try await awaitOwnedView(UIButton.self) {
@@ -998,7 +1037,13 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         }
         let surface = try XCTUnwrap(row.window?.rootViewController?.view)
         XCTAssertEqual(ownedElement("startup-retry-sync", in: surface) == nil, recovered)
-        row.sendActions(for: .primaryActionTriggered)
+        XCTAssertTrue(row.isAccessibilityElement && row.accessibilityTraits.contains(.button))
+        XCTAssertEqual(row.accessibilityValue, "Durable offline text")
+        if recovered {
+            XCTAssertTrue(row.accessibilityActivate())
+        } else {
+            row.sendActions(for: .primaryActionTriggered)
+        }
         let editor = try await awaitOwnedView(UITextView.self) { $0.accessibilityIdentifier == "note-editor-native-input" }
         XCTAssertEqual(editor.text, "Durable offline text")
         print("Offline read process", ProcessInfo.processInfo.processIdentifier)
@@ -1029,8 +1074,10 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
             var labels = [String]()
             while let view = pending.popLast() {
                 guard !view.isHidden, view.alpha > 0 else { continue }
-                if view.accessibilityIdentifier == id, let label = view as? UILabel {
-                    labels.append(try XCTUnwrap(label.accessibilityLabel))
+                if view.accessibilityIdentifier == id, let label = view as? UITextView {
+                    let spoken = try XCTUnwrap(label.accessibilityLabel)
+                    labels.append(spoken)
+                    try assertSelectable(label, expected: String(spoken.drop(while: { $0 != " " }).dropFirst()))
                 }
                 pending.append(contentsOf: view.subviews)
             }
@@ -1039,6 +1086,7 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         if source.hasPrefix("#") {
             let heading = try await requireElement("markdown-preview-heading", in: surface)
             XCTAssertEqual(heading.accessibilityLabel, "Header Title")
+            try assertSelectable(heading, expected: "Header Title")
         }
         XCTAssertNil(ownedElement("markdown-preview-fallback", in: surface))
     }
@@ -1064,9 +1112,11 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         picker.selectedSegmentIndex = 1
         picker.sendActions(for: .valueChanged)
         _ = try await requireElement("markdown-preview-body", in: surface)
-        _ = try await awaitOwnedView(UIButton.self) {
+        let disabled = try await awaitOwnedView(UIButton.self) {
             $0.window === surface.window && $0.accessibilityIdentifier == "topbar-search-note" && !$0.isEnabled
         }
+        XCTAssertTrue(disabled.accessibilityTraits.contains(.notEnabled))
+        XCTAssertFalse(disabled.accessibilityActivate())
         XCTAssertFalse(editor.isFirstResponder)
         XCTAssertNil(ownedElement("markdown-preview-fallback", in: surface))
         XCTAssertNil(ownedElement("current-note-search-field", in: surface))

@@ -2312,7 +2312,9 @@ struct NoteEditorView: View {
         isStrikethroughLabel: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
-        NativeEditorButton(identifier: identifier, title: label, selected: isActive, action: action) {
+        let names = ["format-bold-toggle": "Bold", "format-italic-toggle": "Italic",
+                     "format-underline-toggle": "Underline", "format-strikethrough-toggle": "Strikethrough"]
+        return NativeEditorButton(identifier: identifier, title: names[identifier] ?? label, selected: isActive, action: action) {
             Text(label)
                 .font(.headline.weight(.semibold))
                 .strikethrough(isStrikethroughLabel)
@@ -5004,18 +5006,32 @@ func chromeAccentPinnedShineGradient(for colorScheme: ColorScheme) -> LinearGrad
 }
 
 /// A real control with SwiftUI chrome and a stable UIKit primary action.
+private final class EditorActionButton: UIButton {
+    override func accessibilityActivate() -> Bool {
+        guard isEnabled, isUserInteractionEnabled, !isHidden, window != nil else { return false }
+        sendActions(for: .primaryActionTriggered)
+        return true
+    }
+
+    override var isHighlighted: Bool {
+        didSet { alpha = isHighlighted ? 0.55 : 1 }
+    }
+}
+
 struct NativeEditorButton<Label: View>: UIViewRepresentable {
     let identifier: String
     let title: String
-    var selected = false
+    let value: String?
+    let selected: Bool
     let action: () -> Void
     @ViewBuilder let label: () -> Label
     @Environment(\.isEnabled) private var enabled
 
-    init(identifier: String, title: String, selected: Bool = false,
+    init(identifier: String, title: String, value: String? = nil, selected: Bool = false,
          action: @escaping () -> Void, @ViewBuilder label: @escaping () -> Label) {
         self.identifier = identifier
         self.title = title
+        self.value = value
         self.selected = selected
         self.action = action
         self.label = label
@@ -5028,9 +5044,12 @@ struct NativeEditorButton<Label: View>: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeUIView(context: Context) -> UIButton {
-        let button = UIButton(type: .custom, primaryAction: UIAction { [weak coordinator = context.coordinator] _ in
+        let button = EditorActionButton(frame: .zero)
+        button.isAccessibilityElement = true
+        button.addAction(UIAction { [weak coordinator = context.coordinator, weak button] _ in
+            guard button?.isEnabled == true else { return }
             coordinator?.action?()
-        })
+        }, for: .primaryActionTriggered)
         return button
     }
 
@@ -5047,13 +5066,16 @@ struct NativeEditorButton<Label: View>: UIViewRepresentable {
         button.isSelected = selected
         button.accessibilityIdentifier = identifier
         button.accessibilityLabel = title
-        let configuration = UIHostingConfiguration { label() }.margins(.all, 0)
+        button.accessibilityValue = value
+        button.accessibilityTraits = [.button]
+        if selected { button.accessibilityTraits.insert(.selected) }
+        if !enabled { button.accessibilityTraits.insert(.notEnabled) }
+        let configuration = UIHostingConfiguration { label().disabled(!enabled) }.margins(.all, 0)
         if let content = button.subviews.first(where: { $0 is UIContentView }) as? UIContentView {
             content.configuration = configuration
         } else {
             let content = configuration.makeContentView()
             content.isUserInteractionEnabled = false
-            content.accessibilityElementsHidden = true
             content.frame = button.bounds
             content.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             button.addSubview(content)
