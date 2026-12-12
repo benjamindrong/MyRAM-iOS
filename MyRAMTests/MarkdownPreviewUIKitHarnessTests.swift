@@ -621,6 +621,7 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         XCTAssertEqual(invocationCount, 1)
     }
 
+#if DEBUG && targetEnvironment(simulator) && MYRAM_INSTALLED_VERIFICATION
     func testInstalledNotesListCreatesAndOpensNativeEditor() async throws {
         let window = try await awaitOwnedView(UIWindow.self) { $0.isKeyWindow }
         let create = try await awaitOwnedView(UIButton.self) {
@@ -637,7 +638,7 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         let source = "| Name | Status |\n| --- | --- |\n| Alpha | Ready |\n| Beta | Pending |"
         editor.insertText(source)
         XCTAssertEqual(editor.text, source)
-        try await Task.sleep(for: .milliseconds(250))
+        try await waitUntil { editor.window === window && editor.isFirstResponder && editor.text == source }
         let after = try renderedOwnedSurface(try controllerSurface(containing: editor, window: window), window: window)
         XCTAssertNotEqual(before, after)
         for (name, png) in [("notes-list", before), ("native-note-editor", after)] {
@@ -654,11 +655,12 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         XCTAssertEqual(picker.selectedSegmentIndex, 0)
         picker.selectedSegmentIndex = 1
         picker.sendActions(for: .valueChanged)
-        try await Task.sleep(for: .seconds(1))
+        try await waitUntil { !editor.isFirstResponder && picker.selectedSegmentIndex == 1 }
         XCTAssertEqual(picker.selectedSegmentIndex, 1)
         XCTAssertFalse(editor.isFirstResponder)
         picker.selectedSegmentIndex = 0
         picker.sendActions(for: .valueChanged)
+        try await waitUntil { picker.selectedSegmentIndex == 0 && self.ownedElement("markdown-preview-body", in: window) == nil }
         let reopened = try await awaitOwnedView(UITextView.self) {
             $0.window === window && $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable
         }
@@ -677,6 +679,9 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         let surface = try controllerSurface(containing: editor, window: window)
         XCTAssertTrue(editor.text.isEmpty)
         XCTAssertTrue(editor.becomeFirstResponder())
+        _ = try await requireElement("keyboard-control-bar", in: surface)
+        _ = try await requireElement("edit-note-title", in: surface)
+        XCTAssertNil(ownedElement("keyboard-control-overflow-panel", in: surface))
         let overflowID = "keyboard-control-overflow-toggle"
         let overflow = try await requireElement(overflowID, in: surface)
         XCTAssertNil(ownedElement("format-bold-toggle", in: surface))
@@ -707,7 +712,6 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         let source = "| Name | Status |\n| --- | --- |\n| Alpha | Ready |\n| Beta | Pending |"
         editor.insertText(source)
         XCTAssertEqual(editor.text, source)
-        try await Task.sleep(for: .milliseconds(250))
         let picker = try await awaitOwnedView(UISegmentedControl.self) { control in
             control.window === window && control.numberOfSegments == 2 &&
                 control.titleForSegment(at: 0) == "Edit" && control.titleForSegment(at: 1) == "Preview"
@@ -715,7 +719,7 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         XCTAssertEqual(picker.selectedSegmentIndex, 0)
         picker.selectedSegmentIndex = 1
         picker.sendActions(for: .valueChanged)
-        try await Task.sleep(for: .seconds(1))
+        try await waitUntil { !editor.isFirstResponder && picker.selectedSegmentIndex == 1 }
         XCTAssertEqual(picker.selectedSegmentIndex, 1)
         XCTAssertFalse(editor.isFirstResponder)
         for (id, label) in [("0-0", "Name"), ("0-1", "Status"), ("1-0", "Alpha"), ("1-1", "Ready"), ("2-0", "Beta"), ("2-1", "Pending")] {
@@ -725,6 +729,7 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         XCTAssertNil(ownedElement("markdown-preview-fallback", in: surface))
         picker.selectedSegmentIndex = 0
         picker.sendActions(for: .valueChanged)
+        try await waitUntil { picker.selectedSegmentIndex == 0 && self.ownedElement("markdown-preview-body", in: window) == nil }
         let reopened = try await awaitOwnedView(UITextView.self) {
             $0.window === window && $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable
         }
@@ -752,6 +757,26 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         field.insertText(name)
         XCTAssertEqual(field.text, name)
         field.insertText("\n")
+    }
+
+    func testInstalledNewNoteAndTitles() async throws {
+        XCTAssertEqual(UIApplication.shared.applicationState, .active)
+        let editor = try await newEditor()
+        let surface = try controllerSurface(containing: editor, window: XCTUnwrap(editor.window))
+        XCTAssertNil(ownedElement("note-attachments", in: surface))
+        var previous = "Untitled"
+        for title in ["Native title verification", "Native title renamed"] {
+            try await press("edit-note-title", label: previous)
+            try await submitName(title, placeholder: "Title")
+            _ = try await awaitOwnedView(UIButton.self) {
+                $0.accessibilityIdentifier == "edit-note-title" && $0.accessibilityLabel == title
+            }
+            previous = title
+        }
+        try await waitUntil { editor.window?.isKeyWindow == true && editor.isUserInteractionEnabled }
+        XCTAssertTrue(editor.becomeFirstResponder())
+        editor.insertText("Native title save body")
+        XCTAssertEqual(editor.text, "Native title save body")
     }
 
     func testInstalledFolderRename() async throws {
@@ -796,7 +821,17 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
     }
 
     func testInstalledEditorDiagnostics() async throws {
-        _ = try await newEditor()
+        let editor = try await newEditor()
+        let window = try XCTUnwrap(editor.window)
+        var pending: [UIView] = [window]
+        var ids = [String]()
+        while let view = pending.popLast() {
+            guard !view.isHidden && view.alpha > 0 else { continue }
+            if let button = view as? UIButton, let id = button.accessibilityIdentifier { ids.append(id) }
+            pending.append(contentsOf: view.subviews)
+        }
+        XCTAssertEqual(ids.filter { $0 == "editor-sync-status-indicator" }.count, 1)
+        XCTAssertLessThanOrEqual(ids.filter { $0 == "sync-status-indicator" }.count, 1)
         try await verifyDiagnostics(status: "editor-sync-status-indicator")
         let done = try await awaitOwnedView(UIButton.self) { $0.accessibilityIdentifier == "editor-sync-done" }
         done.sendActions(for: .primaryActionTriggered)
@@ -826,6 +861,10 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         await fulfillment(of: [hidden], timeout: 8)
         XCTAssertFalse(editor.isFirstResponder)
         XCTAssertEqual(picker.selectedSegmentIndex, 1)
+        let surface = try controllerSurface(containing: picker, window: XCTUnwrap(picker.window))
+        _ = try await requireElement("markdown-preview-reminder", in: surface)
+        _ = try await requireElement("markdown-preview-body", in: surface)
+        XCTAssertNil(ownedElement("markdown-preview-fallback", in: surface))
         let regained = expectation(forNotification: UIResponder.keyboardWillShowNotification, object: nil)
         regained.isInverted = true
         await fulfillment(of: [regained], timeout: 1)
@@ -947,7 +986,9 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         editor.insertText("First note")
         picker.selectedSegmentIndex = 1
         picker.sendActions(for: .valueChanged)
-        try await waitUntil { !search.isEnabled && search.window != nil && editor.window == nil }
+        _ = try await requireElement("markdown-preview-body", in: surface)
+        try await waitUntil { !search.isEnabled && search.window != nil && !editor.isFirstResponder }
+        XCTAssertNil(ownedElement("markdown-preview-fallback", in: surface))
         XCTAssertNil(ownedElement("current-note-search-field", in: surface))
         try await press("topbar-new-note")
         let next = try await awaitOwnedView(UITextView.self) { $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable && $0.text.isEmpty }
@@ -1017,18 +1058,18 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         return try XCTUnwrap(ownedElement(id, in: surface), "Missing visible app element " + id + " in " + controls.joined(separator: ", "))
     }
 
-    private func awaitOwnedView<T: UIView>(_ type: T.Type, where matches: (T) -> Bool) async throws -> T {
+    private func awaitOwnedView<T: UIView>(_ type: T.Type, line: UInt = #line, where matches: (T) -> Bool) async throws -> T {
         for _ in 0..<150 {
             let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
             var pending: [UIView] = scenes.flatMap(\.windows).filter { !$0.isHidden }
             while let view = pending.popLast() {
-                if view.isHidden { continue }
+                if view.isHidden || view.alpha <= 0 { continue }
                 if let candidate = view as? T, matches(candidate) { return candidate }
                 pending.append(contentsOf: view.subviews)
             }
             try await Task.sleep(for: .milliseconds(100))
         }
-        throw NSError(domain: "Expected visible native view " + String(describing: type), code: 1)
+        throw NSError(domain: "Expected visible native view " + String(describing: type) + " requested at line " + String(line), code: 1)
     }
 
     private func renderedOwnedSurface(_ surface: UIView, window: UIWindow) throws -> Data {
@@ -1041,6 +1082,8 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         }
         return try XCTUnwrap(image.pngData())
     }
+
+#endif
 
     func testOwnedEditorLayerChangesAfterTextInsertion() throws {
         let editor = EditorTextViewFactory.makeEditorTextView(

@@ -731,7 +731,7 @@ struct NoteEditorView: View {
         return AnyView(
             VStack(spacing: 8) {
                 if showingFormattingControls {
-                    NativeFormattingPanel { overflowFormattingControls }
+                    NativeEditorPanel(identifier: "keyboard-control-overflow-panel") { overflowFormattingControls }
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
@@ -744,7 +744,7 @@ struct NoteEditorView: View {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
 
-                collapsedEditorControls
+                NativeEditorPanel(identifier: "keyboard-control-bar") { collapsedEditorControls }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         )
@@ -757,17 +757,19 @@ struct NoteEditorView: View {
     @ViewBuilder
     private var attachmentStrip: some View {
         if !sortedAttachments.isEmpty {
-            AttachmentStrip(
-                attachments: sortedAttachments,
-                isExpanded: $areAttachmentsExpanded,
-                backgroundColor: editorChromeStyle.editorSurfaceColor,
-                onOpen: { attachment in
-                    expandedAttachment = attachment
-                },
-                onDelete: { attachment in
-                    vm.removePhotoAttachment(attachment, from: note)
-                }
-            )
+            NativeEditorPanel(identifier: "note-attachments") {
+                AttachmentStrip(
+                    attachments: sortedAttachments,
+                    isExpanded: $areAttachmentsExpanded,
+                    backgroundColor: editorChromeStyle.editorSurfaceColor,
+                    onOpen: { attachment in
+                        expandedAttachment = attachment
+                    },
+                    onDelete: { attachment in
+                        vm.removePhotoAttachment(attachment, from: note)
+                    }
+                )
+            }
         }
     }
 
@@ -5059,12 +5061,13 @@ struct NativeEditorButton<Label: View>: UIViewRepresentable {
     }
 }
 
-private struct NativeFormattingPanel<Content: View>: UIViewRepresentable {
+struct NativeEditorPanel<Content: View>: UIViewRepresentable {
+    let identifier: String
     @ViewBuilder let content: () -> Content
 
     func makeUIView(context: Context) -> UIView {
         let panel = UIHostingConfiguration { content() }.margins(.all, 0).makeContentView()
-        panel.accessibilityIdentifier = "keyboard-control-overflow-panel"
+        panel.accessibilityIdentifier = identifier
         return panel
     }
 

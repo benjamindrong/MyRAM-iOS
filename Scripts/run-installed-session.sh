@@ -105,7 +105,7 @@ for store in ("offline", "captured"):
         "MyRAMTests": unit, "__xctestrun_metadata__": data["__xctestrun_metadata__"]
     }))
 PYCONFIG
-cp "$unit_config" "$run/raw/"
+cp "$unit_config" "$products/offline.xctestrun" "$products/captured.xctestrun" "$run/raw/"
 if xcrun simctl get_app_container "$device" "$bundle" app > "$run/raw/preinstall.log" 2>&1; then exit 1; fi
 rg -qi 'No such file or directory' "$run/raw/preinstall.log"
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = "$bundle" ]
@@ -171,9 +171,10 @@ print(mode, "verified isolated journal")
 PYJOURNAL
 }
 scenario_status=0
+captured_ready=false
 for scenario in testInstalledKeyboardDismissal testInstalledOfflineWrite testInstalledOfflineRead testInstalledOfflineRecovered \
   testInstalledHeadingAndList testInstalledNestedList testInstalledPreviewSearchAndSelection testInstalledRapidToggle \
-  testInstalledFolderRename testInstalledListDiagnostics testInstalledEditorDiagnostics \
+  testInstalledNewNoteAndTitles testInstalledFolderRename testInstalledListDiagnostics testInstalledEditorDiagnostics \
   testInstalledFormattingOverflow testInstalledRenderedPreview testInstalledCapturedWrite testInstalledCapturedRead; do
   config="$unit_config"
   if [[ "$scenario" == testInstalledOffline* ]]; then config="$products/offline.xctestrun"; fi
@@ -181,7 +182,13 @@ for scenario in testInstalledKeyboardDismissal testInstalledOfflineWrite testIns
   case "$scenario" in
     testInstalledCapturedWrite)
       [[ "$(/usr/libexec/PlistBuddy -c 'Print :MyRAMVerificationOfflineRestore' "$installed/Info.plist")" == true ]]
-      journal_fixture captured >> "$run/raw/journal.log" ;;
+      if journal_fixture captured >> "$run/raw/journal.log"; then
+        captured_ready=true
+      else
+        scenario_status=1
+        continue
+      fi ;;
+    testInstalledCapturedRead) [[ "$captured_ready" == true ]] || continue ;;
     testInstalledOfflineWrite) journal_fixture stage >> "$run/raw/journal.log" ;;
     testInstalledOfflineRead) journal_fixture check >> "$run/raw/journal.log" ;;
     testInstalledOfflineRecovered) journal_fixture recover >> "$run/raw/journal.log" ;;
@@ -222,4 +229,19 @@ done
 ! cmp -s "${attachments[0]}" "${attachments[1]}"
 (cd "$run" && shasum -a 256 raw/attachments/* > manifests/PNG-SHA256SUMS && shasum -a 256 -c manifests/PNG-SHA256SUMS)
 
+python3 - "$run/raw" <<'PYPROCESSES'
+import json, re, sys
+from pathlib import Path
+raw = Path(sys.argv[1])
+results = {}
+for phase in ("OfflineWrite", "OfflineRead", "OfflineRecovered", "CapturedWrite", "CapturedRead"):
+    log = (raw / ("testInstalled" + phase + ".log")).read_text()
+    matches = re.findall(r"^Offline (?:write|read) process (\d+)$", log, re.MULTILINE)
+    if len(matches) != 1:
+        raise ValueError("Missing unique process record for " + phase)
+    results[phase] = int(matches[0])
+if len(set(results.values())) != len(results):
+    raise ValueError("Relaunch did not produce distinct app processes")
+(raw / "relaunch.json").write_text(json.dumps(results, indent=2) + "\n")
+PYPROCESSES
 exit "$scenario_status"

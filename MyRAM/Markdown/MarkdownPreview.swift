@@ -440,19 +440,32 @@ struct MarkdownPreviewView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+#if os(iOS)
+            NativeEditorPanel(identifier: "markdown-preview-reminder") { MarkdownPreviewReminder() }
+#else
             MarkdownPreviewReminder()
                 .accessibilityIdentifier("markdown-preview-reminder")
+#endif
 
             Divider()
 
             ScrollView {
-                previewBody
+                documentSurface
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding()
                     .accessibilityElement(children: .contain)
                     .accessibilityIdentifier("markdown-preview-body")
             }
         }
+    }
+
+    @ViewBuilder
+    private var documentSurface: some View {
+#if os(iOS)
+        NativeEditorPanel(identifier: "markdown-preview-body") { previewBody }
+#else
+        previewBody
+#endif
     }
 
     @ViewBuilder
@@ -466,10 +479,14 @@ struct MarkdownPreviewView: View {
                 MarkdownDocumentView(document: document)
             }
         case .plainTextFallback(let text):
-            Text(text)
-                .font(.body)
-                .textSelection(.enabled)
+#if os(iOS)
+            NativeEditorPanel(identifier: "markdown-preview-fallback") {
+                Text(text).font(.body).textSelection(.enabled)
+            }
+#else
+            Text(text).font(.body).textSelection(.enabled)
                 .accessibilityIdentifier("markdown-preview-fallback")
+#endif
         }
     }
 }
