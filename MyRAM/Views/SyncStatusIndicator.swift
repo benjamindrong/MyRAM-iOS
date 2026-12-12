@@ -8,7 +8,7 @@ struct SyncStatusIndicator: View {
     var body: some View {
         Group {
             if let action {
-                Button(action: action) {
+                NativeEditorButton(identifier: accessibilityID, title: accessibilityText, action: action) {
                     content
                 }
                 .buttonStyle(.plain)

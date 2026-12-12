@@ -107,7 +107,9 @@ installed=$(xcrun simctl get_app_container "$device" "$bundle" app)
 identity "$installed" > "$run/manifests/installed-identity.sha256"
 cmp -s "$run/manifests/build-identity.sha256" "$run/manifests/installed-identity.sha256"
 scenario_status=0
-for scenario in testInstalledFormattingOverflow testInstalledRenderedPreview; do
+for scenario in testInstalledFolderRename testInstalledListDiagnostics testInstalledEditorDiagnostics \
+  testInstalledKeyboardDismissal testInstalledOfflineWrite testInstalledOfflineRead \
+  testInstalledFormattingOverflow testInstalledRenderedPreview; do
   xcodebuild test-without-building -xctestrun "$unit_config" -destination "platform=iOS Simulator,id=$device" \
     -parallel-testing-enabled NO "-only-testing:MyRAMTests/MarkdownPreviewUIKitHarnessTests/$scenario" \
     -resultBundlePath "$run/raw/$scenario.xcresult" > "$run/raw/$scenario.log" 2>&1 || scenario_status=1

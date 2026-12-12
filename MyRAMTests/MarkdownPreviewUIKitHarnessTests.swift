@@ -731,6 +731,114 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         XCTAssertEqual(reopened.text, source)
     }
 
+    private func press(_ identifier: String, label: String? = nil) async throws {
+        let button = try await awaitOwnedView(UIButton.self) {
+            $0.accessibilityIdentifier == identifier && $0.isEnabled && $0.window != nil &&
+            (label == nil || $0.accessibilityLabel == label)
+        }
+        button.sendActions(for: .primaryActionTriggered)
+    }
+
+    private func newEditor() async throws -> UITextView {
+        try await press("notes-topbar-new-note")
+        return try await awaitOwnedView(UITextView.self) {
+            $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable
+        }
+    }
+
+    private func submitName(_ name: String, placeholder: String) async throws {
+        let field = try await awaitOwnedView(UITextField.self) { $0.placeholder == placeholder && $0.isFirstResponder }
+        field.selectAll(nil)
+        field.insertText(name)
+        XCTAssertEqual(field.text, name)
+        field.insertText("\n")
+    }
+
+    func testInstalledFolderRename() async throws {
+        let name = "Synthetic folder"
+        try await press("notes-topbar-new-folder")
+        try await submitName(name, placeholder: "Folder Name")
+        let row = try await awaitOwnedView(UIButton.self) {
+            $0.accessibilityIdentifier?.hasPrefix("folder-row-") == true && $0.accessibilityLabel == name
+        }
+        row.sendActions(for: .primaryActionTriggered)
+        try await press("edit-folder-title", label: name)
+        try await submitName("Renamed folder", placeholder: "Folder Name")
+        _ = try await awaitOwnedView(UIButton.self) {
+            $0.accessibilityIdentifier == "edit-folder-title" && $0.accessibilityLabel == "Renamed folder"
+        }
+    }
+
+    private func verifyDiagnostics(status: String) async throws {
+        try await press(status)
+        try await press("ios-sync-readonly-diagnostics")
+        let snapshot = try await awaitOwnedView(UITextView.self) {
+            $0.accessibilityIdentifier == "ios-sync-diagnostics-snapshot" && !$0.isEditable
+        }
+        for key in ["schema=myram.iphone.sync-diagnostics.v1", "networking_started=", "unsent_count="] {
+            XCTAssertTrue(snapshot.text.contains(key), "Missing diagnostic field " + key)
+        }
+        _ = try await awaitOwnedView(UIButton.self) { $0.accessibilityIdentifier == "ios-sync-copy-diagnostics" && $0.isEnabled }
+        try await press("ios-sync-diagnostics-close")
+        try await waitUntil { snapshot.window == nil }
+    }
+
+    private func waitUntil(_ predicate: () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(8)
+        while !predicate() {
+            guard ContinuousClock.now < deadline else { throw NSError(domain: "UI transition timed out", code: 4) }
+            await Task.yield()
+        }
+    }
+
+    func testInstalledListDiagnostics() async throws {
+        try await verifyDiagnostics(status: "sync-status-indicator")
+    }
+
+    func testInstalledEditorDiagnostics() async throws {
+        _ = try await newEditor()
+        try await verifyDiagnostics(status: "editor-sync-status-indicator")
+        let done = try await awaitOwnedView(UIButton.self) { $0.accessibilityIdentifier == "editor-sync-done" }
+        done.sendActions(for: .primaryActionTriggered)
+        try await waitUntil { done.window == nil }
+        _ = try await awaitOwnedView(UIButton.self) { $0.accessibilityIdentifier == "editor-sync-status-indicator" && $0.isEnabled }
+    }
+
+    func testInstalledKeyboardDismissal() async throws {
+        let editor = try await newEditor()
+        XCTAssertTrue(editor.becomeFirstResponder())
+        editor.insertText("Keyboard focus")
+        let window = try XCTUnwrap(editor.window)
+        try await waitUntil { window.keyboardLayoutGuide.layoutFrame.height > window.safeAreaInsets.bottom }
+        let picker = try await awaitOwnedView(UISegmentedControl.self) { $0.titleForSegment(at: 1) == "Preview" }
+        picker.selectedSegmentIndex = 1
+        picker.sendActions(for: .valueChanged)
+        try await waitUntil { !editor.isFirstResponder && window.keyboardLayoutGuide.layoutFrame.height <= window.safeAreaInsets.bottom }
+        XCTAssertEqual(picker.selectedSegmentIndex, 1)
+    }
+
+    func testInstalledOfflineWrite() async throws {
+        let editor = try await newEditor()
+        try await press("edit-note-title", label: "Untitled")
+        try await submitName("Synthetic offline note", placeholder: "Title")
+        _ = try await awaitOwnedView(UIButton.self) { $0.accessibilityIdentifier == "edit-note-title" && $0.accessibilityLabel == "Synthetic offline note" }
+        XCTAssertTrue(editor.becomeFirstResponder())
+        editor.insertText("Durable offline text")
+        XCTAssertEqual(editor.text, "Durable offline text")
+        XCTAssertTrue(editor.resignFirstResponder())
+        print("Offline write process", ProcessInfo.processInfo.processIdentifier)
+    }
+
+    func testInstalledOfflineRead() async throws {
+        let row = try await awaitOwnedView(UIButton.self) {
+            $0.accessibilityIdentifier?.hasPrefix("note-row-") == true && $0.accessibilityLabel == "Synthetic offline note"
+        }
+        row.sendActions(for: .primaryActionTriggered)
+        let editor = try await awaitOwnedView(UITextView.self) { $0.accessibilityIdentifier == "note-editor-native-input" }
+        XCTAssertEqual(editor.text, "Durable offline text")
+        print("Offline read process", ProcessInfo.processInfo.processIdentifier)
+    }
+
     private func controllerSurface(containing view: UIView, window: UIWindow) throws -> UIView {
         var presentation = try XCTUnwrap(window.rootViewController)
         while let presented = presentation.presentedViewController, !presented.isBeingDismissed {

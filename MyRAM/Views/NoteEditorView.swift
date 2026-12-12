@@ -177,6 +177,7 @@ struct NoteEditorView: View {
                     let trimmed = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                     title = trimmed
                 }
+                .keyboardShortcut(.defaultAction)
             } message: {
                 Text("Update the note title.")
             }
@@ -368,9 +369,9 @@ struct NoteEditorView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") {
+                        NativeEditorButton(identifier: "editor-sync-done", title: "Done") {
                             showingNearbySync = false
-                        }
+                        } label: { Text("Done") }
                         .accessibilityIdentifier("editor-sync-done")
                     }
                 }
@@ -1286,7 +1287,7 @@ struct NoteEditorView: View {
     }
 
     private var titleEditorButton: some View {
-        Button {
+        NativeEditorButton(identifier: "edit-note-title", title: title.isEmpty ? "Untitled" : title) {
             titleDraft = title
             showingTitleEditor = true
         } label: {
@@ -5023,6 +5024,13 @@ struct NativeEditorButton<Label: View>: UIViewRepresentable {
             coordinator?.action?()
         })
         return button
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIButton, context: Context) -> CGSize? {
+        guard let content = uiView.subviews.first(where: { $0 is UIContentView }) else { return nil }
+        let target = CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
+        return content.systemLayoutSizeFitting(target, withHorizontalFittingPriority: proposal.width == nil ? .fittingSizeLevel : .required,
+                                              verticalFittingPriority: proposal.height == nil ? .fittingSizeLevel : .required)
     }
 
     func updateUIView(_ button: UIButton, context: Context) {

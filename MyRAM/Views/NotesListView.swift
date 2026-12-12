@@ -626,6 +626,7 @@ struct NotesListView: View {
                     vm.createFolder(named: newFolderName)
                     newFolderName = ""
                 }
+                .keyboardShortcut(.defaultAction)
             } message: {
                 Text("Enter a name for the new folder.")
             }
@@ -648,6 +649,7 @@ struct NotesListView: View {
                     folderAwaitingRename = nil
                     renameFolderName = ""
                 }
+                .keyboardShortcut(.defaultAction)
             } message: {
                 Text("Update the folder name.")
             }
@@ -1228,7 +1230,7 @@ struct NotesListView: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("edit-main-list-title")
         } else {
-            Button {
+            NativeEditorButton(identifier: "edit-folder-title", title: vm.currentFolder?.name ?? mainListTitle) {
                 guard let folder = vm.currentFolder else { return }
                 folderAwaitingRename = folder
                 renameFolderName = folder.name
@@ -1388,10 +1390,13 @@ struct NotesListView: View {
             }
             .frame(width: topBarControlSize, height: topBarControlSize)
         case .newFolder:
-            compactActionButton(systemImage: "folder.badge.plus", identifier: "notes-topbar-new-folder") {
+            NativeEditorButton(identifier: "notes-topbar-new-folder", title: "New Folder") {
                 newFolderName = ""
                 showingCreateFolderPrompt = true
+            } label: {
+                Image(systemName: "folder.badge.plus").font(.system(size: topBarIconSize, weight: .semibold))
             }
+            .frame(width: topBarControlSize, height: topBarControlSize)
         case .recentlyDeleted:
             compactActionButton(systemImage: "trash", identifier: "notes-topbar-recently-deleted") {
                 showingRecentlyDeleted = true
@@ -1466,7 +1471,7 @@ struct NotesListView: View {
     private func folderRow(_ folder: Folder) -> some View {
         let noteCount = vm.activeNoteCount(in: folder)
 
-        return Button {
+        return NativeEditorButton(identifier: "folder-row-"+folder.id.uuidString, title: folder.name) {
             if editMode.isEditing { return }
             vm.openFolder(folder)
             selectedNoteIDs.removeAll()
@@ -1529,7 +1534,7 @@ struct NotesListView: View {
                         .highPriorityGesture(noteLongPressGesture(for: note))
                 }
             } else {
-                Button {
+                NativeEditorButton(identifier: "note-row-"+note.id.uuidString, title: note.title.isEmpty ? "Untitled" : note.title) {
                     handleNotePrimaryAction(note)
                 } label: {
                     noteRowContent(note)
