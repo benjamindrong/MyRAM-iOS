@@ -733,6 +733,67 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         text.selectedRange = NSRange(location: 0, length: 0)
     }
 
+    private func inlinePreview(_ source: String) async throws -> UIView {
+        let editor = try await newEditor()
+        let surface = try controllerSurface(containing: editor, window: XCTUnwrap(editor.window))
+        XCTAssertTrue(editor.becomeFirstResponder())
+        editor.insertText(source)
+        XCTAssertEqual(editor.text, source)
+        let picker = try await previewPicker(for: editor)
+        picker.selectedSegmentIndex = 1
+        picker.sendActions(for: .valueChanged)
+        _ = try await requireElement("markdown-preview-body", in: surface)
+        XCTAssertNil(ownedElement("markdown-preview-fallback", in: surface))
+        return surface
+    }
+
+    private func assertInlineFonts(_ element: NSObject, expected: String,
+                                   tokens: [String: UIFontDescriptor.SymbolicTraits]) throws {
+        try assertSelectable(element, expected: expected)
+        let text = try XCTUnwrap(element as? UITextView)
+        let rendered = try XCTUnwrap(text.attributedText)
+        let mask: UIFontDescriptor.SymbolicTraits = [.traitBold, .traitItalic, .traitMonoSpace]
+        for (token, traits) in tokens {
+            let range = (expected as NSString).range(of: token)
+            guard range.location != NSNotFound else { return XCTFail("Missing fixture token " + token) }
+            for offset in range.location..<NSMaxRange(range) {
+                let font = try XCTUnwrap(rendered.attribute(.font, at: offset, effectiveRange: nil) as? UIFont)
+                XCTAssertEqual(font.fontDescriptor.symbolicTraits.intersection(mask), traits, token)
+            }
+        }
+    }
+
+    func testInstalledInlineHeadingAndList() async throws {
+        let surface = try await inlinePreview("""
+        # Title *accent*
+        1. 📝 plain *italic* **strong** ***both*** `code` tail
+        """)
+        let heading = try await requireElement("markdown-preview-heading", in: surface)
+        try assertInlineFonts(heading, expected: "Title accent", tokens: [
+            "Title": .traitBold, "accent": [.traitBold, .traitItalic]
+        ])
+        let row = try await requireElement("markdown-preview-ordered-list-item", in: surface)
+        try assertInlineFonts(row, expected: "📝 plain italic strong both code tail", tokens: [
+            "plain": [], "italic": .traitItalic, "strong": .traitBold,
+            "both": [.traitItalic, .traitBold], "code": .traitMonoSpace, "tail": []
+        ])
+    }
+
+    func testInstalledInlineTable() async throws {
+        let surface = try await inlinePreview("""
+        | Name | Status |
+        | --- | --- |
+        | **Alpha** *Beta* | `code` [Ready](https://example.com/ready) |
+        """)
+        let first = try await requireElement("markdown-preview-table-cell-1-0", in: surface)
+        try assertInlineFonts(first, expected: "Alpha Beta", tokens: ["Alpha": .traitBold, "Beta": .traitItalic])
+        let second = try await requireElement("markdown-preview-table-cell-1-1", in: surface)
+        try assertInlineFonts(second, expected: "code Ready", tokens: ["code": .traitMonoSpace, "Ready": []])
+        let text = try XCTUnwrap(second as? UITextView)
+        let link = text.attributedText.attribute(.link, at: 5, effectiveRange: nil) as? URL
+        XCTAssertEqual(link?.absoluteString, "https://example.com/ready")
+    }
+
     func testInstalledRenderedPreview() async throws {
         let window = try await awaitOwnedView(UIWindow.self) { $0.isKeyWindow }
         let create = try await awaitOwnedView(UIButton.self) {

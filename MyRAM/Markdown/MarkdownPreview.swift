@@ -708,11 +708,25 @@ private struct NativePreviewText: UIViewRepresentable {
 
     func updateUIView(_ text: UITextView, context: Context) {
         let font = UIFont.preferredFont(forTextStyle: style, compatibleWith: text.traitCollection)
-        let descriptor = font.fontDescriptor.withSymbolicTraits(.traitBold) ?? font.fontDescriptor
-        let base = bold ? UIFont(descriptor: descriptor, size: 0) : font
-        let rendered = NSMutableAttributedString(attributedString: NSAttributedString(content))
-        let range = NSRange(location: 0, length: rendered.length)
-        rendered.addAttributes([.font: base, .foregroundColor: UIColor.label], range: range)
+        var styled = content
+        for run in content.runs {
+            let intent = run.inlinePresentationIntent ?? []
+            var base = font
+            if intent.contains(.code) {
+                base = .monospacedSystemFont(ofSize: font.pointSize, weight: .regular)
+                styled[run.range].uiKit.backgroundColor = .secondarySystemBackground
+            }
+            var traits = base.fontDescriptor.symbolicTraits
+            if bold || intent.contains(.stronglyEmphasized) { traits.insert(.traitBold) }
+            if intent.contains(.emphasized) { traits.insert(.traitItalic) }
+            let descriptor = base.fontDescriptor.withSymbolicTraits(traits) ?? base.fontDescriptor
+            styled[run.range].uiKit.font = UIFont(descriptor: descriptor, size: base.pointSize)
+            styled[run.range].uiKit.foregroundColor = .label
+            if intent.contains(.strikethrough) {
+                styled[run.range].uiKit.strikethroughStyle = .single
+            }
+        }
+        let rendered = NSAttributedString(styled)
         // Reassigning attributedText on unrelated SwiftUI updates clears the selection.
         if !rendered.isEqual(to: text.attributedText) {
             text.attributedText = rendered

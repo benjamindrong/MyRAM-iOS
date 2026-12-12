@@ -172,15 +172,17 @@ PYJOURNAL
 }
 focus=${MYRAM_INSTALLED_FOCUS:-all}
 case "$focus" in
-  all|controls) printf '%s\n' "$focus" > "$run/manifests/test-scope.txt" ;;
+  all|controls|inline) printf '%s\n' "$focus" > "$run/manifests/test-scope.txt" ;;
   *) exit 2 ;;
 esac
 scenario_status=0
 captured_ready=false
-for scenario in testInstalledAccessibleFormatting testInstalledKeyboardDismissal testInstalledOfflineWrite testInstalledOfflineRead testInstalledOfflineRecovered \
+for scenario in testInstalledInlineHeadingAndList testInstalledInlineTable \
+  testInstalledAccessibleFormatting testInstalledKeyboardDismissal testInstalledOfflineWrite testInstalledOfflineRead testInstalledOfflineRecovered \
   testInstalledHeadingAndList testInstalledNestedList testInstalledPreviewSearchAndSelection testInstalledRapidToggle \
   testInstalledNewNoteAndTitles testInstalledFolderRename testInstalledListDiagnostics testInstalledEditorDiagnostics \
   testInstalledFormattingOverflow testInstalledRenderedPreview testInstalledCapturedWrite testInstalledCapturedRead; do
+  if [[ "$focus" == inline && "$scenario" != testInstalledInline* ]]; then continue; fi
   if [[ "$focus" == controls ]]; then
     case "$scenario" in testInstalledKeyboardDismissal|testInstalledRapidToggle) continue ;; esac
   fi
@@ -260,6 +262,7 @@ PYCASE
     scenario_status=1
   fi
 done
+if [[ "$focus" == inline ]]; then exit "$scenario_status"; fi
 if [[ "$focus" == all ]]; then
 python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=150).returncode)' \
   xcodebuild test-without-building -xctestrun "$unit_config" -destination "platform=iOS Simulator,id=$device" \
