@@ -729,14 +729,15 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
     }
 
     private func controllerSurface(containing view: UIView, window: UIWindow) throws -> UIView {
-        var responder: UIResponder? = view
-        while let current = responder {
-            if let controller = current as? UIViewController,
-               let root = controller.viewIfLoaded, root.window === window,
-               view.isDescendant(of: root) { return root }
-            responder = current.next
+        var presentation = try XCTUnwrap(window.rootViewController)
+        while let presented = presentation.presentedViewController, !presented.isBeingDismissed {
+            presentation = presented
         }
-        throw NSError(domain: "Missing attached editor presentation", code: 3)
+        let root = try XCTUnwrap(presentation.viewIfLoaded)
+        guard root.window === window, view.isDescendant(of: root) else {
+            throw NSError(domain: "Editor outside active app presentation", code: 3)
+        }
+        return root
     }
 
     private func ownedElement(_ id: String, in surface: UIView) -> NSObject? {
