@@ -1,6 +1,7 @@
 import Foundation
 import SwiftData
 import AnchoredSequenceCore
+import NearbySyncCore
 
 enum MultipeerSyncMessageKind: String, Codable, Equatable, Sendable {
     case legacySyncEnvelope = "myram.legacySyncEnvelope.v1"
@@ -25,6 +26,10 @@ struct SyncPeerBootstrapSnapshot: Codable, Equatable, Sendable {
     let pinnedTextSchemaVersion: Int?
     // Notes represented by a pre-transfer baseline cannot cover ordinary history.
     let pendingTransferBaselineNoteIDs: Set<UUID>?
+    /// Pins the sender knows were deleted, from its peer-confirmed deletion
+    /// baselines. A pin's absence from a projection is never a deletion; only
+    /// an exact tombstone can remove an unchanged pin from a receiver.
+    let pinnedTextTombstones: [SyncPeerBootstrapPinnedTextTombstone]?
 
     init(
         id: UUID,
@@ -32,13 +37,16 @@ struct SyncPeerBootstrapSnapshot: Codable, Equatable, Sendable {
         notes: [SyncPeerBootstrapNoteSnapshot],
         historyCoverage: [SyncPeerBootstrapHistoryBatchCoverage] = [],
         pinnedTextSchemaVersion: Int? = nil,
-        pendingTransferBaselineNoteIDs: Set<UUID>? = nil
+        pendingTransferBaselineNoteIDs: Set<UUID>? = nil,
+        pinnedTextTombstones: [SyncPeerBootstrapPinnedTextTombstone]? = nil
     ) {
         self.id = id
         self.folders = folders
         self.notes = notes
         self.pinnedTextSchemaVersion = pinnedTextSchemaVersion
         self.pendingTransferBaselineNoteIDs = pinnedTextSchemaVersion == nil ? nil : (pendingTransferBaselineNoteIDs ?? [])
+        self.pinnedTextTombstones = pinnedTextSchemaVersion == nil ? nil
+            : (pinnedTextTombstones ?? []).sorted { $0.id.uuidString < $1.id.uuidString }
         self.historyCoverage = historyCoverage.sorted {
             $0.batchID.uuidString < $1.batchID.uuidString
         }
@@ -92,8 +100,16 @@ struct SyncPeerBootstrapSnapshot: Codable, Equatable, Sendable {
                 return coverage
             },
             pinnedTextSchemaVersion: pinnedTextSchemaVersion,
-            pendingTransferBaselineNoteIDs: pendingTransferBaselineNoteIDs
+            pendingTransferBaselineNoteIDs: pendingTransferBaselineNoteIDs,
+            pinnedTextTombstones: pinnedTextTombstones
         )
+    }
+
+    func attachingPinnedTextTombstones(_ tombstones: [SyncPeerBootstrapPinnedTextTombstone]) -> Self {
+        Self(id: id, folders: folders, notes: notes, historyCoverage: historyCoverage,
+             pinnedTextSchemaVersion: pinnedTextSchemaVersion,
+             pendingTransferBaselineNoteIDs: pendingTransferBaselineNoteIDs,
+             pinnedTextTombstones: tombstones)
     }
 
     func withoutFormattingPayload() -> Self {
@@ -125,6 +141,29 @@ struct SyncPeerBootstrapSnapshot: Codable, Equatable, Sendable {
                 $0.structuralMarkOnly != true
             }
         )
+    }
+}
+
+/// A peer-confirmed pin deletion: the exact text that was deleted and when.
+struct SyncPeerBootstrapPinnedTextTombstone: Codable, Equatable, Sendable {
+    let id: UUID
+    let text: String
+    let modifiedAt: Date
+
+    init(id: UUID, text: String, modifiedAt: Date) {
+        self.id = id
+        self.text = text
+        self.modifiedAt = modifiedAt
+    }
+
+    init?(_ baseline: SyncRemoteTextBaseline) {
+        guard baseline.entityType == .pinnedThought, baseline.field == .pinnedText,
+              baseline.isDeleted == true else { return nil }
+        self.init(id: baseline.entityID, text: baseline.text, modifiedAt: baseline.modifiedAt)
+    }
+
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.id == rhs.id && NoteSequenceStateExactText.matches(lhs.text, rhs.text) && lhs.modifiedAt == rhs.modifiedAt
     }
 }
 
@@ -639,6 +678,7 @@ enum SyncPeerBootstrapError: Error, Equatable {
     case invalidPinnedTextSnapshot(UUID)
     case incompatiblePinnedTextBootstrapSchema
     case conflictingPinnedTextSnapshot(UUID)
+    case invalidPinnedTextTombstone(UUID)
 }
 
 @MainActor
@@ -747,6 +787,48 @@ enum SyncPeerBootstrapSnapshotPersistence {
         }
     }
 
+    /// True when the peer's snapshot proves it already holds this transfer's
+    /// exact effects: the transfer's own anchored body operation and its own
+    /// marker identity. Both identities are reserved by the transfer and exist
+    /// nowhere else, so this is proof of incorporation, not a matching string.
+    /// Later edits by anyone (a pin edited or deleted after the pin selection)
+    /// do not undo that proof.
+    static func snapshot(_ snapshot: SyncPeerBootstrapSnapshot, represents transfer: MyRAMPinnedTextTransfer) -> Bool {
+        guard snapshot.pinnedTextSchemaVersion != nil,
+              let note = snapshot.notes.first(where: { $0.id == transfer.noteID }), note.deletedAt == nil,
+              let pins = note.pinnedText, let markerChange = transfer.markerChanges.first,
+              let marker = try? MyRAMSyncPayloadCoding.decodePinnedThought(from: markerChange.payload),
+              let state = try? NoteSequenceStatePersistenceCodec.decodeStructurallyValidatedState(
+                record: makeRecord(from: note), noteID: note.id) else { return false }
+        switch transfer.bodyChanges.first?.change {
+        case .noteBodyTextInsertedAnchored(let change):
+            // Unpin: the pin is gone and the transfer's inserted run exists.
+            let id = change.payload.operationID
+            guard marker.isDeleted, !pins.contains(where: { $0.id == marker.id }),
+                  let run = state.runs.first(where: { $0.operationID == id }) else { return false }
+            return NoteSequenceStateExactText.matches(run.text, change.text)
+        case .noteBodyTextDeletedAnchored(let change):
+            // Pin Selection: the transfer's pin identity is known and every
+            // targeted element is tombstoned.
+            guard !marker.isDeleted,
+                  pins.contains(where: { $0.id == marker.id })
+                    || (snapshot.pinnedTextTombstones ?? []).contains(where: { $0.id == marker.id }),
+                  !change.payload.deletedElementIDSpans.isEmpty else { return false }
+            return change.payload.deletedElementIDSpans.allSatisfy { span in
+                let end = span.startOffset + span.utf16Length
+                let tombstoned = state.fragments
+                    .filter { $0.operationID == span.operationID && $0.visibility == .tombstone }
+                    .reduce(0) { count, fragment in
+                        count + max(0, min(end, fragment.startOffset + fragment.utf16Length)
+                            - max(span.startOffset, fragment.startOffset))
+                    }
+                return span.utf16Length > 0 && tombstoned == span.utf16Length
+            }
+        default:
+            return false
+        }
+    }
+
     /// A pending transfer is published only by replay. Bootstrap establishes its
     /// earlier complete note state; it never substitutes the later body/pin state
     /// or claims incorporation of the group. Pending-note history stays withheld.
@@ -772,7 +854,8 @@ enum SyncPeerBootstrapSnapshotPersistence {
         }
         let frozen = SyncPeerBootstrapSnapshot(id: snapshot.id, folders: snapshot.folders,
             notes: notes, pinnedTextSchemaVersion: snapshot.pinnedTextSchemaVersion,
-            pendingTransferBaselineNoteIDs: Set(baselines.keys))
+            pendingTransferBaselineNoteIDs: Set(baselines.keys),
+            pinnedTextTombstones: snapshot.pinnedTextTombstones)
         try validate(frozen)
         return frozen
     }
@@ -833,12 +916,18 @@ enum SyncPeerBootstrapSnapshotPersistence {
     private struct PinnedTextAdmission {
         /// Never mutated or covered by this snapshot.
         var isolatedNoteIDs: Set<UUID> = []
-        /// Existing notes whose pins differ from the peer's projection. Pins are
-        /// never replaced by bootstrap; they reconcile through ordinary marker
-        /// history once both sides hold a common body baseline. Such a note may be
-        /// covered only when the snapshot adds no body content the local note
-        /// lacks, so a transferred body change can never arrive without its pin.
+        /// Existing notes whose pins differ from the peer's projection. The body
+        /// merge and pin reconciliation of such a note commit in one save, so a
+        /// transferred body change never arrives without its pin state.
         var pinDivergentNoteIDs: Set<UUID> = []
+        /// Notes with a local unacknowledged transfer. Their live pins are not
+        /// yet published, so they are never reconciled; such a note is covered
+        /// only when the snapshot adds no body content the local note lacks.
+        /// The transfer's own delivery is not gated on coverage.
+        var pendingTransferNoteIDs: Set<UUID> = []
+        /// Pins a local pending journal group will still publish. Bootstrap
+        /// never overwrites that local intent.
+        var pendingPinIDs: Set<UUID> = []
     }
 
     // Preflight before inserting even a folder or staging an anchored merge.
@@ -869,6 +958,9 @@ enum SyncPeerBootstrapSnapshotPersistence {
         guard let conflictStore else {
             throw SyncPeerBootstrapError.incompatiblePinnedTextBootstrapSchema
         }
+        let intent = try MacLegacyOutboundOwner.pendingPinnedTextIntent(in: context.container)
+        admission.pendingTransferNoteIDs = intent.transferNoteIDs
+        admission.pendingPinIDs = intent.pinIDs
         let existingPins = try context.fetch(FetchDescriptor<PinnedThought>())
         let pinsByID = Dictionary(grouping: existingPins, by: \.id)
         let committedPinsByID = Dictionary(grouping: try committed.fetch(FetchDescriptor<PinnedThought>()), by: \.id)
@@ -921,6 +1013,141 @@ enum SyncPeerBootstrapSnapshotPersistence {
         return admission
     }
 
+    private static func sharedBaseline(_ pin: SyncPeerBootstrapPinnedText) -> SyncRemoteTextBaseline {
+        SyncRemoteTextBaseline(entityType: .pinnedThought, entityID: pin.id, field: .pinnedText, text: pin.text,
+                               richTextContentData: nil, modifiedAt: pin.modifiedAt, originDeviceID: nil)
+    }
+
+    /// Deterministic order of two pin projections with equal timestamps, so
+    /// both peers choose the same winner.
+    private static func precedes(_ lhs: SyncPeerBootstrapPinnedText, _ rhs: SyncPeerBootstrapPinnedText) -> Bool {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let left = (try? encoder.encode(lhs)) ?? Data()
+        let right = (try? encoder.encode(rhs)) ?? Data()
+        return left.lexicographicallyPrecedes(right)
+    }
+
+    /// Reconcile one covered note's pins with the peer's complete projection
+    /// from state alone, so convergence never depends on where a change came
+    /// from or whether any history for it survives. Every decision is a
+    /// symmetric function of the two states and shared baselines, so both
+    /// peers reach the same pins:
+    /// - text merges three-way against the shared baseline; overlapping edits
+    ///   are preserved as a conflict with the local text kept,
+    /// - other fields follow the newer modification,
+    /// - a pin the receiver lacks is created unless the receiver deleted that
+    ///   exact text; an edited pin outlives a deletion of its earlier text,
+    /// - a local pin is removed only by an exact tombstone; absence never is,
+    /// - a pin with local pending intent or an active conflict is left alone.
+    /// No text is discarded: every removal is of text the peer confirmed.
+    private static func reconcilePinnedText(
+        of note: Note, with remotePins: [SyncPeerBootstrapPinnedText],
+        tombstones: [UUID: SyncPeerBootstrapPinnedTextTombstone], pendingPinIDs: Set<UUID>,
+        conflictStore: SyncConflictStore, context: ModelContext, effects: inout LegacyIncomingBufferedEffects
+    ) throws -> Bool {
+        let matches = NoteSequenceStateExactText.matches
+        func isUserOwned(_ id: UUID) -> Bool {
+            pendingPinIDs.contains(id)
+                || conflictStore.hasActiveConflict(entityType: .pinnedThought, entityID: id, field: .pinnedText)
+        }
+        var changed = false
+        for remote in remotePins where !isUserOwned(remote.id) {
+            let baseline = try conflictStore.remoteBaselineChecked(entityType: .pinnedThought,
+                                                                   entityID: remote.id, field: .pinnedText)
+            if let local = note.pinnedThoughts.first(where: { $0.id == remote.id }) {
+                let localProjection = SyncPeerBootstrapPinnedText(local)
+                guard localProjection != remote else {
+                    if baseline == nil { effects.remoteBaselines.append(sharedBaseline(remote)) }
+                    continue
+                }
+                let remoteWins = remote.modifiedAt > local.modifiedAt
+                    || (remote.modifiedAt == local.modifiedAt && precedes(remote, localProjection))
+                let text: String
+                if matches(local.text, remote.text) {
+                    text = local.text
+                } else if local.text == remote.text {
+                    // Canonically equal but not the same code units.
+                    text = remoteWins ? remote.text : local.text
+                } else {
+                    switch SyncThreeWayTextMergePolicy.merge(base: baseline?.isDeleted == true ? nil : baseline?.text,
+                                                             local: local.text, remote: remote.text) {
+                    case .noOp: text = local.text
+                    case .apply(let merged, _): text = merged
+                    case .conflict:
+                        let now = Date()
+                        if let preserved = SyncTextConflictPolicy.conflictIfTextDiverged(
+                            entityType: .marker,
+                            entityID: remote.id.uuidString, fieldID: SyncConflictField.pinnedText.rawValue,
+                            localText: local.text, remoteText: remote.text, remoteData: nil,
+                            remoteUpdatedAt: remote.modifiedAt, preservedAt: now) {
+                            effects.preservedConflicts.append(SyncConflictVersion(
+                                entityType: .pinnedThought, entityID: remote.id, noteID: note.id, field: .pinnedText,
+                                localText: local.text, remoteText: remote.text, remoteRichTextContentData: nil,
+                                remoteModifiedAt: remote.modifiedAt, preservedAt: preserved.preservedAt,
+                                expiresAt: preserved.expiresAt))
+                        }
+                        continue
+                    }
+                }
+                let winner = remoteWins ? remote : localProjection
+                let formatting: PinnedTextFormatting?
+                if matches(text, winner.text) {
+                    formatting = winner.formatting
+                } else if matches(text, local.text) {
+                    formatting = local.formatting
+                } else if matches(text, remote.text) {
+                    formatting = remote.formatting
+                } else {
+                    formatting = nil
+                }
+                local.setText(text, formatting: formatting)
+                local.order = winner.order
+                local.isCollapsed = winner.isCollapsed
+                local.createdAt = winner.createdAt
+                local.modifiedAt = max(local.modifiedAt, remote.modifiedAt)
+                effects.remoteBaselines.append(sharedBaseline(remote))
+                changed = true
+            } else {
+                if let baseline, baseline.isDeleted == true, matches(baseline.text, remote.text) {
+                    continue
+                }
+                let pin = PinnedThought(text: remote.text, order: remote.order)
+                pin.id = remote.id
+                pin.isCollapsed = remote.isCollapsed
+                pin.createdAt = remote.createdAt
+                pin.modifiedAt = remote.modifiedAt
+                pin.adoptFormatting(remote.formatting)
+                context.insert(pin)
+                pin.note = note
+                if !note.pinnedThoughts.contains(where: { $0.id == pin.id }) { note.pinnedThoughts.append(pin) }
+                if baseline?.isDeleted != true { effects.remoteBaselines.append(sharedBaseline(remote)) }
+                changed = true
+            }
+        }
+        let remoteIDs = Set(remotePins.map(\.id))
+        for local in note.pinnedThoughts where !remoteIDs.contains(local.id) && !isUserOwned(local.id) {
+            guard let tombstone = tombstones[local.id], matches(local.text, tombstone.text) else { continue }
+            note.pinnedThoughts.removeAll { $0.id == local.id }
+            context.delete(local)
+            effects.remoteBaselines.append(SyncRemoteTextBaseline(entityType: .pinnedThought, entityID: tombstone.id,
+                field: .pinnedText, text: tombstone.text, richTextContentData: nil,
+                modifiedAt: tombstone.modifiedAt, originDeviceID: nil, isDeleted: true))
+            changed = true
+        }
+        if changed {
+            // Transfers require contiguous order; renumbering is a function of
+            // the reconciled set, so both peers derive the same orders.
+            let ordered = note.pinnedThoughts.sorted {
+                if $0.order != $1.order { return $0.order < $1.order }
+                if $0.createdAt != $1.createdAt { return $0.createdAt < $1.createdAt }
+                return $0.id.uuidString < $1.id.uuidString
+            }
+            for (index, pin) in ordered.enumerated() where pin.order != index { pin.order = index }
+        }
+        return changed
+    }
+
     /// True only when merging the peer's sequence state would add nothing to the
     /// local state: the peer is at, or behind, the local body lineage.
     private static func localSequenceContains(_ remote: SyncTextSequenceState, record: NoteSequenceStateRecord,
@@ -963,6 +1190,10 @@ enum SyncPeerBootstrapSnapshotPersistence {
         var coveredBatchIDs: Set<SyncBatchID> = []
         var didMutate = false
         var stagedStructuralConflicts: [(noteID: UUID, localText: String, localState: SyncTextSequenceState, remoteSnapshot: SyncPeerBootstrapNoteSnapshot)] = []
+        // Pin baselines and conflicts commit only after the model save.
+        var pinnedTextEffects = LegacyIncomingBufferedEffects()
+        let tombstonesByID = Dictionary((snapshot.pinnedTextTombstones ?? []).map { ($0.id, $0) },
+                                        uniquingKeysWith: { first, _ in first })
         var didMaterializeStructuralConflict = false
 
         do {
@@ -991,7 +1222,8 @@ enum SyncPeerBootstrapSnapshotPersistence {
 
             for noteSnapshot in snapshot.notes where !admission.isolatedNoteIDs.contains(noteSnapshot.id) {
                 let snapshotRecord = makeRecord(from: noteSnapshot)
-                if admission.pinDivergentNoteIDs.contains(noteSnapshot.id) {
+                if admission.pinDivergentNoteIDs.contains(noteSnapshot.id),
+                   admission.pendingTransferNoteIDs.contains(noteSnapshot.id) {
                     guard let records = recordsByNoteID[noteSnapshot.id], records.count == 1,
                           let record = records.first,
                           let remoteState = try? NoteSequenceStatePersistenceCodec.decodeStructurallyValidatedState(
@@ -1210,6 +1442,7 @@ enum SyncPeerBootstrapSnapshotPersistence {
                         if !note.pinnedThoughts.contains(where: { $0.id == pin.id }) {
                             note.pinnedThoughts.append(pin)
                         }
+                        pinnedTextEffects.remoteBaselines.append(sharedBaseline(projection))
                     }
                     insertedNoteIDs.insert(note.id)
                     fullyCoveredNoteIDs.insert(note.id)
@@ -1218,6 +1451,16 @@ enum SyncPeerBootstrapSnapshotPersistence {
                         formattingBaselineCoveredNoteIDs.insert(note.id)
                     }
                     bootstrapOwnershipStatesByNoteID[note.id] = snapshotState
+                    didMutate = true
+                }
+                if let structuralConflictStore, let remotePins = noteSnapshot.pinnedText,
+                   sequenceBaselineCoveredNoteIDs.contains(noteSnapshot.id),
+                   let existing = notesByID[noteSnapshot.id],
+                   !admission.pendingTransferNoteIDs.contains(noteSnapshot.id),
+                   try reconcilePinnedText(of: existing, with: remotePins, tombstones: tombstonesByID,
+                                           pendingPinIDs: admission.pendingPinIDs,
+                                           conflictStore: structuralConflictStore, context: context,
+                                           effects: &pinnedTextEffects) {
                     didMutate = true
                 }
                 if sequenceBaselineCoveredNoteIDs.contains(noteSnapshot.id),
@@ -1245,6 +1488,7 @@ enum SyncPeerBootstrapSnapshotPersistence {
                 }
             }
             if let structuralConflictStore {
+                try structuralConflictStore.commitLegacyIncomingEffectsChecked(pinnedTextEffects)
                 for conflict in stagedStructuralConflicts {
                     try structuralConflictStore.materializeBootstrapStructuralConflictChecked(
                         noteID: conflict.noteID,
@@ -1501,7 +1745,7 @@ enum SyncPeerBootstrapSnapshotPersistence {
         }
         var pinIDs = Set<UUID>()
         if snapshot.pinnedTextSchemaVersion == nil {
-            guard snapshot.pendingTransferBaselineNoteIDs == nil else {
+            guard snapshot.pendingTransferBaselineNoteIDs == nil, snapshot.pinnedTextTombstones == nil else {
                 throw SyncPeerBootstrapError.incompatiblePinnedTextBootstrapSchema
             }
         } else {
@@ -1533,6 +1777,14 @@ enum SyncPeerBootstrapSnapshotPersistence {
                         throw SyncPeerBootstrapError.invalidPinnedTextSnapshot(note.id)
                     }
                 }
+            }
+        }
+        // A pin cannot be both live and deleted in one projection.
+        var tombstoneIDs = Set<UUID>()
+        for tombstone in snapshot.pinnedTextTombstones ?? [] {
+            guard tombstoneIDs.insert(tombstone.id).inserted, !pinIDs.contains(tombstone.id),
+                  tombstone.modifiedAt.timeIntervalSinceReferenceDate.isFinite else {
+                throw SyncPeerBootstrapError.invalidPinnedTextTombstone(tombstone.id)
             }
         }
     }

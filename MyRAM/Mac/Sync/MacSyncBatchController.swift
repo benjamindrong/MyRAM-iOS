@@ -1647,6 +1647,7 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         let deviceID = peerDeviceID
         if snapshot.pinnedTextSchemaVersion != nil {
             guard permitsPinnedTextTransfer(with: peerID) else { return }
+            completePinnedTextTransfersRepresented(in: snapshot, from: peerID)
         }
         inboundProtectedBootstrapNoteIDsByPeerDeviceID[deviceID] = nil
         let formattingCapable = peerCapabilityRegistry
@@ -2218,8 +2219,29 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         guard permitsPinnedTextTransfer(with: peerID),
               outstandingPinnedTextTransfers.isAwaitingAcknowledgement(acknowledgement.transferID,
                   forPeerDeviceID: MacSyncPeerIdentity(peerID: peerID).deviceID) else { return }
+        _ = completePinnedTextTransfer(acknowledgement, from: peerID)
+    }
+
+    /// The peer's protected snapshot can prove it already holds a pending
+    /// transfer; complete it exactly as its acknowledgement would.
+    private func completePinnedTextTransfersRepresented(in snapshot: SyncPeerBootstrapSnapshot,
+                                                        from peerID: MCPeerID) {
+        guard snapshot.pinnedTextSchemaVersion != nil, permitsPinnedTextTransfer(with: peerID) else { return }
         do {
-            guard try legacyOutboundOwner.acknowledgeTransfer(acknowledgement) else { return }
+            while let delivery = try legacyOutboundOwner.representedPendingTransferDelivery(in: snapshot) {
+                guard completePinnedTextTransfer(.init(delivery: delivery), from: peerID) else { return }
+            }
+        } catch {
+            legacyDeliveryError = "Unable to record the complete pinned text transfer acknowledgement."
+            scheduleLegacyRetry()
+        }
+    }
+
+    @discardableResult
+    private func completePinnedTextTransfer(_ acknowledgement: SyncConvergencePinnedTextTransferAcknowledgement,
+                                            from peerID: MCPeerID) -> Bool {
+        do {
+            guard try legacyOutboundOwner.acknowledgeTransfer(acknowledgement) else { return false }
             outstandingPinnedTextTransfers.release(acknowledgement.transferID)
             legacyDeliveryError = nil
             cancelLegacyRetry()
@@ -2233,9 +2255,11 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
                 await self.beginBootstrap(to: peerID)
                 self.flushLegacyPending()
             }
+            return true
         } catch {
             legacyDeliveryError = "Unable to record the complete pinned text transfer acknowledgement."
             scheduleLegacyRetry()
+            return false
         }
     }
 

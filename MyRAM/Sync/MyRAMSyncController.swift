@@ -2073,6 +2073,7 @@ final class MyRAMSyncController: NSObject, ObservableObject {
         let deviceID = MyRAMPeerIdentity(peerID: peerID).deviceID
         if snapshot.pinnedTextSchemaVersion != nil {
             guard await permitsPinnedTextTransfer(with: peerID) else { return }
+            await completePinnedTextTransfersRepresented(in: snapshot, from: peerID)
         }
         inboundProtectedBootstrapNoteIDsByPeerDeviceID[deviceID] = nil
         let formattingCapable =
@@ -2898,19 +2899,43 @@ extension MyRAMSyncController: MCSessionDelegate {
         let deviceID = MyRAMPeerIdentity(peerID: peerID).deviceID
         guard outstandingPinnedTextTransfers.isAwaitingAcknowledgement(acknowledgement.transferID,
                                                                          forPeerDeviceID: deviceID) else { return }
+        _ = await completePinnedTextTransfer(acknowledgement, from: peerID, owner: owner, requiresOutstanding: true)
+    }
+
+    /// The peer's protected snapshot can prove it already holds a pending
+    /// transfer; complete it exactly as its acknowledgement would.
+    private func completePinnedTextTransfersRepresented(in snapshot: SyncPeerBootstrapSnapshot,
+                                                        from peerID: MCPeerID) async {
+        guard snapshot.pinnedTextSchemaVersion != nil, await permitsPinnedTextTransfer(with: peerID),
+              !isOutboundSuspendedForRecovery, !recoveryRequested, let owner = pinnedTextOutboundOwner else { return }
+        do {
+            while let delivery = try owner.representedPendingTransferDelivery(in: snapshot) {
+                guard await completePinnedTextTransfer(.init(delivery: delivery), from: peerID, owner: owner,
+                                                       requiresOutstanding: false) else { return }
+            }
+        } catch {
+            lastErrorMessage = "Unable to record the complete pinned text transfer acknowledgement."
+            schedulePinnedTextTransferRetry()
+        }
+    }
+
+    private func completePinnedTextTransfer(_ acknowledgement: SyncConvergencePinnedTextTransferAcknowledgement,
+                                            from peerID: MCPeerID, owner: MacLegacyOutboundOwner,
+                                            requiresOutstanding: Bool) async -> Bool {
+        let deviceID = MyRAMPeerIdentity(peerID: peerID).deviceID
         do {
             let queue = await syncEngine.queueSnapshot()
             guard let superseded = try owner.supersededLegacyMarkerIDs(in: queue.pendingChanges,
-                by: acknowledgement) else { return }
+                by: acknowledgement) else { return false }
             // Retire represented predecessor history before removing the only
             // durable replay preimage. Interruption retains the complete group.
             try await retireCoveredLegacyChanges(superseded)
             guard await permitsPinnedTextTransfer(with: peerID),
                   !isOutboundSuspendedForRecovery, !recoveryRequested,
                   pinnedTextOutboundOwner === owner,
-                  outstandingPinnedTextTransfers.isAwaitingAcknowledgement(acknowledgement.transferID,
-                    forPeerDeviceID: deviceID),
-                  try owner.acknowledgeTransfer(acknowledgement) else { return }
+                  !requiresOutstanding || outstandingPinnedTextTransfers.isAwaitingAcknowledgement(
+                    acknowledgement.transferID, forPeerDeviceID: deviceID),
+                  try owner.acknowledgeTransfer(acknowledgement) else { return false }
             outstandingPinnedTextTransfers.release(acknowledgement.transferID)
             cancelPinnedTextTransferRetry()
             // The next group or ordinary history requires a new baseline.
@@ -2921,9 +2946,11 @@ extension MyRAMSyncController: MCSessionDelegate {
             await beginBootstrap(to: peerID)
             await flushUnsentBatches()
             await requestLegacyFlush()
+            return true
         } catch {
             lastErrorMessage = "Unable to record the complete pinned text transfer acknowledgement."
             schedulePinnedTextTransferRetry()
+            return false
         }
     }
 

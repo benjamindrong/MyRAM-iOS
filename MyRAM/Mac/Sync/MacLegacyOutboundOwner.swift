@@ -386,7 +386,7 @@ final class MacLegacyOutboundOwner {
         guard !prepared.isEmpty else { return false }
         let group = Group(noteID: noteID, entries: prepared.map { $0.entry }, transferBodyChanges: transferChanges,
                           transferBootstrapBaseline: transferBootstrapBaseline)
-        try validateTransferGroup(group)
+        try Self.validateTransferGroup(group)
         let encodedGroups = try JSONEncoder().encode(groups + [group])
         let date = max(now(), transferChanges?.map { $0.change.modifiedAtForReplayOrdering }.max() ?? .distantPast)
 
@@ -540,6 +540,25 @@ final class MacLegacyOutboundOwner {
         return true
     }
 
+    /// A peer can hold a transfer's exact effects without its delivery, for
+    /// example from another device's snapshot. Its delivery could then never
+    /// be incorporated or acknowledged there. Return the delivery of the first
+    /// note-head transfer the peer's snapshot proves it holds, so the caller
+    /// completes it through the ordinary acknowledgement path.
+    func representedPendingTransferDelivery(in snapshot: SyncPeerBootstrapSnapshot) throws
+        -> SyncConvergencePinnedTextTransferDelivery? {
+        var seen = Set<UUID>()
+        for group in try load().groups where seen.insert(group.noteID).inserted {
+            guard let captured = group.transferBodyChanges else { continue }
+            let transfer = try PendingTransfer(noteID: group.noteID, bodyChanges: captured,
+                markerChanges: group.entries.map(\.change))
+            if SyncPeerBootstrapSnapshotPersistence.snapshot(snapshot, represents: transfer) {
+                return try prepareTransferDelivery(noteID: group.noteID)
+            }
+        }
+        return nil
+    }
+
     private func matchingTransfer(_ acknowledgement: SyncConvergencePinnedTextTransferAcknowledgement,
                                   in groups: [Group]) throws -> (Int, PendingTransfer)? {
         guard let index = groups.firstIndex(where: { $0.entries.first?.change.id == acknowledgement.transferID }),
@@ -588,8 +607,29 @@ final class MacLegacyOutboundOwner {
         let committed = ModelContext(context.container)
         committed.autosaveEnabled = false
         let baselines = try pendingTransferBaselines(from: committed)
+        // A deletion is published only for a pin this device holds nowhere,
+        // live or in a frozen pre-transfer baseline.
+        let heldPinIDs = Set(try committed.fetch(FetchDescriptor<PinnedThought>()).map(\.id))
+            .union(baselines.values.flatMap { $0.pinnedText ?? [] }.map(\.id))
+        let tombstones = try conflictStore.pinnedTextDeletionBaselinesChecked()
+            .compactMap(SyncPeerBootstrapPinnedTextTombstone.init)
+            .filter { !heldPinIDs.contains($0.id) }
         let current = try SyncPeerBootstrapSnapshotPersistence.build(from: committed, includePinnedText: true)
+            .attachingPinnedTextTombstones(tombstones)
         return try SyncPeerBootstrapSnapshotPersistence.replacingPendingTransferBaselines(in: current, with: baselines)
+    }
+
+    /// Committed local pinned-text intent that bootstrap must not overwrite:
+    /// notes with an unacknowledged transfer, and every pin a pending journal
+    /// group will still publish. Reads the same journal, never a copy.
+    static func pendingPinnedTextIntent(in container: ModelContainer) throws -> (transferNoteIDs: Set<UUID>, pinIDs: Set<UUID>) {
+        let committed = ModelContext(container)
+        committed.autosaveEnabled = false
+        let groups = try decodeJournal(from: committed).groups
+        return (Set(groups.compactMap { $0.transferBodyChanges == nil ? nil : $0.noteID }),
+                Set(try groups.flatMap(\.entries).map {
+                    try MyRAMSyncPayloadCoding.decodePinnedThought(from: $0.change.payload).id
+                }))
     }
 
     private func pendingTransferBaselines(from committed: ModelContext) throws -> [UUID: SyncPeerBootstrapNoteSnapshot] {
@@ -813,7 +853,11 @@ final class MacLegacyOutboundOwner {
     }
 
     private func load(from readContext: ModelContext? = nil) throws -> (record: MacLegacyOutboundJournalRecord?, groups: [Group]) {
-        let records = try (readContext ?? context).fetch(FetchDescriptor<MacLegacyOutboundJournalRecord>())
+        try Self.decodeJournal(from: readContext ?? context)
+    }
+
+    private static func decodeJournal(from readContext: ModelContext) throws -> (record: MacLegacyOutboundJournalRecord?, groups: [Group]) {
+        let records = try readContext.fetch(FetchDescriptor<MacLegacyOutboundJournalRecord>())
         guard records.count <= 1 else { throw AdmissionError.invalidJournal }
         guard let record = records.first else { return (nil, []) }
         guard record.key == MacLegacyOutboundJournalRecord.singletonKey else { throw AdmissionError.invalidJournal }
@@ -834,7 +878,7 @@ final class MacLegacyOutboundOwner {
         return (record, groups)
     }
 
-    private func validateTransferGroup(_ group: Group) throws {
+    private static func validateTransferGroup(_ group: Group) throws {
         guard let changes = group.transferBodyChanges else {
             guard group.transferBootstrapBaseline == nil, group.deliveryBatches == nil else { throw AdmissionError.invalidJournal }
             return
