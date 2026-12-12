@@ -1013,7 +1013,19 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
                         help="Repeatable exact Xcode test selector for a single suite")
     parser.add_argument("--simulator", metavar="EXISTING-UDID", help="Use this existing iPhone Simulator UUID")
     parser.add_argument("--iphone-udid", metavar="PHYSICAL-ID", help="Pin an eligible physical iOS device")
+    parser.add_argument("--evidence-authority", metavar="ABSOLUTE-PATH",
+                        help="The workspace's existing canonical Evidence directory, when this checkout "
+                             "is not a direct child of that workspace (default: <checkout parent>/Evidence)")
     return parser.parse_args(argv)
+
+
+def evidence_authority(repo: Path, explicit: str | None) -> Path:
+    """The one durable Evidence authority: an existing absolute directory named
+    Evidence. Nothing is created here, so a mistyped path cannot start another root."""
+    authority = Path(explicit) if explicit else repo.parent / "Evidence"
+    require(authority.is_absolute() and authority.name == "Evidence" and authority.is_dir(),
+            "Canonical workspace Evidence authority missing; refusing another root")
+    return authority
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1049,8 +1061,7 @@ def main(argv: list[str] | None = None) -> int:
             simid, booted = choose_simulator(run_output("xcrun", "simctl", "list", "devices", "available", "--json"),
                                              args.simulator or os.environ.get(SIMULATOR_ENV))
             print(f"simulator_udid={simid} (existing)", flush=True)
-        authority = repo.parent / "Evidence"
-        require(authority.is_dir(), "Canonical workspace Evidence authority missing; refusing another root")
+        authority = evidence_authority(repo, args.evidence_authority)
         evidence = Evidence(authority / "MyRAM" / "AutomatedVerification", sha, near_sha, args.suite)
         (evidence.raw / "execution.json").write_text(json.dumps({"sha": sha, "nearby": near_sha,
                        "profile": profile, "simulator": simid, "xcode": xcode_version}, indent=2) + "\n", encoding="utf-8")

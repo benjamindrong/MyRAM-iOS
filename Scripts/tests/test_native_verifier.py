@@ -185,6 +185,23 @@ class NativeVerifierTests(unittest.TestCase):
             self.assertFalse(worktree.exists())
             self.assertEqual((repo / "profile").read_text(), "original\n")
 
+    def test_evidence_authority_is_an_existing_absolute_evidence_directory(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            (workspace / "Evidence").mkdir()
+            (workspace / "Other").mkdir()
+            repo = workspace / "MyRAM-iOS"
+            self.assertEqual(v.evidence_authority(repo, None), workspace / "Evidence")
+            external = Path(tmp) / "external" / "MyRAM-iOS"
+            self.assertEqual(v.evidence_authority(external, str(workspace / "Evidence")), workspace / "Evidence")
+            self.assertEqual(v.parse_args(["physical-pin-sync", "--evidence-authority", "/x/Evidence"])
+                             .evidence_authority, "/x/Evidence")
+            for rejected in ("Evidence", str(workspace / "Other"), str(workspace / "Missing" / "Evidence")):
+                with self.assertRaises(v.VerificationError):
+                    v.evidence_authority(external, rejected)
+            with self.assertRaises(v.VerificationError):
+                v.evidence_authority(external, None)
+
     def test_default_mode_is_ui(self):
         self.assertEqual(v.parse_args([]).suite, "ui")
         self.assertEqual(v.parse_args(["all"]).suite, "all")
