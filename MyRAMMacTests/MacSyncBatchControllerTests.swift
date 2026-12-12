@@ -934,6 +934,11 @@ final class MacSyncBatchControllerTests: XCTestCase {
         await Task.yield()
         controller.session(controller.retainedSessionForInvitationTests, peer: peer, didChange: .connected)
         await Task.yield()
+        // The connected peer announces batch schemas 1,2 and bootstrap v1.
+        await controller.handleBootstrapCapabilityAnnouncementForTesting(
+            from: peer,
+            announcement: .init(structuralMarkSchemaVersion: nil, pinnedTextTransferSchemaVersion: nil, batchSchemas: "1,2"),
+            receivedOn: controller.peerConnectionForTesting(peer))
         XCTAssertTrue(
             controller.hasExplicitPeerV2Support(
                 forPeerDeviceID: "myr233-bootstrap-owned-redelivery"
@@ -1236,6 +1241,11 @@ final class MacSyncBatchControllerTests: XCTestCase {
         await Task.yield()
         controller.session(controller.retainedSessionForInvitationTests, peer: peer, didChange: .connected)
         await Task.yield()
+        // The connected peer announces batch schemas 1,2 and bootstrap v1.
+        await controller.handleBootstrapCapabilityAnnouncementForTesting(
+            from: peer,
+            announcement: .init(structuralMarkSchemaVersion: nil, pinnedTextTransferSchemaVersion: nil, batchSchemas: "1,2"),
+            receivedOn: controller.peerConnectionForTesting(peer))
 
         for batch in batches {
             controller.session(
@@ -2444,7 +2454,10 @@ final class MacSyncBatchControllerTests: XCTestCase {
         )
     }
 
-    func testPendingMacStructuralMarkBatchSurvivesRestartAndSendsAfterCapabilityAppears() async throws {
+    // A peer announces structural marks together with bootstrap v1, so a batch
+    // pending from before the restart waits for that bootstrap rather than being
+    // sent ahead of it; manifested history replays after the barrier.
+    func testPendingMacStructuralMarkBatchSurvivesRestartAndWaitsForAnnouncedBootstrap() async throws {
         let peer = MCPeerID(displayName: "remote|v3-restart-mac")
         let queueURL = temporaryQueueFileURL(named: "MYR227-v3-restart.json")
         addTeardownBlock {
@@ -2484,6 +2497,7 @@ final class MacSyncBatchControllerTests: XCTestCase {
         )
 
         var secondSentBatchIDs: [UUID] = []
+        var secondSentKinds: [MultipeerSyncMessageKind] = []
         let secondController = try makeController(
             unsentBatchQueueFileURL: queueURL,
             unsentBatchQueue: nil,
@@ -2492,6 +2506,7 @@ final class MacSyncBatchControllerTests: XCTestCase {
                 let message = try MultipeerSyncMessageCoding.decodeMessage(
                     from: data
                 )
+                secondSentKinds.append(message.kind)
                 guard message.kind == .batchSync else { return }
                 secondSentBatchIDs.append(
                     try MultipeerSyncMessageCoding.decodeBatchPayload(
@@ -2500,19 +2515,16 @@ final class MacSyncBatchControllerTests: XCTestCase {
                 )
             }
         )
-        secondController.recordBootstrapCapabilityForTesting(
-            nil,
-            forPeerDeviceID: "v3-restart-mac"
-        )
         secondController.recordStructuralMarkCapabilityForTesting(
             SyncBatchPeerCapabilityCodec.structuralMarkDiscoveryInfoValue,
             forPeerDeviceID: "v3-restart-mac"
         )
-
+        secondController.beginBootstrapForTesting(to: peer)
         secondController.flushPendingBatch()
-        await waitUntil { secondSentBatchIDs == [batch.id] }
+        await waitUntil { secondSentKinds.contains(.bootstrapSnapshot) }
 
-        XCTAssertEqual(secondSentBatchIDs, [batch.id])
+        XCTAssertTrue(secondSentKinds.contains(.bootstrapSnapshot))
+        XCTAssertTrue(secondSentBatchIDs.isEmpty)
         XCTAssertEqual(
             secondController.unsentBatchQueueSnapshotForTesting().pendingBatches,
             [batch]
@@ -2680,6 +2692,7 @@ final class MacSyncBatchControllerTests: XCTestCase {
                 kinds.append(try MultipeerSyncMessageCoding.decodeMessage(from: data).kind)
             }
         )
+        controller.recordPeerConnectionStateForTesting(.connected, for: peer)
         try await controller.acceptLocalBatch(makeBatch(idSuffix: 2166))
         XCTAssertTrue(kinds.isEmpty)
 

@@ -205,15 +205,17 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
     func testPinnedTextTransferCapabilityRequiresExplicitCurrentSessionAndActivation() throws {
         let peerID = UUID().uuidString
         let otherID = UUID().uuidString
-        var registry = SyncBatchPeerCapabilityRegistry()
         let ledger = SyncPeerConnectionLedger()
+        var registry = SyncBatchPeerCapabilityRegistry(connectionLedger: ledger)
         let mcPeer = MCPeerID(displayName: "iPhone|\(peerID)")
-        ledger.recordState(.connected, for: mcPeer)
-        var connection = try XCTUnwrap(ledger.connection(for: mcPeer))
         func permits(_ peers: [String], enabled: Bool = true) -> Bool {
             registry.permitsPinnedTextTransfer(forPeerDeviceID: peerID,
-                connectedPeerDeviceIDs: peers, currentConnection: ledger.connection(for: mcPeer),
-                activationEnabled: enabled)
+                connectedPeerDeviceIDs: peers, activationEnabled: enabled)
+        }
+        func announce(pinned: Int?, on connection: SyncPeerConnectionLedger.Connection) {
+            registry.recordCurrentConnectionAnnouncement(
+                makeAnnouncement(pinnedTextTransferSchemaVersion: pinned),
+                forPeerDeviceID: peerID, connection: connection)
         }
         let announcement = SyncPeerBootstrapCapabilityAnnouncement()
         XCTAssertEqual(announcement.pinnedTextTransferSchemaVersion, SyncPinnedTextTransferTransportCapability.schemaVersion)
@@ -223,259 +225,209 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
         let explicit = SyncPeerBootstrapCapabilityAnnouncement(pinnedTextTransferSchemaVersion: 1)
         XCTAssertEqual(try JSONDecoder().decode(SyncPeerBootstrapCapabilityAnnouncement.self,
             from: JSONEncoder().encode(explicit)), explicit)
-        registry.recordDiscoveryValue("1,2", forPeerDeviceID: peerID)
-        registry.recordStructuralMarkDiscoveryValue("1", forPeerDeviceID: peerID)
-        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID, connection: connection)
+
         XCTAssertFalse(permits([peerID])) // No current session.
-        registry.bindCurrentSessionV2Support(forPeerDeviceID: peerID)
-        registry.recordBootstrapV1Announcement(forPeerDeviceID: peerID)
-        XCTAssertFalse(permits([peerID])) // A pre-session offer cannot bind.
-        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID, connection: connection)
+        var connection = try connect(mcPeer, in: ledger)
+        XCTAssertFalse(permits([peerID])) // A connection without an announcement.
+        announce(pinned: 1, on: connection)
         XCTAssertTrue(permits([peerID]))
         XCTAssertFalse(permits([peerID], enabled: false))
         XCTAssertTrue(permits([peerID], enabled: SyncPinnedTextTransferTransportCapability.isEnabled))
         XCTAssertFalse(permits([peerID, otherID]))
         XCTAssertFalse(permits([otherID]))
-        registry.recordPinnedTextTransferSchemaVersion(2, forPeerDeviceID: peerID, connection: connection)
+        announce(pinned: 2, on: connection)
         XCTAssertFalse(permits([peerID]))
-        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID, connection: connection)
-        XCTAssertTrue(permits([peerID]))
-        registry.clearCurrentSessionEvidence(forPeerDeviceID: peerID)
-        registry.bindCurrentSessionV2Support(forPeerDeviceID: peerID)
-        registry.recordBootstrapV1Announcement(forPeerDeviceID: peerID)
-        XCTAssertFalse(permits([peerID])) // Reconnect needs fresh explicit evidence.
-        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID, connection: connection)
-        XCTAssertTrue(permits([peerID]))
-        registry.recordPinnedTextTransferSchemaVersion(nil, forPeerDeviceID: peerID, connection: connection)
+        announce(pinned: nil, on: connection)
         XCTAssertFalse(permits([peerID]))
+        registry.recordCurrentConnectionAnnouncement(
+            makeAnnouncement(batchSchemas: "1"), forPeerDeviceID: peerID, connection: connection)
+        XCTAssertFalse(permits([peerID])) // Pinned text needs announced v2.
+        announce(pinned: 1, on: connection)
+        XCTAssertTrue(permits([peerID]))
         // Evidence from an earlier connection never authorizes a later one,
-        // even when the device's session evidence was not cleared between them.
-        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID, connection: connection)
-        XCTAssertTrue(permits([peerID]))
+        // even when disconnect cleanup has not run between them.
         ledger.recordState(.notConnected, for: mcPeer)
         XCTAssertFalse(permits([peerID]))
-        ledger.recordState(.connected, for: mcPeer)
+        connection = try connect(mcPeer, in: ledger)
         XCTAssertFalse(permits([peerID]))
-        connection = try XCTUnwrap(ledger.connection(for: mcPeer))
-        registry.recordPinnedTextTransferSchemaVersion(1, forPeerDeviceID: peerID, connection: connection)
+        announce(pinned: 1, on: connection)
         XCTAssertTrue(permits([peerID]))
     }
 
-    func testStructuralMarkCapabilityRebindsSameStableDeviceWithoutRediscovery() {
-        var registry = SyncBatchPeerCapabilityRegistry()
-        registry.recordStructuralMarkDiscoveryValue(
-            SyncBatchPeerCapabilityCodec.structuralMarkDiscoveryInfoValue,
-            forPeerDeviceID: "peer"
-        )
-        registry.bindCurrentSessionV2Support(forPeerDeviceID: "peer")
+    // MARK: Current-connection capability negotiation
 
-        XCTAssertTrue(
-            registry.hasExplicitCurrentSessionStructuralMarkSupport(
-                forPeerDeviceID: "peer"
-            )
-        )
-
-        registry.clearCurrentSessionEvidence(forPeerDeviceID: "peer")
-        XCTAssertFalse(
-            registry.hasExplicitCurrentSessionStructuralMarkSupport(
-                forPeerDeviceID: "peer"
-            )
-        )
-
-        registry.bindCurrentSessionV2Support(forPeerDeviceID: "peer")
-        XCTAssertTrue(
-            registry.hasExplicitCurrentSessionStructuralMarkSupport(
-                forPeerDeviceID: "peer"
-            )
+    private func makeAnnouncement(
+        batchSchemas: String? = "1,2",
+        structuralMarkSchemaVersion: Int? = SyncStructuralMarkTransportSchemaVersion.v1.rawValue,
+        pinnedTextTransferSchemaVersion: Int? = SyncPinnedTextTransferTransportCapability.schemaVersion
+    ) -> SyncPeerBootstrapCapabilityAnnouncement {
+        SyncPeerBootstrapCapabilityAnnouncement(
+            structuralMarkSchemaVersion: structuralMarkSchemaVersion,
+            pinnedTextTransferSchemaVersion: pinnedTextTransferSchemaVersion,
+            batchSchemas: batchSchemas
         )
     }
 
-    func testStructuralMarkCapabilityCannotTransferToDifferentStableDevice() {
-        var registry = SyncBatchPeerCapabilityRegistry()
-        registry.recordStructuralMarkDiscoveryValue(
-            SyncBatchPeerCapabilityCodec.structuralMarkDiscoveryInfoValue,
-            forPeerDeviceID: "peer-a"
-        )
-        registry.bindCurrentSessionV2Support(forPeerDeviceID: "peer-b")
-
-        XCTAssertFalse(
-            registry.hasExplicitCurrentSessionStructuralMarkSupport(
-                forPeerDeviceID: "peer-b"
-            )
-        )
-        XCTAssertFalse(
-            registry.hasExplicitCurrentSessionStructuralMarkSupport(
-                forPeerDeviceID: "peer-a"
-            )
-        )
+    private func connect(
+        _ peer: MCPeerID, in ledger: SyncPeerConnectionLedger
+    ) throws -> SyncPeerConnectionLedger.Connection {
+        ledger.recordState(.connected, for: peer)
+        return try XCTUnwrap(ledger.connection(for: peer))
     }
 
-    func testContradictoryStructuralMarkEvidenceFailsClosed() {
-        var registry = SyncBatchPeerCapabilityRegistry()
-        registry.recordStructuralMarkDiscoveryValue(
-            nil,
-            forPeerDeviceID: "peer"
-        )
-        registry.recordBootstrapStructuralMarkSchemaVersion(
-            SyncStructuralMarkTransportSchemaVersion.v1.rawValue,
-            forPeerDeviceID: "peer"
-        )
-        registry.bindCurrentSessionV2Support(forPeerDeviceID: "peer")
+    func testUnknownPeerDefaultsToV1Only() {
+        let registry = SyncBatchPeerCapabilityRegistry(connectionLedger: SyncPeerConnectionLedger())
 
-        XCTAssertFalse(
-            registry.hasExplicitCurrentSessionStructuralMarkSupport(
-                forPeerDeviceID: "peer"
-            )
-        )
-    }
-
-    func testRegistryRulesRequireSessionBindingAndRecomputeWhileConnected() {
-        var registry = SyncBatchPeerCapabilityRegistry()
-        XCTAssertEqual(
-            registry.effectiveCapability(forPeerDeviceID: "peer"),
-            .v1Only
-        )
-
-        registry.recordDiscoveryValue("1,2", forPeerDeviceID: "peer")
-        XCTAssertEqual(
-            registry.effectiveCapability(forPeerDeviceID: "peer"),
-            .v1AndV2
-        )
-        XCTAssertFalse(
-            registry.hasExplicitCurrentSessionV2Support(
-                forPeerDeviceID: "peer"
-            )
-        )
-
-        registry.bindCurrentSessionV2Support(forPeerDeviceID: "peer")
-        XCTAssertTrue(
-            registry.hasExplicitCurrentSessionV2Support(
-                forPeerDeviceID: "peer"
-            )
-        )
-
-        registry.recordInvitationContext(
-            Data("1".utf8),
-            forPeerDeviceID: "peer"
-        )
-        XCTAssertEqual(
-            registry.effectiveCapability(forPeerDeviceID: "peer"),
-            .v1Only
-        )
-        XCTAssertFalse(
-            registry.hasExplicitCurrentSessionV2Support(
-                forPeerDeviceID: "peer"
-            )
-        )
-
-        registry.recordInvitationContext(
-            Data("1,2".utf8),
-            forPeerDeviceID: "peer"
-        )
-        XCTAssertEqual(
-            registry.effectiveCapability(forPeerDeviceID: "peer"),
-            .v1AndV2
-        )
-        XCTAssertTrue(
-            registry.hasExplicitCurrentSessionV2Support(
-                forPeerDeviceID: "peer"
-            )
-        )
-
-        registry.clearCurrentSessionEvidence(forPeerDeviceID: "peer")
+        XCTAssertEqual(registry.effectiveCapability(forPeerDeviceID: "peer"), .v1Only)
         XCTAssertFalse(registry.hasExplicitCurrentSessionV2Support(forPeerDeviceID: "peer"))
+        XCTAssertFalse(registry.isBootstrapCapabilityResolved(forPeerDeviceID: "peer"))
+    }
+
+    func testOnlyAnAnnouncementOnTheLiveConnectionAuthorizesCapabilities() throws {
+        let ledger = SyncPeerConnectionLedger()
+        var registry = SyncBatchPeerCapabilityRegistry(connectionLedger: ledger)
+        let peer = MCPeerID(displayName: "Remote|peer")
+
+        // A connection alone, like cached discovery, authorizes nothing.
+        let connection = try connect(peer, in: ledger)
+        XCTAssertFalse(registry.isBootstrapCapabilityResolved(forPeerDeviceID: "peer"))
+        XCTAssertFalse(registry.hasExplicitCurrentSessionV2Support(forPeerDeviceID: "peer"))
+        XCTAssertFalse(registry.hasExplicitCurrentSessionStructuralMarkSupport(forPeerDeviceID: "peer"))
+        XCTAssertFalse(registry.hasExplicitCurrentSessionBootstrapV1Support(forPeerDeviceID: "peer"))
+
+        XCTAssertTrue(registry.recordCurrentConnectionAnnouncement(
+            makeAnnouncement(), forPeerDeviceID: "peer", connection: connection))
         XCTAssertEqual(registry.effectiveCapability(forPeerDeviceID: "peer"), .v1AndV2)
-
-        registry.bindCurrentSessionV2Support(forPeerDeviceID: "peer")
         XCTAssertTrue(registry.hasExplicitCurrentSessionV2Support(forPeerDeviceID: "peer"))
+        XCTAssertTrue(registry.hasExplicitCurrentSessionStructuralMarkSupport(forPeerDeviceID: "peer"))
+        XCTAssertTrue(registry.hasExplicitCurrentSessionBootstrapV1Support(forPeerDeviceID: "peer"))
+        XCTAssertTrue(registry.hasCurrentSessionPinnedTextTransferSupport(forPeerDeviceID: "peer"))
+
+        // Another device cannot use this device's announcement.
+        XCTAssertFalse(registry.recordCurrentConnectionAnnouncement(
+            makeAnnouncement(), forPeerDeviceID: "other", connection: connection))
+        XCTAssertFalse(registry.isBootstrapCapabilityResolved(forPeerDeviceID: "other"))
     }
 
-    func testMissingMalformedAndNonunionEvidenceRemainFailClosed() {
-        var registry = SyncBatchPeerCapabilityRegistry()
-        registry.recordDiscoveryValue(nil, forPeerDeviceID: "missing")
-        registry.recordInvitationContext(Data([0xFF]), forPeerDeviceID: "missing")
-        registry.bindCurrentSessionV2Support(forPeerDeviceID: "missing")
-        XCTAssertEqual(
-            registry.effectiveCapability(forPeerDeviceID: "missing"),
-            .v1Only
-        )
-        XCTAssertFalse(registry.hasExplicitCurrentSessionV2Support(forPeerDeviceID: "missing"))
+    func testStaleAnnouncementFromEarlierConnectionIsNeverRecorded() throws {
+        let ledger = SyncPeerConnectionLedger()
+        var registry = SyncBatchPeerCapabilityRegistry(connectionLedger: ledger)
+        let peer = MCPeerID(displayName: "Remote|peer")
+        let first = try connect(peer, in: ledger)
+        ledger.recordState(.notConnected, for: peer)
+        let second = try connect(peer, in: ledger)
 
-        registry.recordDiscoveryValue("1", forPeerDeviceID: "contradictory")
-        registry.recordInvitationContext(
-            Data("2".utf8),
-            forPeerDeviceID: "contradictory"
-        )
-        registry.bindCurrentSessionV2Support(forPeerDeviceID: "contradictory")
-        XCTAssertTrue(
-            registry.effectiveCapability(
-                forPeerDeviceID: "contradictory"
-            ).schemas.isEmpty
-        )
-        XCTAssertFalse(
-            registry.hasExplicitCurrentSessionV2Support(
-                forPeerDeviceID: "contradictory"
-            )
-        )
+        XCTAssertFalse(registry.recordCurrentConnectionAnnouncement(
+            makeAnnouncement(), forPeerDeviceID: "peer", connection: first))
+        XCTAssertFalse(registry.isBootstrapCapabilityResolved(forPeerDeviceID: "peer"))
+
+        XCTAssertTrue(registry.recordCurrentConnectionAnnouncement(
+            makeAnnouncement(batchSchemas: "1"), forPeerDeviceID: "peer", connection: second))
+        XCTAssertFalse(registry.recordCurrentConnectionAnnouncement(
+            makeAnnouncement(), forPeerDeviceID: "peer", connection: first))
+        XCTAssertFalse(registry.hasExplicitCurrentSessionV2Support(forPeerDeviceID: "peer"))
     }
 
-    func testDifferentStableDeviceCannotConsumeRetainedEvidenceOnMac() {
-        var registry = SyncBatchPeerCapabilityRegistry()
-        registry.recordDiscoveryValue("1,2", forPeerDeviceID: "peer-a")
-        registry.bindCurrentSessionV2Support(forPeerDeviceID: "peer-b")
+    func testReconnectEndsPriorEvidenceBeforeDisconnectCleanup() throws {
+        let ledger = SyncPeerConnectionLedger()
+        var registry = SyncBatchPeerCapabilityRegistry(connectionLedger: ledger)
+        let peer = MCPeerID(displayName: "Remote|peer")
+        registry.recordCurrentConnectionAnnouncement(
+            makeAnnouncement(), forPeerDeviceID: "peer", connection: try connect(peer, in: ledger))
 
-        XCTAssertFalse(registry.hasExplicitCurrentSessionV2Support(forPeerDeviceID: "peer-b"))
-        XCTAssertEqual(registry.effectiveCapability(forPeerDeviceID: "peer-b"), .v1Only)
-        XCTAssertFalse(registry.hasExplicitCurrentSessionV2Support(forPeerDeviceID: "peer-a"))
-    }
+        // Same MCPeerID, new connection, no disconnect callback processed yet.
+        _ = try connect(peer, in: ledger)
+        XCTAssertFalse(registry.isBootstrapCapabilityResolved(forPeerDeviceID: "peer"))
+        XCTAssertFalse(registry.hasExplicitCurrentSessionV2Support(forPeerDeviceID: "peer"))
+        XCTAssertFalse(registry.hasExplicitCurrentSessionStructuralMarkSupport(forPeerDeviceID: "peer"))
+        XCTAssertFalse(registry.hasCurrentSessionPinnedTextTransferSupport(forPeerDeviceID: "peer"))
 
-    func testBrowserLossPreservesRetainedAndBoundV2CapabilityOnMac() {
-        var registry = SyncBatchPeerCapabilityRegistry()
-        registry.recordDiscoveryValue("1,2", forPeerDeviceID: "peer")
-        registry.recordBootstrapDiscoveryValue("1", forPeerDeviceID: "peer")
-        registry.bindCurrentSessionV2Support(forPeerDeviceID: "peer")
-
-        registry.clearDiscoveryEvidence(forPeerDeviceID: "peer")
-
+        // A relaunched process with a new MCPeerID supersedes the old one, and
+        // the old one's late disconnect cannot end the new connection.
+        let relaunched = MCPeerID(displayName: "Remote|peer")
+        let current = try connect(relaunched, in: ledger)
+        registry.recordCurrentConnectionAnnouncement(
+            makeAnnouncement(), forPeerDeviceID: "peer", connection: current)
+        ledger.recordState(.notConnected, for: peer)
         XCTAssertTrue(registry.hasExplicitCurrentSessionV2Support(forPeerDeviceID: "peer"))
-        XCTAssertEqual(registry.effectiveCapability(forPeerDeviceID: "peer"), .v1AndV2)
+
+        ledger.recordState(.notConnected, for: relaunched)
+        XCTAssertFalse(registry.isBootstrapCapabilityResolved(forPeerDeviceID: "peer"))
+    }
+
+    func testUpgradeAndDowngradeFollowTheLiveConnectionsAnnouncement() throws {
+        let ledger = SyncPeerConnectionLedger()
+        var registry = SyncBatchPeerCapabilityRegistry(connectionLedger: ledger)
+        let peer = MCPeerID(displayName: "Remote|peer")
+
+        let older = try connect(peer, in: ledger)
+        registry.recordCurrentConnectionAnnouncement(
+            makeAnnouncement(batchSchemas: "1", structuralMarkSchemaVersion: nil, pinnedTextTransferSchemaVersion: nil),
+            forPeerDeviceID: "peer", connection: older)
+        XCTAssertEqual(registry.effectiveCapability(forPeerDeviceID: "peer"), .v1Only)
+        XCTAssertTrue(registry.hasExplicitCurrentSessionBootstrapV1Support(forPeerDeviceID: "peer"))
+        XCTAssertFalse(registry.hasExplicitCurrentSessionStructuralMarkSupport(forPeerDeviceID: "peer"))
+
+        let upgraded = try connect(peer, in: ledger)
+        registry.recordCurrentConnectionAnnouncement(makeAnnouncement(), forPeerDeviceID: "peer", connection: upgraded)
+        XCTAssertTrue(registry.hasExplicitCurrentSessionV2Support(forPeerDeviceID: "peer"))
+        XCTAssertTrue(registry.hasExplicitCurrentSessionStructuralMarkSupport(forPeerDeviceID: "peer"))
+
+        let downgraded = try connect(peer, in: ledger)
+        XCTAssertFalse(registry.hasExplicitCurrentSessionV2Support(forPeerDeviceID: "peer"))
+        registry.recordCurrentConnectionAnnouncement(
+            makeAnnouncement(batchSchemas: "1", structuralMarkSchemaVersion: nil, pinnedTextTransferSchemaVersion: nil),
+            forPeerDeviceID: "peer", connection: downgraded)
+        XCTAssertFalse(registry.hasExplicitCurrentSessionV2Support(forPeerDeviceID: "peer"))
+        XCTAssertFalse(registry.hasExplicitCurrentSessionStructuralMarkSupport(forPeerDeviceID: "peer"))
+        XCTAssertFalse(registry.hasCurrentSessionPinnedTextTransferSupport(forPeerDeviceID: "peer"))
+    }
+
+    func testMissingAndMalformedAnnouncedBatchSchemasNegotiateV1Only() throws {
+        let olderPeerBytes = Data("{\"version\":1,\"structuralMarkSchemaVersion\":1}".utf8)
+        let olderPeer = try JSONDecoder().decode(SyncPeerBootstrapCapabilityAnnouncement.self, from: olderPeerBytes)
+        XCTAssertNil(olderPeer.batchSchemas)
+        XCTAssertEqual(olderPeer.batchCapability, .v1Only)
+        for malformed in ["", "2,1", "1,1", "01,2", "1,9", "1,,2"] {
+            XCTAssertEqual(makeAnnouncement(batchSchemas: malformed).batchCapability, .v1Only, malformed)
+        }
+        XCTAssertEqual(makeAnnouncement(batchSchemas: "2").batchCapability, .v2Only)
+        XCTAssertEqual(SyncPeerBootstrapCapabilityAnnouncement().batchSchemas, "1,2")
+        let roundTrip = makeAnnouncement()
+        XCTAssertEqual(try JSONDecoder().decode(SyncPeerBootstrapCapabilityAnnouncement.self,
+            from: JSONEncoder().encode(roundTrip)), roundTrip)
+    }
+
+    func testFallbackIsBoundToTheLiveConnectionAndSupersededByLateAnnouncement() throws {
+        let ledger = SyncPeerConnectionLedger()
+        var registry = SyncBatchPeerCapabilityRegistry(connectionLedger: ledger)
+        let peer = MCPeerID(displayName: "Remote|peer")
+
+        registry.recordBootstrapSessionFallbackUnsupported(forPeerDeviceID: "peer")
+        XCTAssertFalse(registry.isBootstrapCapabilityResolved(forPeerDeviceID: "peer"))
+
+        let connection = try connect(peer, in: ledger)
+        registry.recordBootstrapSessionFallbackUnsupported(forPeerDeviceID: "peer")
+        XCTAssertTrue(registry.isBootstrapCapabilityResolved(forPeerDeviceID: "peer"))
+        XCTAssertFalse(registry.hasExplicitCurrentSessionBootstrapV1Support(forPeerDeviceID: "peer"))
+        XCTAssertEqual(registry.effectiveCapability(forPeerDeviceID: "peer"), .v1Only)
+
+        registry.recordCurrentConnectionAnnouncement(makeAnnouncement(), forPeerDeviceID: "peer", connection: connection)
+        registry.recordBootstrapSessionFallbackUnsupported(forPeerDeviceID: "peer")
+        XCTAssertTrue(registry.hasExplicitCurrentSessionBootstrapV1Support(forPeerDeviceID: "peer"))
+
+        _ = try connect(peer, in: ledger)
         XCTAssertFalse(registry.isBootstrapCapabilityResolved(forPeerDeviceID: "peer"))
     }
 
     func testDecodedTrafficDoesNotUpgradeRegistry() throws {
-        var registry = SyncBatchPeerCapabilityRegistry()
-        registry.bindCurrentSessionV2Support(forPeerDeviceID: "peer")
+        let ledger = SyncPeerConnectionLedger()
+        let registry = SyncBatchPeerCapabilityRegistry(connectionLedger: ledger)
+        _ = try connect(MCPeerID(displayName: "Remote|peer"), in: ledger)
         _ = try SyncBatchPeerCapabilityCodec.decode("1,2")
-        XCTAssertFalse(
-            registry.hasExplicitCurrentSessionV2Support(
-                forPeerDeviceID: "peer"
-            )
-        )
-    }
 
-    func testBootstrapAnnouncementRemainsSupportedAfterDiscoveryLossOrMissingMarker() {
-        var registry = SyncBatchPeerCapabilityRegistry()
-        registry.recordBootstrapV1Announcement(forPeerDeviceID: "peer")
-        registry.recordBootstrapDiscoveryValue(nil, forPeerDeviceID: "peer")
-        registry.clearDiscoveryEvidence(forPeerDeviceID: "peer")
-
-        XCTAssertTrue(registry.hasExplicitCurrentSessionBootstrapV1Support(forPeerDeviceID: "peer"))
-        XCTAssertTrue(registry.isBootstrapCapabilityResolved(forPeerDeviceID: "peer"))
-    }
-
-    func testDiscoveryOnlyBootstrapSupportUsedByMacSessionSurvivesDiscoveryLossUntilDisconnect() {
-        var registry = SyncBatchPeerCapabilityRegistry()
-        registry.recordBootstrapDiscoveryValue("1", forPeerDeviceID: "peer")
-        XCTAssertTrue(registry.hasExplicitCurrentSessionBootstrapV1Support(forPeerDeviceID: "peer"))
-
-        registry.clearDiscoveryEvidence(forPeerDeviceID: "peer")
-
-        XCTAssertTrue(registry.hasExplicitCurrentSessionBootstrapV1Support(forPeerDeviceID: "peer"))
-        XCTAssertTrue(registry.isBootstrapCapabilityResolved(forPeerDeviceID: "peer"))
-
-        registry.clearEvidence(forPeerDeviceID: "peer")
-        XCTAssertFalse(registry.hasExplicitCurrentSessionBootstrapV1Support(forPeerDeviceID: "peer"))
-        XCTAssertFalse(registry.isBootstrapCapabilityResolved(forPeerDeviceID: "peer"))
+        XCTAssertEqual(registry.effectiveCapability(forPeerDeviceID: "peer"), .v1Only)
+        XCTAssertFalse(registry.hasExplicitCurrentSessionV2Support(forPeerDeviceID: "peer"))
     }
 
     func testMacDiscoveryLossBeforeConnectionDoesNotCreateBootstrapSessionEvidence() async throws {
@@ -498,7 +450,8 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
             ]
         )
         await Task.yield()
-        XCTAssertTrue(
+        // Discovery is a routing hint; it never resolves capabilities.
+        XCTAssertFalse(
             controller.isBootstrapCapabilityResolvedForTesting(
                 peerDeviceID: "never-connected-mac"
             )
@@ -966,14 +919,6 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
         XCTAssertEqual(try store.validatedBootstrapStructuralRemoteState(record), remoteState)
     }
 
-    func testLateBootstrapAnnouncementSupersedesFallbackOnMac() {
-        var registry = SyncBatchPeerCapabilityRegistry()
-        registry.recordBootstrapSessionFallbackUnsupported(forPeerDeviceID: "peer")
-        registry.recordBootstrapV1Announcement(forPeerDeviceID: "peer")
-
-        XCTAssertTrue(registry.hasExplicitCurrentSessionBootstrapV1Support(forPeerDeviceID: "peer"))
-    }
-
     func testControllerAdvertisesAndInvitesWithCanonicalV1AndV2Context() async throws {
         var invitedPeerIDs: [MCPeerID] = []
         var invitationContexts: [Data] = []
@@ -1015,71 +960,61 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
         XCTAssertEqual(invitationContexts, [Data("1,2".utf8)])
     }
 
-    func testControllerReconnectRebindsWithoutRediscoveryAndDefersReplacementCapabilities() async throws {
+    func testControllerNegotiatesFromCurrentConnectionAnnouncementsAcrossUpgradeDowngradeAndReconnect() async throws {
         let localPeerID = MCPeerID(displayName: "Local|local-device")
         let remotePeerID = MCPeerID(displayName: "Remote|capability-peer")
         var connectedPeers = [remotePeerID]
         let controller = try makeController(connectedPeersProvider: { connectedPeers })
-        let browser = MCNearbyServiceBrowser(
-            peer: localPeerID,
-            serviceType: "myram-sync"
-        )
-        let advertiser = MCNearbyServiceAdvertiser(
-            peer: localPeerID,
-            discoveryInfo: nil,
-            serviceType: "myram-sync"
-        )
-        let session = MCSession(
-            peer: localPeerID,
-            securityIdentity: nil,
-            encryptionPreference: .required
-        )
+        let session = controller.retainedSessionForInvitationTests
+        let browser = MCNearbyServiceBrowser(peer: localPeerID, serviceType: "myram-sync")
+        let advertiser = MCNearbyServiceAdvertiser(peer: localPeerID, discoveryInfo: nil, serviceType: "myram-sync")
+        func announce(_ batchSchemas: String?, on connection: SyncPeerConnectionLedger.Connection?) async {
+            await controller.handleBootstrapCapabilityAnnouncementForTesting(
+                from: remotePeerID,
+                announcement: .init(pinnedTextTransferSchemaVersion: nil, batchSchemas: batchSchemas),
+                receivedOn: connection)
+        }
 
-        controller.browser(
-            browser,
-            foundPeer: remotePeerID,
-            withDiscoveryInfo: [
-                SyncBatchPeerCapabilityCodec.discoveryInfoKey: "1,2"
-            ]
-        )
+        // Cached discovery and invitation context never resolve or authorize.
+        controller.browser(browser, foundPeer: remotePeerID,
+                           withDiscoveryInfo: SyncBatchPeerCapabilityCodec.productionDiscoveryInfo)
+        controller.session(session, peer: remotePeerID, didChange: .connected)
+        let first = try XCTUnwrap(controller.peerConnectionForTesting(remotePeerID))
+        controller.advertiser(advertiser, didReceiveInvitationFromPeer: remotePeerID,
+                              withContext: Data("1,2".utf8), invitationHandler: { _, _ in })
         await Task.yield()
+        XCTAssertFalse(controller.isBootstrapCapabilityResolvedForTesting(peerDeviceID: "capability-peer"))
         XCTAssertFalse(controller.hasExplicitPeerV2Support(forPeerDeviceID: "capability-peer"))
+        XCTAssertEqual(controller.effectivePeerCapability(forPeerDeviceID: "capability-peer"), .v1Only)
 
-        controller.session(controller.retainedSessionForInvitationTests, peer: remotePeerID, didChange: .connected)
-        await Task.yield()
+        await announce("1", on: first)
+        XCTAssertTrue(controller.isBootstrapCapabilityResolvedForTesting(peerDeviceID: "capability-peer"))
+        XCTAssertFalse(controller.hasExplicitPeerV2Support(forPeerDeviceID: "capability-peer"))
+        await announce("1,2", on: first)
         XCTAssertTrue(controller.hasExplicitPeerV2Support(forPeerDeviceID: "capability-peer"))
 
-        controller.advertiser(
-            advertiser,
-            didReceiveInvitationFromPeer: remotePeerID,
-            withContext: Data("1".utf8),
-            invitationHandler: { _, _ in }
-        )
-        await Task.yield()
-        XCTAssertTrue(controller.hasExplicitPeerV2Support(forPeerDeviceID: "capability-peer"),
-                      "Pending replacement context must not revoke the preceding session's capabilities")
-
-        controller.advertiser(
-            advertiser,
-            didReceiveInvitationFromPeer: remotePeerID,
-            withContext: Data("1,2".utf8),
-            invitationHandler: { _, _ in }
-        )
-        await Task.yield()
-        XCTAssertTrue(controller.hasExplicitPeerV2Support(forPeerDeviceID: "capability-peer"))
-
+        // Reconnect: the earlier process's evidence ends at the transport
+        // callback, and its late announcement changes nothing.
         connectedPeers = []
-        controller.session(controller.retainedSessionForInvitationTests, peer: remotePeerID, didChange: .notConnected)
-        await Task.yield()
-        XCTAssertFalse(controller.hasExplicitPeerV2Support(forPeerDeviceID: "capability-peer"))
-        XCTAssertEqual(
-            controller.effectivePeerCapability(forPeerDeviceID: "capability-peer"),
-            .v1AndV2
-        )
-
+        controller.session(session, peer: remotePeerID, didChange: .notConnected)
         connectedPeers = [remotePeerID]
-        controller.session(controller.retainedSessionForInvitationTests, peer: remotePeerID, didChange: .connected)
-        await Task.yield()
+        controller.session(session, peer: remotePeerID, didChange: .connected)
+        let second = try XCTUnwrap(controller.peerConnectionForTesting(remotePeerID))
+        XCTAssertNotEqual(first, second)
+        XCTAssertFalse(controller.hasExplicitPeerV2Support(forPeerDeviceID: "capability-peer"))
+        await announce("1,2", on: first)
+        XCTAssertFalse(controller.hasExplicitPeerV2Support(forPeerDeviceID: "capability-peer"))
+
+        // Downgrade, then an older peer without batch schemas: v1 only.
+        await announce("1", on: second)
+        XCTAssertFalse(controller.hasExplicitPeerV2Support(forPeerDeviceID: "capability-peer"))
+        await announce(nil, on: second)
+        XCTAssertFalse(controller.hasExplicitPeerV2Support(forPeerDeviceID: "capability-peer"))
+
+        // Upgrade on the next connection.
+        controller.session(session, peer: remotePeerID, didChange: .notConnected)
+        controller.session(session, peer: remotePeerID, didChange: .connected)
+        await announce("1,2", on: controller.peerConnectionForTesting(remotePeerID))
         XCTAssertTrue(controller.hasExplicitPeerV2Support(forPeerDeviceID: "capability-peer"))
 
         controller.browser(browser, lostPeer: remotePeerID)
@@ -1117,6 +1052,9 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
             withDiscoveryInfo: legacyDiscoveryInfo
         )
         await Task.yield()
+        // Neither connection announced before the fallback deadline.
+        controller.recordBootstrapCapabilityForTesting(nil, forPeerDeviceID: "first-device")
+        controller.recordBootstrapCapabilityForTesting(nil, forPeerDeviceID: "second-device")
         recipientLists.removeAll()
 
         try await controller.acceptLocalBatch(makeV1Batch(idSuffix: 1))
@@ -1166,6 +1104,11 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
 
         controller.session(controller.retainedSessionForInvitationTests, peer: remotePeerID, didChange: .connected)
         await Task.yield()
+        XCTAssertFalse(controller.hasExplicitPeerV2Support(forPeerDeviceID: "capability-peer"))
+        await controller.handleBootstrapCapabilityAnnouncementForTesting(
+            from: remotePeerID,
+            announcement: .init(pinnedTextTransferSchemaVersion: nil),
+            receivedOn: controller.peerConnectionForTesting(remotePeerID))
         XCTAssertTrue(
             controller.hasExplicitPeerV2Support(
                 forPeerDeviceID: "capability-peer"

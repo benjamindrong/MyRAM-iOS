@@ -46,7 +46,7 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
     private let verificationCandidate: String?
     var requiresExclusivePeerAuthorization: Bool { exclusivePeerCaptureMode }
     nonisolated private let transportDiagnostics: MyRAMSyncTransportDiagnostics
-    nonisolated private let connectionLedger = SyncPeerConnectionLedger()
+    nonisolated private let connectionLedger: SyncPeerConnectionLedger
     var applicationSyncEnabled: Bool { runtimeConfiguration.applicationSyncEnabled }
 
     private let serviceType = "myram-sync"
@@ -90,7 +90,7 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
     ]
     private let startAdvertisingOperation: () -> Void
     private let startBrowsingOperation: () -> Void
-    private var peerCapabilityRegistry = SyncBatchPeerCapabilityRegistry()
+    private var peerCapabilityRegistry: SyncBatchPeerCapabilityRegistry
     private var bootstrapStateByPeerDeviceID: [String: SyncPeerBootstrapPendingState] = [:]
     private var inboundFormattingBaselineCoveredNoteIDsByPeerDeviceID:
         [String: Set<SyncBatchNoteID>] = [:]
@@ -224,6 +224,9 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
             ?? { retainedBrowser.stopBrowsingForPeers() }
         self.disconnectSessionOperation = disconnectSessionOperation
             ?? { retainedSession.disconnect() }
+        let connectionLedger = SyncPeerConnectionLedger()
+        self.connectionLedger = connectionLedger
+        peerCapabilityRegistry = SyncBatchPeerCapabilityRegistry(connectionLedger: connectionLedger)
 
         super.init()
         transportDiagnostics.record("owner.created", session: session, peer: retainedPeerID, detail: "advertiser=\(ObjectIdentifier(advertiser))", owner: browser)
@@ -528,24 +531,63 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         )
     }
 
+    /// Delivers `announcement` on the device's live connection, first
+    /// connecting the connected peer for that device when the test has not.
+    func announceCapabilitiesForTesting(
+        _ announcement: SyncPeerBootstrapCapabilityAnnouncement,
+        forPeerDeviceID peerDeviceID: String
+    ) {
+        peerCapabilityRegistry.recordCurrentConnectionAnnouncement(
+            announcement, forPeerDeviceID: peerDeviceID,
+            connection: liveConnectionForTesting(peerDeviceID: peerDeviceID))
+    }
+
+    /// "1" announces bootstrap v1 (keeping any other announced field; v1 batches
+    /// only otherwise). Any other value is a new connection of the device that
+    /// never announced before the fallback deadline.
     func recordBootstrapCapabilityForTesting(
         _ value: String?,
         forPeerDeviceID peerDeviceID: String
     ) {
-        peerCapabilityRegistry.recordBootstrapDiscoveryValue(value, forPeerDeviceID: peerDeviceID)
+        guard value == SyncBatchPeerCapabilityCodec.bootstrapDiscoveryInfoValue else {
+            connectionLedger.recordState(.connected, for: peerForTesting(peerDeviceID: peerDeviceID))
+            peerCapabilityRegistry.recordBootstrapSessionFallbackUnsupported(forPeerDeviceID: peerDeviceID)
+            return
+        }
+        let current = peerCapabilityRegistry.currentConnectionAnnouncement(forPeerDeviceID: peerDeviceID)
+        announceCapabilitiesForTesting(current ?? SyncPeerBootstrapCapabilityAnnouncement(
+            structuralMarkSchemaVersion: nil, pinnedTextTransferSchemaVersion: nil, batchSchemas: "1"),
+            forPeerDeviceID: peerDeviceID)
     }
 
+    /// Announces the structural-mark schema `value` names, keeping any other
+    /// announced field (v1 batches only otherwise).
     func recordStructuralMarkCapabilityForTesting(
         _ value: String?,
         forPeerDeviceID peerDeviceID: String
     ) {
-        peerCapabilityRegistry.recordStructuralMarkDiscoveryValue(
-            value,
-            forPeerDeviceID: peerDeviceID
-        )
-        peerCapabilityRegistry.bindCurrentSessionV2Support(
-            forPeerDeviceID: peerDeviceID
-        )
+        let current = peerCapabilityRegistry.currentConnectionAnnouncement(forPeerDeviceID: peerDeviceID)
+        announceCapabilitiesForTesting(SyncPeerBootstrapCapabilityAnnouncement(
+            structuralMarkSchemaVersion: value == SyncBatchPeerCapabilityCodec.structuralMarkDiscoveryInfoValue
+                ? SyncStructuralMarkTransportSchemaVersion.v1.rawValue : nil,
+            pinnedTextTransferSchemaVersion: current?.pinnedTextTransferSchemaVersion,
+            batchSchemas: current?.batchSchemas ?? "1",
+            verificationCandidate: current?.verificationCandidate),
+            forPeerDeviceID: peerDeviceID)
+    }
+
+    private func peerForTesting(peerDeviceID: String) -> MCPeerID {
+        connectedPeersProvider().first { MacSyncPeerIdentity(peerID: $0).deviceID == peerDeviceID }
+            ?? MCPeerID(displayName: "Test|\(peerDeviceID)")
+    }
+
+    private func liveConnectionForTesting(peerDeviceID: String) -> SyncPeerConnectionLedger.Connection {
+        if let connection = connectionLedger.connection(forPeerDeviceID: peerDeviceID) { return connection }
+        connectionLedger.recordState(.connected, for: peerForTesting(peerDeviceID: peerDeviceID))
+        guard let connection = connectionLedger.connection(forPeerDeviceID: peerDeviceID) else {
+            preconditionFailure("A recorded connection is the device's live connection.")
+        }
+        return connection
     }
 
     func beginBootstrapForTesting(to peerID: MCPeerID) {
@@ -594,7 +636,11 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         await receiveBootstrapSnapshot(snapshot, from: peerID)
     }
 
+    /// The transport records the disconnect before the controller handles it.
     func handlePeerDisconnectForTesting(peerDeviceID: String) {
+        if let peerID = connectionLedger.peerID(forPeerDeviceID: peerDeviceID) {
+            connectionLedger.recordState(.notConnected, for: peerID)
+        }
         handlePeerDisconnect(peerDeviceID: peerDeviceID)
     }
 
@@ -602,17 +648,14 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         peerCapabilityRegistry.isBootstrapCapabilityResolved(forPeerDeviceID: peerDeviceID)
     }
 
+    /// Announces bootstrap and structural marks without pinned text, keeping
+    /// any announced batch schemas (v1 only otherwise).
     func handleBootstrapCapabilityAnnouncementForTesting(from peerID: MCPeerID) {
-        let announcement = SyncPeerBootstrapCapabilityAnnouncement()
-        guard announcement.version == SyncPeerBootstrapCapabilityAnnouncement.currentVersion else {
-            return
-        }
         let deviceID = MacSyncPeerIdentity(peerID: peerID).deviceID
-        peerCapabilityRegistry.recordBootstrapV1Announcement(forPeerDeviceID: deviceID)
-        peerCapabilityRegistry.recordBootstrapStructuralMarkSchemaVersion(
-            announcement.structuralMarkSchemaVersion,
-            forPeerDeviceID: deviceID
-        )
+        let current = peerCapabilityRegistry.currentConnectionAnnouncement(forPeerDeviceID: deviceID)
+        announceCapabilitiesForTesting(SyncPeerBootstrapCapabilityAnnouncement(
+            pinnedTextTransferSchemaVersion: nil, batchSchemas: current?.batchSchemas ?? "1"),
+            forPeerDeviceID: deviceID)
         bootstrapCapabilityResolutionTasks.removeValue(forKey: deviceID)?.cancel()
         if connectedPeersProvider().contains(peerID) {
             beginBootstrapAfterLocalOwnershipPreflight(to: peerID)
@@ -621,12 +664,6 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
 
 #if DEBUG
     func connectPinnedTextTransferPeerForTesting(_ peer: MCPeerID) async {
-        let deviceID = MacSyncPeerIdentity(peerID: peer).deviceID
-        let info = SyncBatchPeerCapabilityCodec.productionDiscoveryInfo
-        peerCapabilityRegistry.recordDiscoveryValue(info[SyncBatchPeerCapabilityCodec.discoveryInfoKey], forPeerDeviceID: deviceID)
-        peerCapabilityRegistry.recordBootstrapDiscoveryValue(info[SyncBatchPeerCapabilityCodec.bootstrapDiscoveryInfoKey], forPeerDeviceID: deviceID)
-        peerCapabilityRegistry.recordStructuralMarkDiscoveryValue(info[SyncBatchPeerCapabilityCodec.structuralMarkDiscoveryInfoKey], forPeerDeviceID: deviceID)
-        peerCapabilityRegistry.bindCurrentSessionV2Support(forPeerDeviceID: deviceID)
         if connectionLedger.connection(for: peer) == nil {
             connectionLedger.recordState(.connected, for: peer)
         }
@@ -1884,7 +1921,7 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         bootstrapPreflightRetryAttemptByPeerDeviceID[peerDeviceID] = nil
         outstandingBatchDeliveries.invalidateSession(forPeerDeviceID: peerDeviceID)
         outstandingPinnedTextTransfers.invalidateSession(forPeerDeviceID: peerDeviceID)
-        peerCapabilityRegistry.clearCurrentSessionEvidence(forPeerDeviceID: peerDeviceID)
+        peerCapabilityRegistry.clearEndedConnectionEvidence(forPeerDeviceID: peerDeviceID)
         bootstrapStateByPeerDeviceID.removeValue(forKey: peerDeviceID)
         inboundFormattingBaselineCoveredNoteIDsByPeerDeviceID[peerDeviceID] = nil
         inboundProtectedBootstrapNoteIDsByPeerDeviceID[peerDeviceID] = nil
@@ -1902,19 +1939,13 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
             return
         }
         let deviceID = MacSyncPeerIdentity(peerID: peerID).deviceID
-        peerCapabilityRegistry.recordBootstrapV1Announcement(forPeerDeviceID: deviceID)
-        peerCapabilityRegistry.recordBootstrapStructuralMarkSchemaVersion(
-            announcement.structuralMarkSchemaVersion,
-            forPeerDeviceID: deviceID
-        )
-        // A message from an earlier connection of the same MCPeerID can be
-        // processed after a reconnect; it describes the earlier process.
-        if let connection, connectionLedger.isCurrent(connection, for: peerID),
-           connectedPeersProvider().contains(peerID) {
-            peerCapabilityRegistry.recordPinnedTextTransferSchemaVersion(
-                announcement.pinnedTextTransferSchemaVersion, forPeerDeviceID: deviceID, connection: connection
-            )
-        }
+        // A message from an earlier connection of the same device can be
+        // processed after a reconnect; it describes the earlier process and
+        // changes nothing.
+        guard let connection, connectionLedger.isCurrent(connection, for: peerID),
+              connectedPeersProvider().contains(peerID),
+              peerCapabilityRegistry.recordCurrentConnectionAnnouncement(
+                announcement, forPeerDeviceID: deviceID, connection: connection) else { return }
         if permitsPinnedTextTransfer(with: peerID),
            bootstrapStateByPeerDeviceID[deviceID]?.snapshot.pinnedTextSchemaVersion == nil {
             bootstrapRetryTasks.removeValue(forKey: deviceID)?.cancel()
@@ -2129,7 +2160,6 @@ final class MacSyncBatchController: NSObject, ObservableObject, SyncConvergenceL
         return peerCapabilityRegistry.permitsPinnedTextTransfer(
             forPeerDeviceID: MacSyncPeerIdentity(peerID: peerID).deviceID,
             connectedPeerDeviceIDs: connected.map { MacSyncPeerIdentity(peerID: $0).deviceID },
-            currentConnection: connectionLedger.connection(for: peerID),
             activationEnabled: pinnedTextTransferActivationEnabled
         )
     }
@@ -2423,9 +2453,6 @@ extension MacSyncBatchController: MCSessionDelegate {
             }
 
             if state == .connected {
-                peerCapabilityRegistry.bindCurrentSessionV2Support(
-                    forPeerDeviceID: identity.deviceID
-                )
                 remember(peerID)
                 flushBatchAcknowledgements(forPeerDeviceID: identity.deviceID)
                 sendBootstrapCapabilityAnnouncement(to: peerID)
@@ -2589,7 +2616,6 @@ extension MacSyncBatchController {
         }
         pendingReplacementInvitations.removeValue(forKey: identity.deviceID)?.handler(false, nil)
         pendingIncomingInvitationByDeviceID[identity.deviceID] = peerID
-        peerCapabilityRegistry.recordInvitationContext(context, forPeerDeviceID: identity.deviceID)
         remember(peerID)
         lastConnectionEvent = "Invitation from \(displayName(for: peerID))"
         transportDiagnostics.record("invitation.incoming.accepted", session: session, peer: peerID, owner: advertiser, context: context)
@@ -2663,18 +2689,6 @@ extension MacSyncBatchController: MCNearbyServiceBrowserDelegate {
             if let role, invitationRoleByPeerID[peerID] != .iosInitiator {
                 invitationRoleByPeerID[peerID] = role
             }
-            peerCapabilityRegistry.recordDiscoveryValue(
-                info?[SyncBatchPeerCapabilityCodec.discoveryInfoKey],
-                forPeerDeviceID: identity.deviceID
-            )
-            peerCapabilityRegistry.recordBootstrapDiscoveryValue(
-                info?[SyncBatchPeerCapabilityCodec.bootstrapDiscoveryInfoKey],
-                forPeerDeviceID: identity.deviceID
-            )
-            peerCapabilityRegistry.recordStructuralMarkDiscoveryValue(
-                info?[SyncBatchPeerCapabilityCodec.structuralMarkDiscoveryInfoKey],
-                forPeerDeviceID: identity.deviceID
-            )
             if peerCapabilityRegistry.isBootstrapCapabilityResolved(
                 forPeerDeviceID: identity.deviceID
             ) {
@@ -2706,9 +2720,6 @@ extension MacSyncBatchController: MCNearbyServiceBrowserDelegate {
                 $0.deviceID == identity.deviceID && $0.peerID == peerID
             }) else { return }
             invitationRoleByPeerID.removeValue(forKey: peerID)
-            peerCapabilityRegistry.clearDiscoveryEvidence(
-                forPeerDeviceID: identity.deviceID
-            )
             availablePeers.removeAll { $0.deviceID == identity.deviceID }
             connectedPeers = session.connectedPeers.map { displayName(for: $0) }
         }
@@ -2728,9 +2739,9 @@ private struct MacSyncPeerIdentity {
     let deviceID: String
 
     init(peerID: MCPeerID) {
-        let parts = peerID.displayName.split(separator: "|", maxSplits: 1).map(String.init)
-        displayName = parts.first ?? peerID.displayName
-        deviceID = parts.count > 1 ? parts[1] : peerID.displayName
+        let parsed = SyncPeerDisplayName(peerID: peerID)
+        displayName = parsed.displayName
+        deviceID = parsed.deviceID
     }
 }
 

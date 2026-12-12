@@ -189,6 +189,9 @@ struct SyncPeerBootstrapCapabilityAnnouncement: Codable, Equatable, Sendable {
     let version: Int
     let structuralMarkSchemaVersion: Int?
     let pinnedTextTransferSchemaVersion: Int?
+    /// The sender's canonical batch-schema list ("1,2"). Absent from older
+    /// peers, which therefore negotiate v1 only.
+    let batchSchemas: String?
     /// The sender process's Verification candidate; never set by production builds.
     /// It travels in the session, not in Multipeer discovery info: a relaunched peer
     /// keeps its archived MCPeerID, so the browser can report an earlier process's
@@ -203,12 +206,21 @@ struct SyncPeerBootstrapCapabilityAnnouncement: Codable, Equatable, Sendable {
                 : nil,
         pinnedTextTransferSchemaVersion: Int? = SyncPinnedTextTransferTransportCapability.isEnabled
             ? SyncPinnedTextTransferTransportCapability.schemaVersion : nil,
+        batchSchemas: String? = SyncBatchPeerCapabilityCodec.encode(SyncBatchPeerCapabilityCodec.productionCapability),
         verificationCandidate: String? = nil
     ) {
         self.version = version
+        self.batchSchemas = batchSchemas
         self.structuralMarkSchemaVersion = structuralMarkSchemaVersion
         self.pinnedTextTransferSchemaVersion = pinnedTextTransferSchemaVersion
         self.verificationCandidate = verificationCandidate
+    }
+
+    /// Missing or malformed schema lists negotiate v1 only.
+    var batchCapability: SyncBatchPeerCapability {
+        guard let batchSchemas,
+              let capability = try? SyncBatchPeerCapabilityCodec.decode(batchSchemas) else { return .v1Only }
+        return capability
     }
 }
 
