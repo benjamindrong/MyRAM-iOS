@@ -206,15 +206,30 @@ command = ["xcodebuild", "test-without-building", "-xctestrun", config,
 def simctl(action, *args):
     return subprocess.check_output(["xcrun", "simctl", action, device, bundle, *args],
                                    text=True, timeout=20).strip()
+def lifecycle_marker():
+    # Xcode can move the app's data container when it reinstalls the host.
+    # Always resolve the current installation by simulator and scoped bundle.
+    container = Path(simctl("get_app_container", "data"))
+    marker = container / "Library/Application Support/editor-backgrounded"
+    if not container.is_absolute() or marker.resolve() != marker:
+        raise ValueError("Unexpected lifecycle marker path")
+    return marker
 marker = None
 if scenario in ("testInstalledOfflineWrite", "testInstalledCapturedWrite"):
-    marker = Path(simctl("get_app_container", "data")) / "Library/Application Support/editor-backgrounded"
+    marker = lifecycle_marker()
     if marker.exists() or marker.is_symlink():
         raise ValueError("Stale lifecycle marker")
 deadline = time.monotonic() + 180
 with subprocess.Popen(command) as test:
     try:
         while marker and test.poll() is None and time.monotonic() < deadline:
+            try:
+                marker = lifecycle_marker()
+            except subprocess.CalledProcessError:
+                # During a reinstall there may be no current registration.
+                if test.poll() is not None:
+                    break
+                continue
             if marker.is_file() and not marker.is_symlink():
                 pid = marker.read_text()
                 if pid:
@@ -223,7 +238,7 @@ with subprocess.Popen(command) as test:
                     print("Reactivated background editor process", pid, flush=True)
                     break
             try:
-                test.wait(timeout=0.1)
+                test.wait(timeout=0.5)
             except subprocess.TimeoutExpired:
                 pass
         sys.exit(test.wait(timeout=max(0, deadline - time.monotonic())))

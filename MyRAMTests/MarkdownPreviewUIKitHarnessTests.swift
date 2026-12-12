@@ -722,6 +722,7 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         try await waitUntil { !editor.isFirstResponder && picker.selectedSegmentIndex == 1 }
         XCTAssertEqual(picker.selectedSegmentIndex, 1)
         XCTAssertFalse(editor.isFirstResponder)
+        _ = try await requireElement("markdown-preview-body", in: surface)
         for (id, label) in [("0-0", "Name"), ("0-1", "Status"), ("1-0", "Alpha"), ("1-1", "Ready"), ("2-0", "Beta"), ("2-1", "Pending")] {
             let cell = try await requireElement("markdown-preview-table-cell-" + id, in: surface)
             XCTAssertEqual(cell.accessibilityLabel, label)
@@ -773,6 +774,7 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         XCTAssertEqual(UIApplication.shared.applicationState, .active)
         let editor = try await newEditor()
         let surface = try controllerSurface(containing: editor, window: XCTUnwrap(editor.window))
+        _ = try await requireElement("edit-note-title", in: surface)
         XCTAssertNil(ownedElement("note-attachments", in: surface))
         var previous = "Untitled"
         for title in ["Native title verification", "Native title renamed"] {
@@ -865,10 +867,11 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
     }
 
     func testInstalledKeyboardDismissal() async throws {
+        let window = try await awaitOwnedView(UIWindow.self) { $0.isKeyWindow }
+        let bounds = window.convert(window.bounds, to: window.screen.coordinateSpace)
         let shown = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil) { notice in
-            guard let end = notice.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue,
-                  let start = notice.userInfo?[UIResponder.keyboardFrameBeginUserInfoKey] as? NSValue else { return false }
-            return end.cgRectValue.height > 0 && end.cgRectValue.minY < start.cgRectValue.maxY
+            guard let end = notice.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue else { return false }
+            return !bounds.intersection(end.cgRectValue).isEmpty
         }
         let changed = NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidChangeFrameNotification, object: nil, queue: .main) { notice in
             if let value = notice.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue {
@@ -998,6 +1001,7 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         let picker = try await previewPicker(for: editor)
         picker.selectedSegmentIndex = 1
         picker.sendActions(for: .valueChanged)
+        _ = try await requireElement("markdown-preview-body", in: surface)
         for (kind, expected) in [("ordered", ordered), ("unordered", unordered)] {
             let id = "markdown-preview-" + kind + "-list-item"
             if !expected.isEmpty { _ = try await requireElement(id, in: surface) }
@@ -1034,7 +1038,9 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         let surface = try controllerSurface(containing: editor, window: XCTUnwrap(editor.window))
         let picker = try await previewPicker(for: editor)
         _ = try await awaitOwnedView(UIButton.self) { $0.accessibilityIdentifier == "topbar-search-note" && $0.isEnabled }
+        XCTAssertTrue(editor.becomeFirstResponder())
         editor.insertText("First note")
+        XCTAssertEqual(editor.text, "First note")
         picker.selectedSegmentIndex = 1
         picker.sendActions(for: .valueChanged)
         _ = try await requireElement("markdown-preview-body", in: surface)
@@ -1057,7 +1063,16 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
             picker.sendActions(for: .valueChanged)
         }
         try await waitUntil { picker.selectedSegmentIndex == 0 && editor.window != nil && editor.isEditable }
-        XCTAssertNil(ownedElement("markdown-preview-body", in: try XCTUnwrap(editor.window)))
+        let surface = try controllerSurface(containing: editor, window: XCTUnwrap(editor.window))
+        // Observe the entire cancellation interval, including a delayed Preview acknowledgement.
+        let deadline = ContinuousClock.now + .seconds(1)
+        repeat {
+            guard picker.selectedSegmentIndex == 0, editor.window != nil, editor.isEditable,
+                  ownedElement("markdown-preview-body", in: surface) == nil else {
+                return XCTFail("Cancelled Preview replaced the active editor")
+            }
+            await Task.yield()
+        } while ContinuousClock.now < deadline
     }
 
     private func controllerSurface(containing view: UIView, window: UIWindow) throws -> UIView {
