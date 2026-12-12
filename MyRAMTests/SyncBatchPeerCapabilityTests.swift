@@ -592,6 +592,31 @@ final class SyncBatchPeerCapabilityTests: XCTestCase {
         XCTAssertTrue(controller.unsentBatchQueueSnapshot().pendingBatches.isEmpty)
     }
 
+    // A note the peer could not admit never stalls later edits to admitted notes.
+    func testUncoveredNoteDoesNotWithholdLaterEditsToCoveredNotes() async throws {
+        let peer = MCPeerID(displayName: "Remote|gap-peer")
+        let transport = CapabilityRecordingTransport(connectedPeers: [peer])
+        let controller = try makeController(transport: transport)
+        let snapshotID = UUID()
+        let coveredNoteID = UUID()
+        let uncoveredNoteID = UUID()
+        controller.buildBootstrapSnapshot = {
+            let covered = try self.makeBootstrapSnapshot(id: snapshotID, noteID: coveredNoteID)
+            let uncovered = try self.makeBootstrapSnapshot(id: snapshotID, noteID: uncoveredNoteID)
+            return SyncPeerBootstrapSnapshot(id: snapshotID, folders: [], notes: covered.notes + uncovered.notes)
+        }
+        controller.recordBootstrapCapabilityForTesting("1", forPeerDeviceID: "gap-peer")
+        await controller.beginBootstrapForTesting(to: peer)
+        await controller.handleBootstrapAcknowledgementForTesting(
+            SyncPeerBootstrapAcknowledgement(snapshotID: snapshotID, coveredBatchIDs: [],
+                                             coveredNoteIDs: [coveredNoteID]),
+            from: peer)
+
+        let laterEdit = makeV1TitleBatch(idSuffix: 2190, noteID: coveredNoteID)
+        try await controller.acceptLocalBatch(laterEdit)
+        XCTAssertEqual(transport.sentBatchIDs, [laterEdit.id])
+    }
+
     func testOrdinaryBatchAcknowledgementWakesPendingLocalConvergence() async throws {
         let peer = MCPeerID(displayName: "Remote|ack-wake-peer")
         let transport = CapabilityRecordingTransport()
