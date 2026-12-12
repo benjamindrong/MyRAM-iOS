@@ -5048,13 +5048,13 @@ struct NativeEditorButton<Label: View>: UIViewRepresentable {
 private struct NativeFormattingPanel<Content: View>: UIViewRepresentable {
     @ViewBuilder let content: () -> Content
 
-    func makeUIView(context: Context) -> UIView & UIContentView {
+    func makeUIView(context: Context) -> UIView {
         let panel = UIHostingConfiguration { content() }.margins(.all, 0).makeContentView()
         panel.accessibilityIdentifier = "keyboard-control-overflow-panel"
         return panel
     }
 
-    func updateUIView(_ panel: UIView & UIContentView, context: Context) {
-        panel.configuration = UIHostingConfiguration { content() }.margins(.all, 0)
+    func updateUIView(_ panel: UIView, context: Context) {
+        (panel as? UIContentView)?.configuration = UIHostingConfiguration { content() }.margins(.all, 0)
     }
 }
