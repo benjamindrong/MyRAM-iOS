@@ -751,6 +751,7 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
             guard visited.insert(ObjectIdentifier(node)).inserted else { continue }
             if let view = node as? UIView {
                 guard !view.isHidden, view.alpha > 0, view.window === window else { continue }
+                if view.accessibilityIdentifier == id { return view }
                 pending.append(contentsOf: view.subviews)
             }
             if (node as? UIAccessibilityIdentification)?.accessibilityIdentifier == id { return node }
@@ -771,7 +772,15 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
             if let element = ownedElement(id, in: surface) { return element }
             try await Task.sleep(for: .milliseconds(100))
         }
-        return try XCTUnwrap(ownedElement(id, in: surface), "Missing visible app element " + id)
+        var pending = [surface]
+        var controls = [String]()
+        while let view = pending.popLast() {
+            if view is UIControl || view.accessibilityIdentifier != nil {
+                controls.append("\(type(of: view)) \(view.accessibilityIdentifier ?? "-") hidden=\(view.isHidden) alpha=\(view.alpha) attached=\(view.window != nil)")
+            }
+            pending.append(contentsOf: view.subviews)
+        }
+        return try XCTUnwrap(ownedElement(id, in: surface), "Missing visible app element " + id + " in " + controls.joined(separator: ", "))
     }
 
     private func awaitOwnedView<T: UIView>(_ type: T.Type, where matches: (T) -> Bool) async throws -> T {
