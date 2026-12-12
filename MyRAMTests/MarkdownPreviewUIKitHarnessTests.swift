@@ -638,7 +638,7 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         editor.insertText(source)
         XCTAssertEqual(editor.text, source)
         try await Task.sleep(for: .milliseconds(250))
-        let after = try renderedOwnedSurface(surface, window: window)
+        let after = try renderedOwnedSurface(try controllerSurface(containing: editor, window: window), window: window)
         XCTAssertNotEqual(before, after)
         for (name, png) in [("notes-list", before), ("native-note-editor", after)] {
             let attachment = XCTAttachment(data: png, uniformTypeIdentifier: "public.png")
@@ -670,11 +670,11 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         let create = try await awaitOwnedView(UIButton.self) {
             $0.window === window && $0.accessibilityIdentifier == "notes-topbar-new-note" && $0.isEnabled
         }
-        let surface = try XCTUnwrap(window.rootViewController?.view)
         create.sendActions(for: .primaryActionTriggered)
         let editor = try await awaitOwnedView(UITextView.self) {
             $0.window === window && $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable
         }
+        let surface = try controllerSurface(containing: editor, window: window)
         XCTAssertTrue(editor.text.isEmpty)
         XCTAssertTrue(editor.becomeFirstResponder())
         let overflowID = "keyboard-control-overflow-toggle"
@@ -694,11 +694,11 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         let create = try await awaitOwnedView(UIButton.self) {
             $0.window === window && $0.accessibilityIdentifier == "notes-topbar-new-note" && $0.isEnabled
         }
-        let surface = try XCTUnwrap(window.rootViewController?.view)
         create.sendActions(for: .primaryActionTriggered)
         let editor = try await awaitOwnedView(UITextView.self) {
             $0.window === window && $0.accessibilityIdentifier == "note-editor-native-input" && $0.isEditable
         }
+        let surface = try controllerSurface(containing: editor, window: window)
         XCTAssertTrue(editor.text.isEmpty)
         XCTAssertTrue(editor.becomeFirstResponder())
         let source = "| Name | Value |\n| :--- | :--- |\n| Synthetic | 42 |"
@@ -728,9 +728,20 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         XCTAssertEqual(reopened.text, source)
     }
 
+    private func controllerSurface(containing view: UIView, window: UIWindow) throws -> UIView {
+        var responder: UIResponder? = view
+        while let current = responder {
+            if let controller = current as? UIViewController,
+               let root = controller.viewIfLoaded, root.window === window,
+               view.isDescendant(of: root) { return root }
+            responder = current.next
+        }
+        throw NSError(domain: "Missing attached editor presentation", code: 3)
+    }
+
     private func ownedElement(_ id: String, in surface: UIView) -> NSObject? {
         guard let window = surface.window, !window.isHidden else { return nil }
-        var pending: [NSObject] = [window]
+        var pending: [NSObject] = [surface]
         var visited = Set<ObjectIdentifier>()
         while let node = pending.popLast() {
             guard visited.insert(ObjectIdentifier(node)).inserted else { continue }
