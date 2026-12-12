@@ -12,6 +12,10 @@ final class Note {
     var createdAt: Date
     var modifiedAt: Date
     var deletedAt: Date?
+    // Once body and pinned text have moved atomically, a body-only bootstrap
+    // must never again represent this note (including after delivery dequeue).
+    // Optional for stores written before atomic transfers existed.
+    var requiresAtomicPinnedTextBootstrap: Bool?
     var folder: Folder?
     @Relationship(deleteRule: .cascade, inverse: \NotePhotoAttachment.note)
     var photoAttachments: [NotePhotoAttachment] = []
@@ -33,12 +37,17 @@ final class Note {
 @Model
 final class PinnedThought {
     @Attribute(.unique) var id: UUID = UUID()
-    var text: String
+    /// Change only through `setText(_:formatting:)`, so formatting can never
+    /// outlive the text it was authored for.
+    private(set) var text: String
     var order: Int
     var isCollapsed: Bool
     var createdAt: Date
     var modifiedAt: Date
     var note: Note?
+    /// Encoded `PinnedTextFormatting`, bound to `text`. Read it through
+    /// `formatting`, which ignores formatting authored for any other text.
+    var formattingData: Data?
 
     init(text: String, order: Int, note: Note? = nil) {
         self.text = text
@@ -47,6 +56,14 @@ final class PinnedThought {
         self.createdAt = .now
         self.modifiedAt = .now
         self.note = note
+    }
+
+    /// Replace the text together with the formatting that belongs to it.
+    /// Passing the current `formatting` keeps it only if the characters are
+    /// unchanged, since it is bound to its exact text.
+    func setText(_ newText: String, formatting newFormatting: PinnedTextFormatting?) {
+        if !text.utf16.elementsEqual(newText.utf16) { text = newText }
+        adoptFormatting(newFormatting)
     }
 }
 

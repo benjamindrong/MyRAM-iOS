@@ -8,6 +8,8 @@ Build MyRAM as a user-controlled external-memory notes app. The product should s
 
 Desktop Mac support targets the native macOS `MyRAMMac` target. New desktop editor work should stay on the native macOS/AppKit path and keep platform-specific behavior behind explicit platform boundaries.
 
+Do not exclude Intel architecture support from the desktop build unless a ticket explicitly narrows support. A 2019 Intel Mac should remain supported when it runs the required macOS version for the APIs used by the app.
+
 The main `MyRAM` app target continues to support iPhone and iPadOS. Do not remove iPad support or change iPhone/iPad behavior when working on desktop-only tickets.
 
 Mac Catalyst is not the desktop strategy and is not part of standard PR verification. Existing Catalyst-specific source branches may remain as legacy/transitional compatibility, but they should not be treated as an active product path unless a ticket explicitly asks for Catalyst-specific work.

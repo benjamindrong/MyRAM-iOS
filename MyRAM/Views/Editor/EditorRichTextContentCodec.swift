@@ -21,11 +21,7 @@ enum RichTextContentCodec {
     }
 
     static func encode(_ attributedText: NSAttributedString) -> Data? {
-        guard attributedText.length > 0 else { return nil }
-        return try? attributedText.data(
-            from: NSRange(location: 0, length: attributedText.length),
-            documentAttributes: [.documentType: NSAttributedString.DocumentType.rtf]
-        )
+        RTFCoding.encode(attributedText)
     }
 
     static func normalizedForDisplay(
@@ -54,8 +50,8 @@ enum RichTextContentCodec {
                 options: [.documentType: NSAttributedString.DocumentType.rtf],
                 documentAttributes: nil
               ),
-              attributedText.string == plainText else { return nil }
-        let mutable = NSMutableAttributedString(attributedString: attributedText)
+              let compatibleText = attributedText.compatibleConflictText(matching: plainText) else { return nil }
+        let mutable = NSMutableAttributedString(attributedString: compatibleText)
         let fullRange = NSRange(location: 0, length: mutable.length)
         stripLegacyDefaultTextColors(from: mutable, range: fullRange)
         return encode(mutable)
@@ -81,6 +77,43 @@ enum RichTextContentCodec {
                   color.looksLikeLegacyDefaultTextColor else { return }
             attributedText.removeAttribute(key, range: range)
         }
+    }
+}
+
+private extension NSAttributedString {
+    func compatibleConflictText(matching plainText: String) -> NSAttributedString? {
+        guard string != plainText else { return self }
+        let nsString = string as NSString
+        let nsPlainLength = (plainText as NSString).length
+        guard nsString.length > nsPlainLength else { return nil }
+        guard nsString.substring(to: nsPlainLength) == plainText else { return nil }
+
+        let extraTrailingText = nsString.substring(from: nsPlainLength)
+        guard extraTrailingText.isDocumentBoundaryWhitespace else { return nil }
+
+        // Only document-boundary serialization whitespace is safe to trim; any
+        // interior difference must fail instead of remapping formatting.
+        let mutable = NSMutableAttributedString(attributedString: self)
+        let extraTrailingRange = NSRange(
+            location: nsPlainLength,
+            length: nsString.length - nsPlainLength
+        )
+        mutable.deleteCharacters(in: extraTrailingRange)
+
+        let matchesResolvedPlainText = mutable.string == plainText
+        assert(
+            matchesResolvedPlainText,
+            "compatibleConflictText range arithmetic produced wrong result"
+        )
+        guard matchesResolvedPlainText else { return nil }
+        return mutable
+    }
+}
+
+private extension String {
+    var isDocumentBoundaryWhitespace: Bool {
+        self == "\n"
+            || (!isEmpty && unicodeScalars.allSatisfy { CharacterSet.whitespaces.contains($0) })
     }
 }
 
@@ -125,9 +158,6 @@ private extension UIColor {
     }
 }
 
-extension NSAttributedString.Key {
-    static let autoTextColorDisplay = NSAttributedString.Key("com.myram.autoTextColorDisplay")
-}
 
 private struct EditorRGBAComponents {
     let red: CGFloat

@@ -6,6 +6,21 @@ import UniformTypeIdentifiers
 import VisionKit
 import os
 
+@MainActor
+enum NativeUndoCompletionResume {
+    static func perform(
+        clearUnsafeState: () -> Void,
+        resumePendingPresentation: () -> Void
+    ) {
+        clearUnsafeState()
+        resumePendingPresentation()
+    }
+}
+
+private enum NoteEditorAsyncCommitError: Error {
+    case persistenceFailed
+}
+
 struct NoteEditorView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.dismiss) private var dismiss
@@ -15,12 +30,14 @@ struct NoteEditorView: View {
     let onNewNote: (Note) -> Void
     var showsTopBar = true
     var toolbarBridge: NoteEditorToolbarBridge?
+    var fileOperationBridge: NoteEditorFileOperationBridge?
     var syncController: MyRAMSyncController? = nil
     var syncConflicts: [SyncConflictVersion] = []
     var currentNoteSearchText: Binding<String>? = nil
     var currentNoteSearchFocusToken = 0
     var onOpenSyncConflicts: (() -> Void)?
     @StateObject private var formattingController = TextFormattingController()
+    @StateObject private var editorSyncBridge = UIKitEditorSyncBridge()
     
     @State private var title: String = ""
     @State private var content: String = ""
@@ -28,8 +45,7 @@ struct NoteEditorView: View {
     @State private var selectAllToggleToken = 0
     @State private var pinSelectionToggleToken = 0
     @State private var lookupSelectionToggleToken = 0
-    @State private var appendUnpinnedThoughtToggleToken = 0
-    @State private var pendingUnpinnedThoughtText = ""
+    @State private var activePinnedTextTransferID: UUID?
     @State private var restoreContentToggleToken = 0
     @State private var captureSelectionToggleToken = 0
     @State private var boldToggleToken = 0
@@ -56,7 +72,6 @@ struct NoteEditorView: View {
     @State private var redoHistory: [NoteSnapshot] = []
     @State private var lastSnapshot = NoteSnapshot()
     @State private var isApplyingUndo = false
-    @State private var isApplyingRemoteSyncUpdate = false
     @State private var selectedPickerItems: [PhotosPickerItem] = []
     @State private var showingPhotoPicker = false
     @State private var showingFileImporter = false
@@ -65,14 +80,16 @@ struct NoteEditorView: View {
     @State private var lookupRequest: LookupRequest?
     @State private var sharePayload: NoteSharePayload?
     @State private var exportErrorMessage: String?
+    @State private var markdownExportErrorMessage: String?
+    @State private var markdownExportDocument: MarkdownExportDocument?
+    @State private var markdownExportFilename = "Untitled.md"
+    @State private var showingMarkdownExporter = false
     @State private var showingNearbySync = false
     @State private var selectedSyncConflict: SyncConflictVersion?
     @State private var isLocalCurrentNoteSearchPresented = false
     @State private var localCurrentNoteSearchText = ""
-    @State private var debouncedCurrentNoteSearchText = ""
-    @State private var currentNoteSearchMatches: [NoteSearchMatch] = []
+    @State private var searchSession = EditorSearchSession()
     @State private var currentNoteSearchDebounceTask: Task<Void, Never>?
-    @State private var selectedCurrentNoteMatchID: String?
     @State private var currentNoteSearchFocusRequest = 0
     @State private var showingCreateFolderPrompt = false
     @State private var newFolderName = ""
@@ -90,12 +107,28 @@ struct NoteEditorView: View {
     @State private var pendingNoteCommitTask: Task<Void, Never>?
     @State private var hasPendingNoteCommit = false
     @State private var editorBufferOwner: EditorBufferOwner = .idle
-    @State private var deferRemoteRefreshUntilCommit = false
+    @State private var pendingRemoteTitlePublication: PendingRemoteTitlePublication?
     @State private var pendingRichTextContentEncoder: DeferredRichTextContentEncoder?
+    @State private var structuralFormattingProjection: NoteStructuralFormattingProjection?
     @FocusState private var isCurrentNoteSearchFocused: Bool
     @FocusState private var focusedPinnedThoughtID: UUID?
     @AppStorage("editorChromeStyle") private var editorChromeStyleRaw = EditorChromeStyle.standard.rawValue
     @AppStorage("pinnedHighlightColor") private var pinnedHighlightColorRaw = PinnedHighlightColor.yellow.rawValue
+
+    // MYR-195 Slice 2: Markdown Preview mode state.
+    // Not persisted, not Codable, not added to Note.
+    @State private var markdownEditorMode: MarkdownEditorMode = .edit
+    @State private var requestedMarkdownEditorMode: MarkdownEditorMode = .edit
+    @State private var pendingPreviewFocusRequest: MarkdownPreviewFocusRequest?
+
+    private var interactionState: MarkdownPreviewInteractionState {
+        MarkdownPreviewInteractionPolicy.state(
+            requestedMode: requestedMarkdownEditorMode,
+            committedMode: markdownEditorMode,
+            hasPendingFocusRequest: pendingPreviewFocusRequest != nil
+        )
+    }
+    @State private var resignEditorFocusToggleToken = 0
     
     var body: some View {
         NavigationStack {
@@ -164,6 +197,18 @@ struct NoteEditorView: View {
                 guard case let .success(urls) = result else { return }
                 importImageFiles(from: urls)
             }
+            .fileExporter(
+                isPresented: $showingMarkdownExporter,
+                document: markdownExportDocument,
+                contentType: MarkdownFileClassifier.markdownContentType,
+                defaultFilename: markdownExportFilename
+            ) { result in
+                if case .failure(let error) = result,
+                   (error as? CocoaError)?.code != .userCancelled {
+                    markdownExportErrorMessage = "The Markdown file could not be written."
+                }
+                markdownExportDocument = nil
+            }
             .sheet(item: $lookupRequest) { request in
                 ReferenceLookupView(term: request.term)
             }
@@ -176,12 +221,28 @@ struct NoteEditorView: View {
             .sheet(item: $selectedSyncConflict) { conflict in
                 syncConflictSheet(for: conflict)
             }
+            .alert("Unable to Export Markdown", isPresented: Binding(
+                get: { markdownExportErrorMessage != nil },
+                set: { if !$0 { markdownExportErrorMessage = nil } }
+            )) {
+                Button("OK", role: .cancel) {}
+            } message: {
+                Text(markdownExportErrorMessage ?? "An unknown Markdown export error occurred.")
+            }
     }
 
     private var editorLifecycleContent: some View {
         editorChromeContent
-            .onAppear(perform: initializeEditor)
-            .onChange(of: title) { handleEditorChange() }
+            .onAppear {
+                vm.registerActiveEditor(noteID: note.id)
+                initializeEditor()
+                fileOperationBridge?.register(noteID: note.id) {
+                    await flushPendingNoteEditForFileOperation()
+                }
+            }
+            .onChange(of: title) { _, newTitle in
+                handleObservedTitleChange(newTitle)
+            }
             .onChange(of: currentNoteSearchQuery) {
                 scheduleCurrentNoteSearchUpdate()
             }
@@ -194,23 +255,37 @@ struct NoteEditorView: View {
             .onChange(of: currentNoteSearchFocusToken) {
                 presentCurrentNoteSearch(focusesField: false)
             }
-            .onChange(of: currentNoteSearchMatches) {
-                reconcileSelectedCurrentNoteMatch()
-            }
-            .onChange(of: selectedCurrentNoteMatchID) {
+            .onChange(of: searchSession) { oldSession, newSession in
+                guard oldSession.selectedMatchID != newSession.selectedMatchID else { return }
                 handleSelectedCurrentNoteMatchChanged()
             }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase != .active {
                     commitActivePinnedThoughtEdit()
-                    commitPendingNoteEdit()
+                    _ = transferPendingNoteEditToLifecycleOwner()
                     dismissCurrentNoteSearchKeyboard()
+                } else {
+                    vm.retryAllEditorLifecyclePersistence()
                 }
             }
             .onDisappear {
+                activePinnedTextTransferID = nil
+                pendingPreviewFocusRequest = nil
+                requestedMarkdownEditorMode = .edit
+                markdownEditorMode = .edit
                 clearCurrentNoteSearch()
                 commitActivePinnedThoughtEdit()
-                commitPendingNoteEdit()
+                let lifecycleOwnershipAccepted = transferPendingNoteEditToLifecycleOwner()
+                if lifecycleOwnershipAccepted {
+                    fileOperationBridge?.unregister(noteID: note.id)
+                    vm.unregisterActiveEditor(noteID: note.id)
+                }
+            }
+            .onChange(of: note.id) { _, newID in
+                activePinnedTextTransferID = nil
+                pendingPreviewFocusRequest = nil
+                requestedMarkdownEditorMode = .edit
+                markdownEditorMode = .edit
             }
             .onChange(of: focusedPinnedThoughtID) { oldValue, newValue in
                 guard oldValue != newValue else { return }
@@ -218,8 +293,8 @@ struct NoteEditorView: View {
                     commitPinnedThoughtEdit(withID: oldValue)
                 }
             }
-            .onChange(of: vm.activeNoteSyncRevision) {
-                reloadNoteFromSync()
+            .onChange(of: vm.activeEditorSyncUpdate) { _, update in
+                handleActiveEditorSyncUpdate(update)
             }
             .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
                 isKeyboardVisible = true
@@ -250,7 +325,7 @@ struct NoteEditorView: View {
     @ViewBuilder
     private var syncStatusOverlay: some View {
         if let syncController {
-            SyncStatusIndicator(syncController: syncController) {
+            SyncStatusIndicator(syncController: syncController, accessibilityID: "editor-sync-status-indicator") {
                 openNearbySync(onFallback: onOpenSyncConflicts)
             }
             .padding(.top, showsTopBar ? 58 : 14)
@@ -259,9 +334,15 @@ struct NoteEditorView: View {
     }
 
     private func initializeEditor() {
+        pendingPreviewFocusRequest = nil
+        requestedMarkdownEditorMode = .edit
+        markdownEditorMode = .edit
+
         title = note.title
         content = note.content
-        richTextContentData = note.richTextContentData
+        structuralFormattingProjection =
+            vm.editorStructuralFormattingProjection(for: note)
+        richTextContentData = vm.editorRichTextContentData(for: note)
         lastSnapshot = currentNoteSnapshot()
         vm.recordNoteOpened(note)
         arePinnedThoughtsExpanded = vm.isPinnedThoughtsSectionExpanded(for: note)
@@ -274,7 +355,15 @@ struct NoteEditorView: View {
             if let syncController {
                 NearbySyncView(
                     syncController: syncController,
-                    style: editorChromeStyle
+                    notesViewModel: vm,
+                    style: editorChromeStyle,
+                    resetAvailability: .available,
+                    prepareEditorState: {
+                        commitActivePinnedThoughtEdit()
+                        guard await commitPendingNoteEdit() else {
+                            throw NoteEditorAsyncCommitError.persistenceFailed
+                        }
+                    }
                 )
                 .navigationTitle("Nearby Sync")
                 .navigationBarTitleDisplayMode(.inline)
@@ -283,6 +372,7 @@ struct NoteEditorView: View {
                         Button("Done") {
                             showingNearbySync = false
                         }
+                        .accessibilityIdentifier("editor-sync-done")
                     }
                 }
             }
@@ -293,6 +383,7 @@ struct NoteEditorView: View {
         SyncConflictDetailView(
             conflict: conflict,
             localText: vm.localText(forSyncConflict: conflict),
+            isResolving: vm.isResolvingSyncConflict,
             onClose: {
                 selectedSyncConflict = nil
             },
@@ -300,19 +391,30 @@ struct NoteEditorView: View {
                 copySyncConflict(conflict)
             },
             onRestore: {
-                selectedSyncConflict = nil
-                vm.restoreSyncConflict(conflict)
+                vm.restoreSyncConflict(conflict) { succeeded in
+                    if succeeded { selectedSyncConflict = nil }
+                }
             },
             onReview: {
-                selectedSyncConflict = nil
-                vm.markSyncConflictReviewed(conflict)
+                vm.markSyncConflictReviewed(conflict) { succeeded in
+                    if succeeded { selectedSyncConflict = nil }
+                }
             },
             onSaveMerged: { mergedText in
-                selectedSyncConflict = nil
-                vm.saveMergedSyncConflict(conflict, mergedText: mergedText)
+                vm.saveMergedSyncConflict(conflict, mergedText: mergedText) { succeeded in
+                    if succeeded { selectedSyncConflict = nil }
+                }
             }
         )
         .syncConflictPresentationSizing()
+        .alert("Unable to Resolve Version", isPresented: Binding(
+            get: { vm.syncConflictResolutionFailureCode != nil },
+            set: { if !$0 { vm.clearSyncConflictResolutionFailure() } }
+        )) {
+            Button("OK", role: .cancel) { vm.clearSyncConflictResolutionFailure() }
+        } message: {
+            Text("The conflict remains preserved. Recovery could not complete: \(vm.syncConflictResolutionFailureCode ?? "resolutionFailed").")
+        }
     }
 
     private var editorContent: some View {
@@ -358,7 +460,18 @@ struct NoteEditorView: View {
 
             syncConflictNotice
             pinnedThoughtsSection
-            editorTextView
+
+            // MYR-195 Slice 2: mode picker above the body surface.
+            Picker("Editor Mode", selection: modeSelection) {
+                Text("Edit").tag(MarkdownEditorMode.edit)
+                    .accessibilityIdentifier("markdown-edit-mode")
+                Text("Preview").tag(MarkdownEditorMode.preview)
+                    .accessibilityIdentifier("markdown-preview-mode")
+            }
+            .pickerStyle(.segmented)
+            .accessibilityIdentifier("markdown-mode-picker")
+
+            editorBodySurface
         }
         .padding(.top, editorChromeStyle.isChromeAccent ? 6 : 0)
         .padding(.horizontal, editorChromeStyle.isChromeAccent ? 6 : 0)
@@ -366,17 +479,73 @@ struct NoteEditorView: View {
         .modifier(ChromeEditorTrim(style: editorChromeStyle))
     }
 
+    /// ZStack body: keeps the native UITextView alive across mode switches so its undo manager
+    /// and selection are preserved. The hidden editor is invisible and non-interactive but stays
+    /// in the hierarchy, allowing updateUIView to keep its state current (§9.5).
+    private var editorBodySurface: some View {
+        ZStack {
+            editorTextView
+                .accessibilityIdentifier("note-editor-body")
+                .opacity(markdownEditorMode == .edit ? 1 : 0)
+                .allowsHitTesting(markdownEditorMode == .edit)
+                .accessibilityHidden(markdownEditorMode != .edit)
+
+            if markdownEditorMode == .preview {
+                MarkdownPreviewView(source: content)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Mode transition helpers
+
+    private func enterMarkdownPreview() {
+        isCurrentNoteSearchFocused = false
+        let request = MarkdownPreviewFocusRequest(id: UUID())
+        pendingPreviewFocusRequest = request
+        requestedMarkdownEditorMode = .preview
+        resignEditorFocusToggleToken &+= 1
+    }
+
+    private func enterMarkdownEdit() {
+        pendingPreviewFocusRequest = nil
+        requestedMarkdownEditorMode = .edit
+        markdownEditorMode = .edit
+    }
+
+    private func handlePreviewFocusResignationAcknowledged(requestID: UUID) {
+        guard pendingPreviewFocusRequest?.id == requestID, requestedMarkdownEditorMode == .preview else { return }
+        markdownEditorMode = .preview
+        pendingPreviewFocusRequest = nil
+    }
+
+    private var modeSelection: Binding<MarkdownEditorMode> {
+        Binding(
+            get: { requestedMarkdownEditorMode },
+            set: { requested in
+                if requested == .preview {
+                    enterMarkdownPreview()
+                } else {
+                    enterMarkdownEdit()
+                }
+            }
+        )
+    }
+
     private var editorTextView: some View {
         SelectableTextView(
             text: $content,
             richTextContentData: $richTextContentData,
+            structuralFormattingProjection: $structuralFormattingProjection,
+            syncBridge: editorSyncBridge,
+            markdownEditorMode: markdownEditorMode,
+            pendingPreviewFocusRequest: pendingPreviewFocusRequest,
+            onFocusResignationAcknowledged: handlePreviewFocusResignationAcknowledged,
             keyboardFocusToggleToken: keyboardFocusToggleToken,
             captureSelectionToggleToken: captureSelectionToggleToken,
             selectAllToggleToken: selectAllToggleToken,
             pinSelectionToggleToken: pinSelectionToggleToken,
             lookupSelectionToggleToken: lookupSelectionToggleToken,
-            appendUnpinnedThoughtToggleToken: appendUnpinnedThoughtToggleToken,
-            pendingUnpinnedThoughtText: pendingUnpinnedThoughtText,
             restoreContentToggleToken: restoreContentToggleToken,
             boldToggleToken: boldToggleToken,
             italicToggleToken: italicToggleToken,
@@ -395,6 +564,8 @@ struct NoteEditorView: View {
             textColor: editorChromeStyle.editorTextUIColor,
             tintColor: editorChromeStyle.editorTintUIColor,
             onContentChanged: handleContentChanged,
+            onRemoteAttributedTextPublished: publishRemoteAttributedText,
+            onMarkedTextEnded: vm.resumePendingConvergencePresentationIfNeeded,
             onUndoManagerChanged: updateActiveUndoManager,
             onFormattingStateChanged: handleFormattingStateChanged,
             onEditingFocusChanged: handleEditorFocusChanged,
@@ -440,7 +611,7 @@ struct NoteEditorView: View {
                     .frame(width: 28, height: 28)
             }
             .buttonStyle(.plain)
-            .disabled(currentNoteSearchMatches.isEmpty)
+            .disabled(searchSession.matches.isEmpty)
             .accessibilityLabel("Previous match")
             .accessibilityIdentifier("current-note-search-previous")
 
@@ -452,7 +623,7 @@ struct NoteEditorView: View {
                     .frame(width: 28, height: 28)
             }
             .buttonStyle(.plain)
-            .disabled(currentNoteSearchMatches.isEmpty)
+            .disabled(searchSession.matches.isEmpty)
             .accessibilityLabel("Next match")
             .accessibilityIdentifier("current-note-search-next")
 
@@ -477,6 +648,7 @@ struct NoteEditorView: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .onChange(of: currentNoteSearchFocusRequest) {
+            guard interactionState == .editInteractive else { return }
             guard !usesExternalCurrentNoteSearch else { return }
             isCurrentNoteSearchFocused = true
         }
@@ -495,9 +667,13 @@ struct NoteEditorView: View {
     }
 
     private var isCurrentNoteSearchPresented: Bool {
-        usesExternalCurrentNoteSearch
+        let isPresentedInState = usesExternalCurrentNoteSearch
             ? !currentNoteSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             : isLocalCurrentNoteSearchPresented
+        return MarkdownPreviewSearchInteractionPolicy.isSearchPresented(
+            state: interactionState,
+            isSearchActiveInState: isPresentedInState
+        )
     }
 
     private var currentNoteSearchQuery: String {
@@ -505,22 +681,19 @@ struct NoteEditorView: View {
     }
 
     private var selectedCurrentNoteMatch: NoteSearchMatch? {
-        EditorSearchMatchResolver.resolvedSelectedMatch(
-            in: currentNoteSearchMatches,
-            selectedMatchID: selectedCurrentNoteMatchID
-        )
+        guard interactionState == .editInteractive else { return nil }
+        return searchSession.selectedMatch
     }
 
     private var selectedBodySearchRange: NSRange? {
-        EditorSearchMatchResolver.bodyRange(
-            for: selectedCurrentNoteMatch,
-            textLength: content.utf16.count
+        MarkdownPreviewSearchInteractionPolicy.bodyHighlightRange(
+            state: interactionState,
+            highlightRange: searchSession.selectedBodyHighlightRange(textLength: content.utf16.count)
         )
     }
 
     private var selectedPinnedTextSearchID: UUID? {
-        guard case let .pinnedText(id) = selectedCurrentNoteMatch?.region else { return nil }
-        return id
+        searchSession.selectedPinnedTextID
     }
 
     private var sortedPinnedTextSearchSignature: [String] {
@@ -528,13 +701,7 @@ struct NoteEditorView: View {
     }
 
     private var currentNoteSearchSummary: String {
-        let trimmed = debouncedCurrentNoteSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return "0" }
-        guard let selectedCurrentNoteMatchID,
-              let index = currentNoteSearchMatches.firstIndex(where: { $0.id == selectedCurrentNoteMatchID }) else {
-            return currentNoteSearchMatches.isEmpty ? "0" : "\(currentNoteSearchMatches.count)"
-        }
-        return "\(index + 1) of \(currentNoteSearchMatches.count)"
+        searchSession.summaryText
     }
 
     @ViewBuilder
@@ -544,7 +711,7 @@ struct NoteEditorView: View {
                 conflictCount: syncConflicts.count,
                 onOpen: {
                     if let firstConflict = syncConflicts.first {
-                        selectedSyncConflict = firstConflict
+                        selectedSyncConflict = vm.syncConflictForCurrentReview(firstConflict)
                     } else {
                         onOpenSyncConflicts()
                     }
@@ -554,24 +721,31 @@ struct NoteEditorView: View {
     }
 
     private var editorControlStrip: some View {
-        VStack(spacing: 8) {
-            if showingFormattingControls {
-                overflowFormattingControls
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
-
-            if let keyboardToast {
-                Text(keyboardToast.message)
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 6)
-                    .background(.ultraThinMaterial, in: Capsule())
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-            }
-
-            collapsedEditorControls
+        // MYR-195 Slice 2: hide body-editing controls while Preview is active.
+        // showingFormattingControls is not mutated; state is preserved for Edit return.
+        if markdownEditorMode == .preview {
+            return AnyView(EmptyView())
         }
-        .frame(maxWidth: .infinity, alignment: .trailing)
+        return AnyView(
+            VStack(spacing: 8) {
+                if showingFormattingControls {
+                    overflowFormattingControls
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
+
+                if let keyboardToast {
+                    Text(keyboardToast.message)
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(.ultraThinMaterial, in: Capsule())
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+
+                collapsedEditorControls
+            }
+            .frame(maxWidth: .infinity, alignment: .trailing)
+        )
     }
 
     private var sortedAttachments: [NotePhotoAttachment] {
@@ -649,6 +823,7 @@ struct NoteEditorView: View {
                     .buttonStyle(.plain)
                     .foregroundStyle(.primary)
                     .modifier(ChromeControlPlate(style: editorChromeStyle, cornerRadius: 8))
+                    .accessibilityValue(arePinnedThoughtsExpanded ? "expanded" : "collapsed")
                     .accessibilityIdentifier("pinned-thoughts-toggle")
 
                     Spacer()
@@ -711,6 +886,9 @@ struct NoteEditorView: View {
             }
             .padding(10)
             .modifier(ChromePinnedPanel(style: editorChromeStyle))
+            // Contain, rather than relabel, the controls and rows inside the
+            // section so each keeps its own identifier.
+            .accessibilityElement(children: .contain)
             .accessibilityIdentifier("pinned-thoughts-section")
             .onPreferenceChange(ReorderItemFramePreferenceKey.self) { frames in
                 reorderItemFrames = frames
@@ -762,6 +940,7 @@ struct NoteEditorView: View {
                     .lineLimit(3)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 4)
+                    .accessibilityIdentifier("pinned-thought-row")
 
                 Image(systemName: "pencil")
                     .font(.caption2.weight(.semibold))
@@ -787,6 +966,7 @@ struct NoteEditorView: View {
             Button("Unpin") {
                 unpinThoughtToBody(thought)
             }
+            .disabled(!SyncPinnedTextTransferTransportCapability.isEnabled || activePinnedTextTransferID != nil || hasActivePinnedThoughtEdit)
 
             Button("Delete", role: .destructive) {
                 deletePinnedParagraph(thought)
@@ -871,6 +1051,7 @@ struct NoteEditorView: View {
             if focusedPinnedThoughtID == thoughtID {
                 focusedPinnedThoughtID = nil
             }
+            vm.resumePendingConvergencePresentationIfNeeded()
             return
         }
 
@@ -880,20 +1061,81 @@ struct NoteEditorView: View {
         if focusedPinnedThoughtID == thoughtID {
             focusedPinnedThoughtID = nil
         }
-        applyDeferredRemoteRefreshIfNeeded()
+        vm.resumePendingConvergencePresentationIfNeeded()
     }
 
-    private func pinSelectedText(_ selectedText: String) -> Bool {
-        let trimmed = selectedText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            showKeyboardToast(KeyboardToast(message: "Select text to pin"))
-            return false
+    private func pinSelectedText(_ view: UITextView, _ selection: NSRange, _ body: NSAttributedString) {
+        // This callback can originate inside updateUIView. The immutable
+        // selection is captured before scheduling; no view state or text is
+        // changed until the checked transaction commits.
+        Task { @MainActor in
+            guard let candidate = ChecklistItemEditor.pinCandidate(in: body.string as NSString, selection: selection) else {
+                showKeyboardToast(KeyboardToast(message: "Select text to pin"))
+                return
+            }
+            await performPinnedTextTransfer(view: view, body: body,
+                request: .pinSelection(range: candidate.sourceRange, expectedText: candidate.text),
+                selection: selection, caret: candidate.sourceRange.location)
         }
-        arePinnedThoughtsExpanded = true
-        vm.setPinnedThoughtsSectionExpanded(true, for: note)
-        guard let pinnedThought = vm.addPinnedThought(to: note, text: trimmed) else { return false }
-        beginPinnedThoughtEditing(pinnedThought)
-        return true
+    }
+
+    private func performPinnedTextTransfer(view: UITextView, body: NSAttributedString,
+                                           request: MacLegacyOutboundOwner.TransferRequest,
+                                           selection: NSRange?, caret: Int?) async {
+        guard SyncPinnedTextTransferTransportCapability.isEnabled,
+              activePinnedTextTransferID == nil, !hasActivePinnedThoughtEdit,
+              !interactionState.isPreviewOrPending else { return }
+        let requestID = UUID()
+        activePinnedTextTransferID = requestID
+        defer { if activePinnedTextTransferID == requestID { activePinnedTextTransferID = nil } }
+        let capturedTitle = title
+        let capturedProjection = structuralFormattingProjection
+        func stillOwnsEditor() -> Bool {
+            activePinnedTextTransferID == requestID && scenePhase == .active &&
+                vm.currentNote?.id == note.id && !interactionState.isPreviewOrPending &&
+                !hasActivePinnedThoughtEdit && !isApplyingUndo && !editorSyncBridge.hasMarkedText &&
+                editorSyncBridge.textView === view && title == capturedTitle &&
+                structuralFormattingProjection == capturedProjection &&
+                NoteSequenceStateExactText.matches(content, body.string) &&
+                view.attributedText.isEqual(to: body) &&
+                (selection == nil || view.selectedRange == selection)
+        }
+        do {
+            guard stillOwnsEditor(), await commitPendingNoteEdit(), stillOwnsEditor(),
+                  !hasPendingNoteCommit, editorBufferOwner == .idle else {
+                throw NoteEditorAsyncCommitError.persistenceFailed
+            }
+            _ = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: body.string,
+                request: request, validateEditor: {
+                    stillOwnsEditor() && !hasPendingNoteCommit && editorBufferOwner == .idle
+                }, didCommit: { committed in
+                    editorBufferOwner = .applyingRemoteSync
+                    cancelPendingNoteCommit()
+                    content = committed.content
+                    pendingRichTextContentEncoder = nil
+                    structuralFormattingProjection = vm.editorStructuralFormattingProjection(for: committed)
+                    richTextContentData = committed.richTextContentData
+                    let baseFont = view.font ?? EditorTypography.defaultTextFont
+                    let rendered = structuralFormattingProjection.map {
+                        EditorStructuralFormattingAdapter.render(projection: $0, baseBodyFont: baseFont,
+                            traitCollection: view.traitCollection)
+                    } ?? RichTextContentCodec.decode(richTextData: richTextContentData,
+                        plainText: content, baseFont: baseFont)
+                    let display = RichTextContentCodec.normalizedForDisplay(rendered,
+                        traitCollection: view.traitCollection, defaultTextColor: editorChromeStyle.editorTextUIColor)
+                    editorSyncBridge.publishCommittedTransfer(display, caret: caret ?? display.length)
+                    restoreContentToggleToken += 1
+                    clearTransferUndoHistory()
+                    lastSnapshot = currentNoteSnapshot()
+                    if case .pinSelection = request {
+                        arePinnedThoughtsExpanded = true
+                        vm.setPinnedThoughtsSectionExpanded(true, for: committed)
+                    }
+                    editorBufferOwner = .idle
+                })
+        } catch {
+            showKeyboardToast(KeyboardToast(message: "Pinned text could not be moved. Your text was kept."))
+        }
     }
 
     private func addPinnedThoughtFromSection() {
@@ -916,8 +1158,12 @@ struct NoteEditorView: View {
         toolbarBridge?.redo = { performRedo() }
         toolbarBridge?.newNote = {
             commitActivePinnedThoughtEdit()
-            commitPendingNoteEdit()
-            onNewNote(vm.createNewNote())
+            Task { @MainActor in
+                guard await commitPendingNoteEdit() else { return }
+                if let newNote = vm.createNewNote() {
+                    onNewNote(newNote)
+                }
+            }
         }
         toolbarBridge?.newFolder = {
             newFolderName = ""
@@ -925,8 +1171,13 @@ struct NoteEditorView: View {
         }
         toolbarBridge?.exportNote = {
             commitActivePinnedThoughtEdit()
-            commitPendingNoteEdit()
-            exportCurrentNote()
+            Task { @MainActor in
+                guard await commitPendingNoteEdit() else { return }
+                exportCurrentNote()
+            }
+        }
+        toolbarBridge?.exportMarkdown = {
+            prepareMarkdownExport()
         }
         toolbarBridge?.importFromPhotoLibrary = { showingPhotoPicker = true }
         toolbarBridge?.importImageFile = { showingFileImporter = true }
@@ -937,11 +1188,15 @@ struct NoteEditorView: View {
     }
 
     private func presentCurrentNoteSearch(focusesField: Bool = true) {
+        guard interactionState == .editInteractive else { return }
         isLocalCurrentNoteSearchPresented = true
         scheduleCurrentNoteSearchUpdate()
         selectFirstCurrentNoteMatchIfNeeded()
-        if focusesField && !usesExternalCurrentNoteSearch {
-            currentNoteSearchFocusRequest += 1
+        if focusesField {
+            isCurrentNoteSearchFocused = true
+            if !usesExternalCurrentNoteSearch {
+                currentNoteSearchFocusRequest += 1
+            }
         }
     }
 
@@ -954,9 +1209,7 @@ struct NoteEditorView: View {
         } else {
             localCurrentNoteSearchText = ""
         }
-        debouncedCurrentNoteSearchText = ""
-        currentNoteSearchMatches = []
-        selectedCurrentNoteMatchID = nil
+        searchSession = searchSession.cleared()
     }
 
     private func dismissCurrentNoteSearchKeyboard() {
@@ -980,51 +1233,42 @@ struct NoteEditorView: View {
         currentNoteSearchDebounceTask = Task {
             try? await Task.sleep(nanoseconds: 180_000_000)
             guard !Task.isCancelled else { return }
-            let matches = EditorSearchMatchResolver.matches(
-                in: bodyText,
-                pinnedTexts: pinnedTexts,
-                query: query
-            )
             await MainActor.run {
-                debouncedCurrentNoteSearchText = query
-                currentNoteSearchMatches = matches
-                reconcileSelectedCurrentNoteMatch()
+                searchSession = searchSession.rebuilt(
+                    bodyText: bodyText,
+                    pinnedTexts: pinnedTexts,
+                    query: query
+                )
             }
         }
     }
 
-    private func reconcileSelectedCurrentNoteMatch() {
-        selectedCurrentNoteMatchID = EditorSearchMatchResolver.resolvedSelectedMatchID(
-            in: currentNoteSearchMatches,
-            selectedMatchID: selectedCurrentNoteMatchID
-        )
+    private func selectFirstCurrentNoteMatchIfNeeded() {
+        searchSession = searchSession.selectingFirstIfNeeded()
     }
 
-    private func selectFirstCurrentNoteMatchIfNeeded() {
-        if selectedCurrentNoteMatchID == nil {
-            reconcileSelectedCurrentNoteMatch()
+    private func dismissCurrentNoteSearch() {
+        if usesExternalCurrentNoteSearch {
+            currentNoteSearchText?.wrappedValue = ""
+        } else {
+            localCurrentNoteSearchText = ""
+            isLocalCurrentNoteSearchPresented = false
         }
+        isCurrentNoteSearchFocused = false
     }
 
     private func selectPreviousCurrentNoteMatch() {
-        moveSelectedCurrentNoteMatch(by: -1)
+        guard interactionState == .editInteractive else { return }
+        searchSession = searchSession.selectingPrevious()
     }
 
     private func selectNextCurrentNoteMatch() {
-        moveSelectedCurrentNoteMatch(by: 1)
-    }
-
-    private func moveSelectedCurrentNoteMatch(by delta: Int) {
-        let nextIndex = EditorSearchMatchResolver.matchIndex(
-            in: currentNoteSearchMatches,
-            selectedMatchID: selectedCurrentNoteMatchID,
-            movingBy: delta
-        )
-        guard let nextIndex else { return }
-        selectedCurrentNoteMatchID = currentNoteSearchMatches[nextIndex].id
+        guard interactionState == .editInteractive else { return }
+        searchSession = searchSession.selectingNext()
     }
 
     private func handleSelectedCurrentNoteMatchChanged() {
+        guard interactionState == .editInteractive else { return }
         guard let selectedCurrentNoteMatch else { return }
         if case .pinnedText = selectedCurrentNoteMatch.region, !arePinnedThoughtsExpanded {
             arePinnedThoughtsExpanded = true
@@ -1040,12 +1284,12 @@ struct NoteEditorView: View {
     }
 
     private func unpinThoughtToBody(_ thought: PinnedThought) {
-        commitPinnedThoughtEdit(thought)
-        let unpinnedText = thought.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        vm.unpinThought(thought)
-        guard !unpinnedText.isEmpty else { return }
-        pendingUnpinnedThoughtText = unpinnedText
-        appendUnpinnedThoughtToggleToken += 1
+        guard !hasActivePinnedThoughtEdit, let view = editorSyncBridge.textView else { return }
+        let pin = MacLegacyOutboundOwner.PinPreimage(thought)
+        let body = NSAttributedString(attributedString: view.attributedText)
+        Task { @MainActor in
+            await performPinnedTextTransfer(view: view, body: body, request: .unpin(pin), selection: nil, caret: nil)
+        }
     }
 
     private func deletePinnedParagraph(_ thought: PinnedThought) {
@@ -1190,8 +1434,12 @@ struct NoteEditorView: View {
         case .newNote:
             topBarActionButton(systemImage: "square.and.pencil", identifier: "topbar-new-note") {
                 commitActivePinnedThoughtEdit()
-                commitPendingNoteEdit()
-                onNewNote(vm.createNewNote())
+                Task { @MainActor in
+                    guard await commitPendingNoteEdit() else { return }
+                    if let newNote = vm.createNewNote() {
+                        onNewNote(newNote)
+                    }
+                }
             }
         case .newFolder:
             topBarActionButton(systemImage: "folder.badge.plus", identifier: "topbar-new-folder") {
@@ -1201,8 +1449,14 @@ struct NoteEditorView: View {
         case .exportNote:
             topBarActionButton(systemImage: "square.and.arrow.up", identifier: "topbar-export-note") {
                 commitActivePinnedThoughtEdit()
-                commitPendingNoteEdit()
-                exportCurrentNote()
+                Task { @MainActor in
+                    guard await commitPendingNoteEdit() else { return }
+                    exportCurrentNote()
+                }
+            }
+        case .exportMarkdown:
+            topBarActionButton(systemImage: "doc.badge.arrow.up", identifier: "topbar-export-markdown") {
+                prepareMarkdownExport()
             }
         case .attachments:
             Menu {
@@ -1218,7 +1472,11 @@ struct NoteEditorView: View {
             .tint(.primary)
             .accessibilityIdentifier("topbar-attachments")
         case .search:
-            topBarActionButton(systemImage: "magnifyingglass", identifier: "topbar-search-note") {
+            topBarActionButton(
+                systemImage: "magnifyingglass",
+                identifier: "topbar-search-note",
+                isDisabled: interactionState.isPreviewOrPending
+            ) {
                 presentCurrentNoteSearch()
             }
         case .deleteNote:
@@ -1264,12 +1522,10 @@ struct NoteEditorView: View {
             title: title,
             content: content,
             richTextContentData: richTextContentData,
+            structuralFormattingProjection: structuralFormattingProjection,
             pinnedThoughts: sortedPinnedThoughts.map {
-                PinnedThoughtSnapshot(
-                    text: $0.text,
-                    order: $0.order,
-                    isCollapsed: $0.isCollapsed
-                )
+                PinnedThoughtSnapshot(id: $0.id, modifiedAt: $0.modifiedAt,
+                    text: $0.text, order: $0.order, isCollapsed: $0.isCollapsed)
             }
         )
     }
@@ -1277,12 +1533,10 @@ struct NoteEditorView: View {
     private func scheduleNoteCommit() {
         hasPendingNoteCommit = true
         pendingNoteCommitTask?.cancel()
-        pendingNoteCommitTask = Task {
+        pendingNoteCommitTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: EditorTimingPolicy.commitDelayNanoseconds)
             guard !Task.isCancelled else { return }
-            await MainActor.run {
-                commitPendingNoteEdit()
-            }
+            _ = await commitPendingNoteEdit()
         }
     }
 
@@ -1292,37 +1546,88 @@ struct NoteEditorView: View {
         hasPendingNoteCommit = false
     }
 
-    private func commitPendingNoteEdit() {
-        guard hasPendingNoteCommit else { return }
-        cancelPendingNoteCommit()
-        let committedRichTextContentData = EditorRichTextCommitPolicy.committedRichTextContentData(
-            currentData: richTextContentData,
-            pendingEncoder: pendingRichTextContentEncoder
-        )
+    @discardableResult
+    private func transferPendingNoteEditToLifecycleOwner() -> Bool {
+        guard hasPendingNoteCommit else { return true }
+        pendingNoteCommitTask?.cancel()
+        pendingNoteCommitTask = nil
+        let committedRichTextContentData = canonicalDerivedRichTextContentData()
         pendingRichTextContentEncoder = nil
         richTextContentData = committedRichTextContentData
-        vm.commitNoteEdit(
+        let accepted = vm.acceptEditorLifecycleSnapshot(
             note,
             title: title,
             content: content,
-            richTextContentData: committedRichTextContentData
+            richTextContentData: committedRichTextContentData,
+            structuralFormattingProjection: structuralFormattingProjection,
+            generation: UUID()
         )
+        guard accepted else { return false }
+        hasPendingNoteCommit = false
+        if editorBufferOwner == .localEditing {
+            editorBufferOwner = .idle
+        }
+        lastSnapshot = currentNoteSnapshot()
+        if !SyncBatchAnchoredPayloadCapability.isEnabled {
+            fileOperationBridge?.notifyPersistenceSucceeded(noteID: note.id)
+        }
+        return true
+    }
+
+    @discardableResult
+    private func commitPendingNoteEdit() async -> Bool {
+        guard await vm.awaitEditorLifecyclePersistence(noteID: note.id) else {
+            return false
+        }
+        guard hasPendingNoteCommit else { return true }
+        pendingNoteCommitTask?.cancel()
+        pendingNoteCommitTask = nil
+        let committedRichTextContentData = canonicalDerivedRichTextContentData()
+        pendingRichTextContentEncoder = nil
+        richTextContentData = committedRichTextContentData
+        guard await vm.commitNoteEditForProduction(
+            note,
+            title: title,
+            content: content,
+            richTextContentData: committedRichTextContentData,
+            structuralFormattingProjection: structuralFormattingProjection
+        ) else {
+            // Keep the pending mutation owned by this editor so a later flush can retry it.
+            hasPendingNoteCommit = true
+            return false
+        }
+        hasPendingNoteCommit = false
         vm.recordNoteEdited(note)
         if editorBufferOwner == .localEditing {
             editorBufferOwner = .idle
         }
         lastSnapshot = currentNoteSnapshot()
-        applyDeferredRemoteRefreshIfNeeded()
+        vm.resumePendingConvergencePresentationIfNeeded()
+        fileOperationBridge?.notifyPersistenceSucceeded(noteID: note.id)
+        return true
+    }
+
+    private func flushPendingNoteEditForFileOperation() async -> EditorLocalFlushOutcome {
+        guard await commitPendingNoteEdit() else {
+            return .failed(message: "Unable to save the current note.")
+        }
+        return .succeeded
     }
 
     private func handleEditorChange() {
-        guard !isApplyingRemoteSyncUpdate else { return }
+        guard editorBufferOwner != .applyingRemoteSync else { return }
         let currentSnapshot = currentNoteSnapshot()
         guard currentSnapshot != lastSnapshot else {
             refreshUndoState()
             return
         }
 
+        let recordsRecentTextActivity =
+            currentSnapshot.title != lastSnapshot.title
+            || !NoteSequenceStateExactText.matches(
+                currentSnapshot.content,
+                lastSnapshot.content
+            )
         if !isApplyingUndo {
             undoHistory.append(lastSnapshot)
             redoHistory.removeAll()
@@ -1332,10 +1637,39 @@ struct NoteEditorView: View {
         }
         lastSnapshot = currentSnapshot
         editorBufferOwner = .localEditing
-        vm.recordActiveNoteTextEdited(note)
+        if recordsRecentTextActivity {
+            vm.recordActiveNoteTextEdited(note)
+        }
         scheduleNoteCommit()
         toolbarBridge?.title = title.isEmpty ? "Untitled" : title
         refreshUndoState()
+        vm.resumePendingConvergencePresentationIfNeeded()
+    }
+
+    private func handleObservedTitleChange(_ observedTitle: String) {
+        if activeEditorSyncUpdateHandler.consumeMatchingRemoteTitlePublication(observedTitle) {
+            return
+        }
+
+        handleEditorChange()
+    }
+
+    private func canonicalDerivedRichTextContentData() -> Data? {
+        guard let projection = structuralFormattingProjection else {
+            return EditorRichTextCommitPolicy.committedRichTextContentData(
+                currentData: richTextContentData,
+                pendingEncoder: pendingRichTextContentEncoder
+            )
+        }
+        let textView = editorSyncBridge.textView
+        let baseFont = textView?.font ?? EditorTypography.defaultTextFont
+        let traitCollection = textView?.traitCollection ?? UITraitCollection.current
+        let attributed = EditorStructuralFormattingAdapter.render(
+            projection: projection,
+            baseBodyFont: baseFont,
+            traitCollection: traitCollection
+        )
+        return RTFCoding.encode(attributed)
     }
 
     private func handleContentChanged(_ plainText: String, _ richTextUpdate: EditorRichTextContentUpdate) {
@@ -1350,51 +1684,143 @@ struct NoteEditorView: View {
         handleEditorChange()
     }
 
-    private func reloadNoteFromSync() {
-        guard !hasActivePinnedThoughtEdit else {
-            deferRemoteRefreshUntilCommit = true
-            return
-        }
-
-        guard !EditorBufferReloadPolicy.shouldDeferRemoteRefresh(
-            owner: editorBufferOwner,
-            hasPendingNoteCommit: hasPendingNoteCommit
-        ) else {
-            deferRemoteRefreshUntilCommit = true
-            return
-        }
-
-        applyRemoteNoteRefresh()
+    private func handleActiveEditorSyncUpdate(_ update: ActiveEditorSyncUpdate?) {
+        activeEditorSyncUpdateHandler.handle(update)
     }
 
-    private func applyDeferredRemoteRefreshIfNeeded() {
-        guard deferRemoteRefreshUntilCommit else { return }
-        deferRemoteRefreshUntilCommit = false
-        applyRemoteNoteRefresh()
+    private func publishRemoteTitle(_ remoteTitle: String) -> Bool {
+        title = remoteTitle
+        toolbarBridge?.title = remoteTitle.isEmpty ? "Untitled" : remoteTitle
+        return false
     }
 
-    private func applyRemoteNoteRefresh() {
+    private func alignLastSnapshotTitle(_ remoteTitle: String) {
+        lastSnapshot = lastSnapshot.replacingTitle(remoteTitle)
+    }
+
+    private var activeEditorSyncUpdateHandler: ActiveEditorSyncUpdateHandler {
+        ActiveEditorSyncUpdateHandler(
+            environment: ActiveEditorSyncUpdateHandler.Environment(
+                stateDecision: { update in
+                    ActiveEditorApplicationPolicy.stateDecision(
+                        editorBufferOwner: editorBufferOwner,
+                        hasPendingNoteCommit: hasPendingNoteCommit,
+                        hasActivePinnedTextEdit: hasActivePinnedThoughtEdit,
+                        hasMarkedText: editorSyncBridge.hasMarkedText,
+                        isApplyingUndo: isApplyingUndo,
+                        selectedNoteMatches: update.noteID == note.id && vm.currentNote?.id == note.id
+                    )
+                },
+                batchDecision: { batch in
+                    ActiveEditorApplicationPolicy.decision(
+                        editorBufferOwner: editorBufferOwner,
+                        hasPendingNoteCommit: hasPendingNoteCommit,
+                        hasActivePinnedTextEdit: hasActivePinnedThoughtEdit,
+                        hasMarkedText: editorSyncBridge.hasMarkedText,
+                        isApplyingUndo: isApplyingUndo,
+                        editorAvailable: editorSyncBridge.textView != nil,
+                        selectedNoteMatches: batch.noteID == note.id && vm.currentNote?.id == note.id
+                    )
+                },
+                beginRemoteBatchApply: {
+                    editorBufferOwner = .applyingRemoteSync
+                },
+                clearRemoteBatchApplyIfNeeded: {
+                    if editorBufferOwner == .applyingRemoteSync {
+                        editorBufferOwner = .idle
+                    }
+                },
+                finishFailedRemoteBatchApply: {
+                    editorBufferOwner = .idle
+                },
+                applyBatch: { batch in
+                    editorSyncBridge.apply(batch, selectedNoteID: note.id)
+                },
+                currentContent: { content },
+                currentTitle: { title },
+                performReload: { reason in
+                    applyRemoteNoteRefresh(reason: reason)
+                },
+                applySuccessfulBatchSnapshot: {
+                    lastSnapshot = currentNoteSnapshot()
+                },
+                publishTitle: { remoteTitle in
+                    publishRemoteTitle(remoteTitle)
+                },
+                recordPendingTitlePublication: { marker in
+                    pendingRemoteTitlePublication = marker
+                },
+                clearPendingTitlePublication: {
+                    pendingRemoteTitlePublication = nil
+                },
+                pendingTitlePublication: {
+                    pendingRemoteTitlePublication
+                },
+                isCurrentNote: { noteID in
+                    noteID == note.id
+                },
+                alignPublishedTitle: { remoteTitle in
+                    alignLastSnapshotTitle(remoteTitle)
+                    toolbarBridge?.title = remoteTitle.isEmpty ? "Untitled" : remoteTitle
+                },
+                refreshUndoState: {
+                    refreshUndoState()
+                },
+                acknowledge: { update, result in
+                    vm.acknowledgeActiveEditorSyncUpdate(id: update.id, noteID: update.noteID, result: result)
+                }
+            )
+        )
+    }
+
+    private func applyRemoteNoteRefresh(reason: ActiveEditorReloadReason) {
         guard vm.currentNote?.id == note.id,
               let refreshedNote = vm.refreshedNote(withID: note.id) else { return }
         cancelPendingNoteCommit()
+#if DEBUG
+        editorSyncBridge.fullDocumentMetrics?.recordWholeNoteReload()
+#endif
         editorBufferOwner = .applyingRemoteSync
-        isApplyingRemoteSyncUpdate = true
         title = refreshedNote.title
         content = refreshedNote.content
-        richTextContentData = refreshedNote.richTextContentData
+        structuralFormattingProjection =
+            vm.editorStructuralFormattingProjection(for: refreshedNote)
+        richTextContentData = vm.editorRichTextContentData(for: refreshedNote)
         restoreContentToggleToken += 1
         editingPinnedThoughtID = nil
         focusedPinnedThoughtID = nil
         editingPinnedTextDraftText = ""
+        if refreshedNote.requiresAtomicPinnedTextBootstrap == true ||
+            lastSnapshot.pinnedThoughts != currentNoteSnapshot().pinnedThoughts { clearTransferUndoHistory() }
         lastSnapshot = currentNoteSnapshot()
         toolbarBridge?.title = title.isEmpty ? "Untitled" : title
         refreshUndoState()
         DispatchQueue.main.async {
-            isApplyingRemoteSyncUpdate = false
             if editorBufferOwner == .applyingRemoteSync {
                 editorBufferOwner = .idle
             }
         }
+    }
+
+    private func publishRemoteAttributedText(_ attributedText: NSAttributedString) {
+        content = attributedText.string
+        pendingRichTextContentEncoder = nil
+#if DEBUG
+        editorSyncBridge.fullDocumentMetrics?.recordRichTextEncode()
+#endif
+        if vm.editorUsesStructuralFormattingAuthority(for: note) {
+            structuralFormattingProjection =
+                vm.editorStructuralFormattingProjection(for: note)
+            richTextContentData = vm.editorRichTextContentData(for: note)
+        } else {
+            structuralFormattingProjection = nil
+            richTextContentData = RichTextContentCodec.encode(attributedText)
+        }
+        if note.requiresAtomicPinnedTextBootstrap == true ||
+            lastSnapshot.pinnedThoughts != currentNoteSnapshot().pinnedThoughts { clearTransferUndoHistory() }
+        lastSnapshot = currentNoteSnapshot()
+        toolbarBridge?.title = title.isEmpty ? "Untitled" : title
+        refreshUndoState()
     }
 
     private func handleFormattingStateChanged(_ state: EditorFormattingState) {
@@ -1418,10 +1844,14 @@ struct NoteEditorView: View {
             isApplyingUndo = true
             activeUndoManager?.undo()
             DispatchQueue.main.async {
-                isApplyingUndo = false
-                lastSnapshot = currentNoteSnapshot()
-                trimUndoHistory(afterRestoring: lastSnapshot)
-                refreshUndoState()
+                NativeUndoCompletionResume.perform {
+                    isApplyingUndo = false
+                    lastSnapshot = currentNoteSnapshot()
+                    trimUndoHistory(afterRestoring: lastSnapshot)
+                    refreshUndoState()
+                } resumePendingPresentation: {
+                    vm.resumePendingConvergencePresentationIfNeeded()
+                }
             }
             return
         }
@@ -1443,6 +1873,7 @@ struct NoteEditorView: View {
         DispatchQueue.main.async {
             isApplyingUndo = false
             refreshUndoState()
+            vm.resumePendingConvergencePresentationIfNeeded()
         }
     }
 
@@ -1459,6 +1890,7 @@ struct NoteEditorView: View {
                 isApplyingUndo = false
                 lastSnapshot = currentNoteSnapshot()
                 refreshUndoState()
+                vm.resumePendingConvergencePresentationIfNeeded()
             }
             return
         }
@@ -1480,42 +1912,52 @@ struct NoteEditorView: View {
         DispatchQueue.main.async {
             isApplyingUndo = false
             refreshUndoState()
+            vm.resumePendingConvergencePresentationIfNeeded()
         }
     }
 
+    private func clearTransferUndoHistory() {
+        // Snapshot and native undo are body-only owners. Neither may reverse
+        // a committed pin/body transfer or recreate its independently synced pins.
+        undoHistory.removeAll()
+        redoHistory.removeAll()
+        activeUndoManager?.removeAllActions()
+        editorSyncBridge.textView?.undoManager?.removeAllActions()
+        canUndo = false
+        canRedo = false
+        refreshUndoState()
+    }
+
     private func restore(_ snapshot: NoteSnapshot) {
+        guard snapshot.pinnedThoughts == currentNoteSnapshot().pinnedThoughts else {
+            clearTransferUndoHistory()
+            lastSnapshot = currentNoteSnapshot()
+            return
+        }
         editorBufferOwner = .restoringHistory
         title = snapshot.title
         content = snapshot.content
         richTextContentData = snapshot.richTextContentData
+        structuralFormattingProjection =
+            snapshot.structuralFormattingProjection
         restoreContentToggleToken += 1
-        restorePinnedThoughts(snapshot.pinnedThoughts)
         lastSnapshot = snapshot
         cancelPendingNoteCommit()
-        vm.commitNoteEdit(
-            note,
-            title: snapshot.title,
-            content: snapshot.content,
-            richTextContentData: snapshot.richTextContentData
-        )
-        vm.recordNoteEdited(note)
-        editorBufferOwner = .idle
-    }
-
-    private func restorePinnedThoughts(_ snapshots: [PinnedThoughtSnapshot]) {
-        editingPinnedTextDraftText = ""
-        for thought in sortedPinnedThoughts {
-            vm.unpinThought(thought)
-        }
-
-        for snapshot in snapshots.sorted(by: { $0.order < $1.order }) {
-            guard let thought = vm.addPinnedThought(to: note, text: snapshot.text) else { continue }
-            if snapshot.isCollapsed {
-                vm.setPinnedThoughtCollapsed(thought, isCollapsed: true)
+        Task { @MainActor in
+            guard await vm.commitNoteEditForProduction(
+                note,
+                title: snapshot.title,
+                content: snapshot.content,
+                richTextContentData: snapshot.richTextContentData,
+                structuralFormattingProjection:
+                    snapshot.structuralFormattingProjection
+            ) else {
+                return
             }
+            vm.recordNoteEdited(note)
+            editorBufferOwner = .idle
+            vm.resumePendingConvergencePresentationIfNeeded()
         }
-        editingPinnedThoughtID = nil
-        focusedPinnedThoughtID = nil
     }
 
     private func performUndo() {
@@ -1633,6 +2075,7 @@ struct NoteEditorView: View {
                 inlineActionButton(systemImage: "pin", identifier: "keyboard-control-pin") {
                     pinSelectionToggleToken += 1
                 }
+                .disabled(!SyncPinnedTextTransferTransportCapability.isEnabled || activePinnedTextTransferID != nil)
 
                 desktopInlineFormattingControls
             }
@@ -1659,6 +2102,7 @@ struct NoteEditorView: View {
             inlineActionButton(systemImage: "pin", identifier: "keyboard-control-pin") {
                 pinSelectionToggleToken += 1
             }
+            .disabled(!SyncPinnedTextTransferTransportCapability.isEnabled || activePinnedTextTransferID != nil)
             inlineActionButton(systemImage: "book", identifier: "keyboard-control-define") {
                 lookupSelectionToggleToken += 1
             }
@@ -2062,14 +2506,41 @@ struct NoteEditorView: View {
         }
     }
 
+    private func prepareMarkdownExport() {
+        Task { @MainActor in
+            do {
+                let prepared = try await MarkdownExportPreparationCoordinator().prepare(
+                    flush: flushPendingNoteEditForFileOperation,
+                snapshot: {
+                    (title: title, source: content)
+                }
+            )
+            markdownExportDocument = MarkdownExportDocument(data: prepared.data)
+            markdownExportFilename = prepared.filename
+            showingMarkdownExporter = true
+        } catch {
+            markdownExportErrorMessage = "The current note could not be saved before export."
+        }
+        }
+    }
+
     @ViewBuilder
     private func overflowMenuItem(for action: NoteEditorOverflowAction) -> some View {
         switch action {
+        case .exportMarkdown:
+            Button {
+                prepareMarkdownExport()
+            } label: {
+                Label("Export Markdown", systemImage: "doc.badge.arrow.up")
+            }
+            .foregroundStyle(.primary)
         case .exportNote:
             Button {
                 commitActivePinnedThoughtEdit()
-                commitPendingNoteEdit()
-                exportCurrentNote()
+                Task { @MainActor in
+                    guard await commitPendingNoteEdit() else { return }
+                    exportCurrentNote()
+                }
             } label: {
                 Label("Export Note", systemImage: "square.and.arrow.up")
             }
@@ -2084,8 +2555,12 @@ struct NoteEditorView: View {
         case .newNote:
             Button {
                 commitActivePinnedThoughtEdit()
-                commitPendingNoteEdit()
-                onNewNote(vm.createNewNote())
+                Task { @MainActor in
+                    guard await commitPendingNoteEdit() else { return }
+                    if let newNote = vm.createNewNote() {
+                        onNewNote(newNote)
+                    }
+                }
             } label: {
                 Label("New Note", systemImage: "square.and.pencil")
             }
@@ -2105,6 +2580,7 @@ struct NoteEditorView: View {
                 Label("Search Note", systemImage: "magnifyingglass")
             }
             .foregroundStyle(.primary)
+            .disabled(interactionState.isPreviewOrPending)
         case .deleteNote:
             Button(role: .destructive) {
                 vm.deleteNote(note)
@@ -2137,6 +2613,7 @@ enum NoteEditorOverflowAction: String, CaseIterable {
     case newNote
     case newFolder
     case search
+    case exportMarkdown
     case exportNote
     case attachments
     case deleteNote
@@ -2145,6 +2622,7 @@ enum NoteEditorOverflowAction: String, CaseIterable {
         .search,
         .newNote,
         .newFolder,
+        .exportMarkdown,
         .exportNote,
         .attachments,
         .deleteNote
@@ -2179,7 +2657,7 @@ private struct TextColorSwatch: Identifiable {
     }
 }
 
-private final class TextFormattingController: ObservableObject {
+final class TextFormattingController: ObservableObject {
     fileprivate var applyTextColorHandler: ((UIColor?) -> Void)?
 
     func applyTextColor(_ color: UIColor?) {
@@ -2199,6 +2677,7 @@ final class NoteEditorToolbarBridge: ObservableObject {
     var newNote: (() -> Void)?
     var newFolder: (() -> Void)?
     var exportNote: (() -> Void)?
+    var exportMarkdown: (() -> Void)?
     var importFromPhotoLibrary: (() -> Void)?
     var importImageFile: (() -> Void)?
     var deleteNote: (() -> Void)?
@@ -2214,6 +2693,7 @@ final class NoteEditorToolbarBridge: ObservableObject {
         newNote = nil
         newFolder = nil
         exportNote = nil
+        exportMarkdown = nil
         importFromPhotoLibrary = nil
         importImageFile = nil
         deleteNote = nil
@@ -2224,10 +2704,19 @@ private struct NoteSnapshot: Equatable {
     var title: String = ""
     var content: String = ""
     var richTextContentData: Data?
+    var structuralFormattingProjection: NoteStructuralFormattingProjection?
     var pinnedThoughts: [PinnedThoughtSnapshot] = []
+
+    func replacingTitle(_ title: String) -> NoteSnapshot {
+        var snapshot = self
+        snapshot.title = title
+        return snapshot
+    }
 }
 
 private struct PinnedThoughtSnapshot: Equatable {
+    let id: UUID
+    let modifiedAt: Date
     let text: String
     let order: Int
     let isCollapsed: Bool
@@ -2711,16 +3200,19 @@ private final class LiveTextEnabledImageView: UIScrollView, UIScrollViewDelegate
     }
 }
 
-private struct SelectableTextView: UIViewRepresentable {
+struct SelectableTextView: UIViewRepresentable {
     @Binding var text: String
     @Binding var richTextContentData: Data?
+    @Binding var structuralFormattingProjection: NoteStructuralFormattingProjection?
+    let syncBridge: UIKitEditorSyncBridge
+    let markdownEditorMode: MarkdownEditorMode
+    let pendingPreviewFocusRequest: MarkdownPreviewFocusRequest?
+    let onFocusResignationAcknowledged: (UUID) -> Void
     let keyboardFocusToggleToken: Int
     let captureSelectionToggleToken: Int
     let selectAllToggleToken: Int
     let pinSelectionToggleToken: Int
     let lookupSelectionToggleToken: Int
-    let appendUnpinnedThoughtToggleToken: Int
-    let pendingUnpinnedThoughtText: String
     let restoreContentToggleToken: Int
     let boldToggleToken: Int
     let italicToggleToken: Int
@@ -2739,11 +3231,13 @@ private struct SelectableTextView: UIViewRepresentable {
     let textColor: UIColor
     let tintColor: UIColor?
     let onContentChanged: (String, EditorRichTextContentUpdate) -> Void
+    let onRemoteAttributedTextPublished: (NSAttributedString) -> Void
+    let onMarkedTextEnded: () -> Void
     let onUndoManagerChanged: (UndoManager?) -> Void
     let onFormattingStateChanged: (EditorFormattingState) -> Void
     let onEditingFocusChanged: (Bool) -> Void
     let onEditorScrolled: () -> Void
-    let onPinSelection: (String) -> Bool
+    let onPinSelection: (UITextView, NSRange, NSAttributedString) -> Void
     let onLookupSelection: (String) -> Void
 
     func makeUIView(context: Context) -> UITextView {
@@ -2753,6 +3247,9 @@ private struct SelectableTextView: UIViewRepresentable {
             tintColor: tintColor
         )
         context.coordinator.textView = textView
+        syncBridge.textView = textView
+        syncBridge.publishAttributedText = onRemoteAttributedTextPublished
+        syncBridge.onMarkedTextEnded = onMarkedTextEnded
         context.coordinator.installFormattingControllerHandler()
         context.coordinator.installChecklistTapRecognizer(on: textView)
         textView.delegate = context.coordinator
@@ -2766,6 +3263,9 @@ private struct SelectableTextView: UIViewRepresentable {
             os_signpost(.end, log: EditorSelectionProfiling.log, name: "SelectableTextView.updateUIView", signpostID: updateUIViewSignpostID)
         }
         context.coordinator.textView = textView
+        syncBridge.textView = textView
+        syncBridge.publishAttributedText = onRemoteAttributedTextPublished
+        syncBridge.onMarkedTextEnded = onMarkedTextEnded
         context.coordinator.formattingController = formattingController
         context.coordinator.installFormattingControllerHandler()
         context.coordinator.installChecklistTapRecognizer(on: textView)
@@ -2792,46 +3292,139 @@ private struct SelectableTextView: UIViewRepresentable {
             textColorToggleToken: textColorToggleToken
         )
 
-        context.coordinator.clearAppliedContentIfSynced()
-
-        if context.coordinator.restoreContentToggleToken != restoreContentToggleToken {
-            context.coordinator.restoreContentToggleToken = restoreContentToggleToken
-            context.coordinator.applyBoundContent(
-                plainText: text,
-                richTextContentData: richTextContentData,
-                in: textView
+        let boundAttributedText = context.coordinator.normalizedBoundAttributedText(
+            plainText: text,
+            richTextContentData: richTextContentData,
+            in: textView
+        )
+        let synchronizationGeneration = context.coordinator.synchronizationGenerationOwner.current
+        let appliedContentState = context.coordinator.appliedContentState
+        let reconciliationInput = MarkdownPreviewUIKitPostResignationReconciliation.Input(
+            synchronizationGeneration: synchronizationGeneration,
+            isSynchronizationGenerationCurrent: synchronizationGeneration.map {
+                context.coordinator.synchronizationGenerationOwner.isCurrent($0)
+            } ?? true,
+            nativePlainText: textView.text ?? "",
+            nativeAttributedText: NSAttributedString(attributedString: textView.attributedText),
+            boundPlainText: text,
+            boundRichTextData: richTextContentData,
+            boundAttributedText: boundAttributedText,
+            appliedContentState: appliedContentState,
+            nativeMatchesLatestEditorPublication: appliedContentState.ownsNativeContent(
+                generation: synchronizationGeneration,
+                nativePlainText: textView.text ?? ""
+            ),
+            restoreRequest: context.coordinator.restoreRequest(
+                for: MarkdownPreviewUIKitRestoreToken(rawValue: restoreContentToggleToken),
+                requestedAttributedText: boundAttributedText
+            ),
+            formattingState: .init(
+                hasPendingNativeFormattingMutation: hasPendingFormattingMutation,
+                pendingFormattingToken: hasPendingFormattingMutation ? textColorToggleToken : nil
+            ),
+            focusState: .init(
+                isFirstResponder: textView.isFirstResponder,
+                isHandlingUserFocusChange: context.coordinator.isHandlingUserFocusChange,
+                isResigningForPreview: context.coordinator.isResigningForPreview,
+                hasMarkedText: textView.markedTextRange != nil
+            ),
+            isPreviewTransitionPending: pendingPreviewFocusRequest != nil,
+            isPreviewVisible: markdownEditorMode == .preview
+        )
+        MarkdownPreviewUIKitPostResignationReconciliation.reconcile(
+            textView: textView,
+            input: reconciliationInput,
+            dependencies: .init(
+                willApplyReplacement: {
+                    context.coordinator.beginApplyingReconciledContent()
+                },
+                didApplyReplacement: { previousSelection in
+                    context.coordinator.finishApplyingReconciledContent(
+                        previousSelection: previousSelection,
+                        in: textView
+                    )
+                },
+                markRestoreHandled: { token, generation in
+                    context.coordinator.markRestoreHandled(
+                        token: token,
+                        generation: generation
+                    )
+                    context.coordinator.reportUndoManagerChanged(textView.undoManager)
+                },
+                supersedeEditorSynchronizationForAcceptedRestore: {
+                    context.coordinator.supersedeEditorSynchronizationForAcceptedRestore()
+                },
+                clearAppliedContentIfOwned: { generation, boundPlainText, boundRichTextData in
+                    context.coordinator.clearAppliedContentIfOwned(
+                        by: generation,
+                        boundPlainText: boundPlainText,
+                        boundRichTextData: boundRichTextData
+                    )
+                }
             )
-            context.coordinator.reportUndoManagerChanged(textView.undoManager)
-        } else if !textView.isFirstResponder
-            && !context.coordinator.isHandlingUserFocusChange
-            && !hasPendingFormattingMutation
-            && !context.coordinator.hasUnsyncedAppliedContent {
-            context.coordinator.applyBoundContent(
-                plainText: text,
-                richTextContentData: richTextContentData,
-                in: textView
-            )
-        }
+        )
         context.coordinator.text = $text
         context.coordinator.richTextContentData = $richTextContentData
+        context.coordinator.structuralFormattingProjection = $structuralFormattingProjection
+        context.coordinator.syncBridge = syncBridge
         context.coordinator.onContentChanged = onContentChanged
+        context.coordinator.onRemoteAttributedTextPublished = onRemoteAttributedTextPublished
         context.coordinator.onUndoManagerChanged = onUndoManagerChanged
         context.coordinator.onFormattingStateChanged = onFormattingStateChanged
         context.coordinator.onEditingFocusChanged = onEditingFocusChanged
+        context.coordinator.onFocusResignationAcknowledged = onFocusResignationAcknowledged
         context.coordinator.onEditorScrolled = onEditorScrolled
         context.coordinator.onPinSelection = onPinSelection
         context.coordinator.onLookupSelection = onLookupSelection
         context.coordinator.applySearchHighlight(searchHighlightRange, in: textView)
 
-        if context.coordinator.captureSelectionToggleToken != captureSelectionToggleToken {
+        let interactionState = MarkdownPreviewInteractionPolicy.state(
+            requestedMode: markdownEditorMode,
+            committedMode: markdownEditorMode,
+            hasPendingFocusRequest: pendingPreviewFocusRequest != nil
+        )
+        let commandDisposition = MarkdownPreviewCommandConsumptionPolicy.disposition(forState: interactionState)
+
+        if commandDisposition == .consumeWithoutExecution {
+            context.coordinator.keyboardFocusToggleToken = keyboardFocusToggleToken
+            context.coordinator.boldToggleToken = boldToggleToken
+            context.coordinator.italicToggleToken = italicToggleToken
+            context.coordinator.underlineToggleToken = underlineToggleToken
+            context.coordinator.strikethroughToggleToken = strikethroughToggleToken
+            context.coordinator.checklistToggleToken = checklistToggleToken
+            context.coordinator.pasteAndMatchFormattingToggleToken = pasteAndMatchFormattingToggleToken
+            context.coordinator.increaseFontSizeToggleToken = increaseFontSizeToggleToken
+            context.coordinator.decreaseFontSizeToggleToken = decreaseFontSizeToggleToken
+            context.coordinator.textColorToggleToken = textColorToggleToken
             context.coordinator.captureSelectionToggleToken = captureSelectionToggleToken
-            context.coordinator.captureCurrentSelection(in: textView)
+            context.coordinator.selectAllToggleToken = selectAllToggleToken
+            context.coordinator.pinSelectionToggleToken = pinSelectionToggleToken
+            context.coordinator.lookupSelectionToggleToken = lookupSelectionToggleToken
+        } else {
+            if context.coordinator.captureSelectionToggleToken != captureSelectionToggleToken {
+                context.coordinator.captureSelectionToggleToken = captureSelectionToggleToken
+                context.coordinator.captureCurrentSelection(in: textView)
+            }
+
+            if context.coordinator.keyboardFocusToggleToken != keyboardFocusToggleToken {
+                context.coordinator.keyboardFocusToggleToken = keyboardFocusToggleToken
+                if !textView.isFirstResponder {
+                    textView.becomeFirstResponder()
+                }
+            }
         }
 
-        if context.coordinator.keyboardFocusToggleToken != keyboardFocusToggleToken {
-            context.coordinator.keyboardFocusToggleToken = keyboardFocusToggleToken
-            if !textView.isFirstResponder {
-                textView.becomeFirstResponder()
+        if let request = pendingPreviewFocusRequest, context.coordinator.activePreviewFocusRequestID != request.id {
+            context.coordinator.activePreviewFocusRequestID = request.id
+            if textView.isFirstResponder {
+                context.coordinator.isResigningForPreview = true
+                context.coordinator.pendingPreviewFocusRequestID = request.id
+                MarkdownPreviewUIKitEditorResignation.resignIfOwned(textView)
+            } else {
+                let ack = onFocusResignationAcknowledged
+                MarkdownPreviewAcknowledgmentDispatcher.dispatch(requestID: request.id) { reqID in
+                    ack(reqID)
+                }
             }
         }
 
@@ -2854,12 +3447,6 @@ private struct SelectableTextView: UIViewRepresentable {
         if context.coordinator.lookupSelectionToggleToken != lookupSelectionToggleToken {
             context.coordinator.lookupSelectionToggleToken = lookupSelectionToggleToken
             context.coordinator.lookupCurrentSelection(in: textView)
-        }
-
-        if context.coordinator.appendUnpinnedThoughtToggleToken != appendUnpinnedThoughtToggleToken {
-            context.coordinator.appendUnpinnedThoughtToggleToken = appendUnpinnedThoughtToggleToken
-            context.coordinator.appendUnpinnedThought(pendingUnpinnedThoughtText, in: textView)
-            context.coordinator.reportUndoManagerChanged(textView.undoManager)
         }
 
         if context.coordinator.boldToggleToken != boldToggleToken {
@@ -2927,9 +3514,12 @@ private struct SelectableTextView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator {
         Coordinator(
             formattingController: formattingController,
+            syncBridge: syncBridge,
             text: $text,
             richTextContentData: $richTextContentData,
+            structuralFormattingProjection: $structuralFormattingProjection,
             onContentChanged: onContentChanged,
+            onRemoteAttributedTextPublished: onRemoteAttributedTextPublished,
             onUndoManagerChanged: onUndoManagerChanged,
             onFormattingStateChanged: onFormattingStateChanged,
             onEditingFocusChanged: onEditingFocusChanged,
@@ -2941,24 +3531,35 @@ private struct SelectableTextView: UIViewRepresentable {
 
     final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
         var formattingController: TextFormattingController
+        var syncBridge: UIKitEditorSyncBridge
         var text: Binding<String>
         var richTextContentData: Binding<Data?>
+        var structuralFormattingProjection: Binding<NoteStructuralFormattingProjection?>
         var onContentChanged: (String, EditorRichTextContentUpdate) -> Void
+        var onRemoteAttributedTextPublished: (NSAttributedString) -> Void
         var onUndoManagerChanged: (UndoManager?) -> Void
         var onFormattingStateChanged: (EditorFormattingState) -> Void
         var onEditingFocusChanged: (Bool) -> Void
+        var onFocusResignationAcknowledged: ((UUID) -> Void)?
         var onEditorScrolled: () -> Void
-        var onPinSelection: (String) -> Bool
+        var onPinSelection: (UITextView, NSRange, NSAttributedString) -> Void
         var onLookupSelection: (String) -> Void
         var defaultTextColor: UIColor = .label
         weak var textView: UITextView?
         var captureSelectionToggleToken = 0
         var keyboardFocusToggleToken = 0
+        var activePreviewFocusRequestID: UUID?
+        var pendingPreviewFocusRequestID: UUID?
+        var isResigningForPreview = false
         var selectAllToggleToken = 0
         var pinSelectionToggleToken = 0
         var lookupSelectionToggleToken = 0
-        var appendUnpinnedThoughtToggleToken = 0
-        var restoreContentToggleToken = 0
+        let synchronizationGenerationOwner = MarkdownPreviewUIKitSyncGenerationOwner()
+        private let restoreGenerationOwner = MarkdownPreviewUIKitRestoreGenerationOwner()
+        private var pendingRestoreToken: MarkdownPreviewUIKitRestoreToken?
+        private var pendingRestoreGeneration: MarkdownPreviewUIKitRestoreGeneration?
+        private var lastHandledRestoreToken = MarkdownPreviewUIKitRestoreToken(rawValue: 0)
+        private var lastAppliedRestoreGeneration: MarkdownPreviewUIKitRestoreGeneration?
         var boldToggleToken = 0
         var italicToggleToken = 0
         var underlineToggleToken = 0
@@ -2977,32 +3578,38 @@ private struct SelectableTextView: UIViewRepresentable {
         var isHandlingUserFocusChange = false
         private var isApplyingBoundContent = false
         private var focusAcquisitionSelectionRange: NSRange?
-        private var appliedPlainTextAwaitingBinding: String?
-        private var appliedRichTextDataAwaitingBinding: Data?
+        private var appliedContentAwaitingBinding = MarkdownPreviewUIKitAppliedContentState()
         private weak var checklistTapRecognizer: UITapGestureRecognizer?
 
         init(
             formattingController: TextFormattingController,
+            syncBridge: UIKitEditorSyncBridge,
             text: Binding<String>,
             richTextContentData: Binding<Data?>,
+            structuralFormattingProjection: Binding<NoteStructuralFormattingProjection?>,
             onContentChanged: @escaping (String, EditorRichTextContentUpdate) -> Void,
+            onRemoteAttributedTextPublished: @escaping (NSAttributedString) -> Void,
             onUndoManagerChanged: @escaping (UndoManager?) -> Void,
             onFormattingStateChanged: @escaping (EditorFormattingState) -> Void,
             onEditingFocusChanged: @escaping (Bool) -> Void,
             onEditorScrolled: @escaping () -> Void,
-            onPinSelection: @escaping (String) -> Bool,
+            onPinSelection: @escaping (UITextView, NSRange, NSAttributedString) -> Void,
             onLookupSelection: @escaping (String) -> Void
         ) {
             self.formattingController = formattingController
+            self.syncBridge = syncBridge
             self.text = text
             self.richTextContentData = richTextContentData
+            self.structuralFormattingProjection = structuralFormattingProjection
             self.onContentChanged = onContentChanged
+            self.onRemoteAttributedTextPublished = onRemoteAttributedTextPublished
             self.onUndoManagerChanged = onUndoManagerChanged
             self.onFormattingStateChanged = onFormattingStateChanged
             self.onEditingFocusChanged = onEditingFocusChanged
             self.onEditorScrolled = onEditorScrolled
             self.onPinSelection = onPinSelection
             self.onLookupSelection = onLookupSelection
+            super.init()
         }
 
         deinit {
@@ -3085,6 +3692,8 @@ private struct SelectableTextView: UIViewRepresentable {
         }
 
         func textViewDidChange(_ textView: UITextView) {
+            syncBridge.observeMarkedTextState(textView.markedTextRange != nil)
+            guard !syncBridge.isApplyingRemoteSync else { return }
             let textChangeSignpostID = OSSignpostID(log: EditorSelectionProfiling.log)
             os_signpost(.begin, log: EditorSelectionProfiling.log, name: "Coordinator.textViewDidChange", signpostID: textChangeSignpostID)
             defer {
@@ -3099,6 +3708,7 @@ private struct SelectableTextView: UIViewRepresentable {
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
+            syncBridge.observeMarkedTextState(textView.markedTextRange != nil)
             let selectionChangeSignpostID = OSSignpostID(log: EditorSelectionProfiling.log)
             os_signpost(.begin, log: EditorSelectionProfiling.log, name: "Coordinator.textViewDidChangeSelection", signpostID: selectionChangeSignpostID)
             defer {
@@ -3142,7 +3752,44 @@ private struct SelectableTextView: UIViewRepresentable {
             focusAcquisitionSelectionRange = nil
             onEditingFocusChanged(false)
             updateLastKnownSelectionRange(from: textView)
-            syncContent(from: textView)
+
+            let disposition = MarkdownPreviewResignationPolicy.disposition(
+                isPreviewResignation: isResigningForPreview,
+                boundPlainText: text.wrappedValue,
+                nativePlainText: textView.text ?? ""
+            )
+
+            switch disposition {
+            case .acknowledgeWithoutPublication:
+                isResigningForPreview = false
+                text.wrappedValue = textView.text ?? ""
+                if let requestID = pendingPreviewFocusRequestID {
+                    let reqID = requestID
+                    let ack = onFocusResignationAcknowledged
+                    MarkdownPreviewAcknowledgmentDispatcher.dispatch(requestID: reqID) { rID in
+                        ack?(rID)
+                    }
+                    pendingPreviewFocusRequestID = nil
+                }
+
+            case .publishFinalizedUserEditThenAcknowledge:
+                isResigningForPreview = false
+                let reqID = pendingPreviewFocusRequestID
+                let ack = onFocusResignationAcknowledged
+                pendingPreviewFocusRequestID = nil
+
+                syncContent(from: textView) {
+                    if let reqID {
+                        MarkdownPreviewAcknowledgmentDispatcher.dispatch(requestID: reqID) { rID in
+                            ack?(rID)
+                        }
+                    }
+                }
+
+            case .ordinaryEndEditing:
+                syncContent(from: textView)
+            }
+
             reportFormattingState(from: textView)
             onUndoManagerChanged(textView.undoManager)
         }
@@ -3152,12 +3799,26 @@ private struct SelectableTextView: UIViewRepresentable {
             onEditorScrolled()
         }
 
+        // Keep search highlights aligned through live scrolling, programmatic
+        // scroll animation completion, and deceleration settling.
         func scrollViewDidScroll(_ scrollView: UIScrollView) {
             let scrollSignpostID = OSSignpostID(log: EditorSelectionProfiling.log)
             os_signpost(.begin, log: EditorSelectionProfiling.log, name: "Coordinator.scrollViewDidScroll", signpostID: scrollSignpostID)
             defer {
                 os_signpost(.end, log: EditorSelectionProfiling.log, name: "Coordinator.scrollViewDidScroll", signpostID: scrollSignpostID)
             }
+            guard let textView = scrollView as? UITextView,
+                  searchHighlighter.hasActiveHighlight else { return }
+            searchHighlighter.reposition(in: textView)
+        }
+
+        func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
+            guard let textView = scrollView as? UITextView,
+                  searchHighlighter.hasActiveHighlight else { return }
+            searchHighlighter.reposition(in: textView)
+        }
+
+        func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
             guard let textView = scrollView as? UITextView,
                   searchHighlighter.hasActiveHighlight else { return }
             searchHighlighter.reposition(in: textView)
@@ -3371,58 +4032,87 @@ private struct SelectableTextView: UIViewRepresentable {
             searchHighlighter.apply(range: range, in: textView)
         }
 
-        private func syncContent(
+        func syncContent(
             from textView: UITextView,
-            serializesRichTextImmediately: Bool = true
+            serializesRichTextImmediately: Bool = true,
+            completion: @escaping @MainActor () -> Void = {}
         ) {
-            let syncContentSignpostID = OSSignpostID(log: EditorSelectionProfiling.log)
-            os_signpost(.begin, log: EditorSelectionProfiling.log, name: "Coordinator.syncContent", signpostID: syncContentSignpostID)
+            let syncSignpostID = OSSignpostID(log: EditorSelectionProfiling.log)
+            os_signpost(.begin, log: EditorSelectionProfiling.log, name: "Coordinator.syncContent", signpostID: syncSignpostID)
             defer {
-                os_signpost(.end, log: EditorSelectionProfiling.log, name: "Coordinator.syncContent", signpostID: syncContentSignpostID)
+                os_signpost(.end, log: EditorSelectionProfiling.log, name: "Coordinator.syncContent", signpostID: syncSignpostID)
             }
             let plainText = textView.text ?? ""
-            let richTextUpdate: EditorRichTextContentUpdate
-            let encodedRichText: Data?
-            if serializesRichTextImmediately {
-                encodedRichText = RichTextContentCodec.encode(storageAttributedText(from: textView))
-                richTextUpdate = .immediate(encodedRichText)
-            } else {
-                // Typing keeps the live text current; the commit boundary pays
-                // for full RTF serialization.
-                encodedRichText = richTextContentData.wrappedValue
-                richTextUpdate = .deferred(deferredRichTextContentEncoder(for: textView))
-            }
+            let storageText = storageAttributedText(from: textView)
+            let projection = EditorStructuralFormattingAdapter.project(
+                storageText,
+                baseBodyFont: textView.font ?? EditorTypography.defaultTextFont,
+                traitCollection: textView.traitCollection
+            )
+            let hasStructuralFormattingMutation =
+                structuralFormattingProjection.wrappedValue != projection
+            let encodedRichText: Data? = serializesRichTextImmediately
+                ? RichTextContentCodec.encode(storageText)
+                : nil
+            let richTextBindingDisposition: MarkdownPreviewUIKitRichTextBindingDisposition =
+                serializesRichTextImmediately
+                    ? .replace(encodedRichText)
+                    : .preserveExisting
+            let richTextUpdate: EditorRichTextContentUpdate = serializesRichTextImmediately
+                ? .immediate(encodedRichText)
+                : .deferred(deferredRichTextContentEncoder(for: textView))
 
-            guard text.wrappedValue != plainText
-                || (serializesRichTextImmediately && richTextContentData.wrappedValue != encodedRichText) else {
-                clearAppliedContentIfSynced()
-                return
-            }
-
-            if isUpdatingUIView {
-                appliedPlainTextAwaitingBinding = plainText
-                appliedRichTextDataAwaitingBinding = encodedRichText
-                RunLoop.main.perform { [weak self] in
+            let deps = MarkdownPreviewUIKitSyncDependencies(
+                isAvailable: { [weak self, weak textView] in
+                    self != nil && textView != nil
+                },
+                getBoundPlainText: { [weak self] in self?.text.wrappedValue ?? "" },
+                getBoundRichTextData: { [weak self] in self?.richTextContentData.wrappedValue },
+                setBoundPlainText: { [weak self] plain in self?.text.wrappedValue = plain },
+                setBoundRichTextData: { [weak self] data in self?.richTextContentData.wrappedValue = data },
+                publish: { [weak self] plain, update in
                     guard let self else { return }
-                    guard self.text.wrappedValue != plainText
-                        || self.richTextContentData.wrappedValue != encodedRichText else {
-                        self.clearAppliedContentIfSynced()
-                        return
-                    }
-                    self.text.wrappedValue = plainText
-                    self.richTextContentData.wrappedValue = encodedRichText
-                    self.onContentChanged(plainText, richTextUpdate)
-                    self.clearAppliedContentIfSynced()
-                }
-                return
-            }
-
-            text.wrappedValue = plainText
-            if serializesRichTextImmediately {
-                richTextContentData.wrappedValue = encodedRichText
-            }
-            onContentChanged(plainText, richTextUpdate)
-            clearAppliedContentIfSynced()
+                    // Publish authoritative formatting with the same generation and
+                    // deferred ordering as body edits, never during updateUIView.
+                    self.structuralFormattingProjection.wrappedValue = projection
+                    self.onContentChanged(plain, update)
+                },
+                recordAppliedContentIfCurrent: { [weak self] generation, owner, plain, richTextWrite in
+                    guard let self else { return false }
+                    return self.appliedContentAwaitingBinding.recordAppliedContentIfCurrent(
+                        generation: generation,
+                        generationOwner: owner,
+                        plainText: plain,
+                        richTextWrite: richTextWrite
+                    )
+                },
+                clearAppliedContentIfOwned: { [weak self] generation, boundPlainText, boundRichTextData in
+                    guard let self else { return false }
+                    return self.appliedContentAwaitingBinding.clearAppliedContentIfOwned(
+                        by: generation,
+                        boundPlainText: boundPlainText,
+                        boundRichTextData: boundRichTextData
+                    )
+                },
+                discardAppliedContentSuperseded: { [weak self] generation, owner in
+                    guard let self else { return false }
+                    return self.appliedContentAwaitingBinding.discardAppliedContentSuperseded(
+                        by: generation,
+                        generationOwner: owner
+                    )
+                },
+                scheduleDeferred: MarkdownPreviewUIKitDeferredScheduler.enqueue
+            )
+            MarkdownPreviewUIKitSyncExecutor.synchronize(
+                nativePlainText: plainText,
+                richTextBindingDisposition: richTextBindingDisposition,
+                richTextUpdate: richTextUpdate,
+                requiresPublication: hasStructuralFormattingMutation,
+                isUpdatingUIView: isUpdatingUIView,
+                generationOwner: synchronizationGenerationOwner,
+                dependencies: deps,
+                completion: completion
+            )
         }
 
         private func deferredRichTextContentEncoder(for textView: UITextView) -> DeferredRichTextContentEncoder {
@@ -3482,19 +4172,28 @@ private struct SelectableTextView: UIViewRepresentable {
             )
         }
 
-        var hasUnsyncedAppliedContent: Bool {
-            guard let appliedPlainTextAwaitingBinding else { return false }
-            return text.wrappedValue != appliedPlainTextAwaitingBinding
-                || richTextContentData.wrappedValue != appliedRichTextDataAwaitingBinding
+        var appliedContentState: MarkdownPreviewUIKitAppliedContentState {
+            appliedContentAwaitingBinding
         }
 
-        func clearAppliedContentIfSynced() {
-            guard let appliedPlainTextAwaitingBinding else { return }
-            if text.wrappedValue == appliedPlainTextAwaitingBinding
-                && richTextContentData.wrappedValue == appliedRichTextDataAwaitingBinding {
-                self.appliedPlainTextAwaitingBinding = nil
-                appliedRichTextDataAwaitingBinding = nil
-            }
+        func supersedeEditorSynchronizationForAcceptedRestore()
+            -> MarkdownPreviewUIKitSyncGeneration {
+            MarkdownPreviewUIKitAcceptedRestoreSupersession.perform(
+                generationOwner: synchronizationGenerationOwner,
+                appliedContentState: &appliedContentAwaitingBinding
+            )
+        }
+
+        func clearAppliedContentIfOwned(
+            by generation: MarkdownPreviewUIKitSyncGeneration,
+            boundPlainText: String,
+            boundRichTextData: Data?
+        ) {
+            _ = appliedContentAwaitingBinding.clearAppliedContentIfOwned(
+                by: generation,
+                boundPlainText: boundPlainText,
+                boundRichTextData: boundRichTextData
+            )
         }
 
         func reportFormattingState(from textView: UITextView, allowsLargeSelectionScan: Bool = false) {
@@ -3537,38 +4236,78 @@ private struct SelectableTextView: UIViewRepresentable {
             onUndoManagerChanged(undoManager)
         }
 
-        func applyBoundContent(
+        func normalizedBoundAttributedText(
             plainText: String,
             richTextContentData: Data?,
             in textView: UITextView
-        ) {
+        ) -> NSAttributedString {
             let desiredAttributedText = RichTextContentCodec.decode(
                 richTextData: richTextContentData,
                 plainText: plainText,
                 baseFont: textView.font ?? EditorTypography.defaultTextFont
             )
-            let normalizedAttributedText = RichTextContentCodec.normalizedForDisplay(
+            return RichTextContentCodec.normalizedForDisplay(
                 desiredAttributedText,
                 traitCollection: textView.traitCollection,
                 defaultTextColor: defaultTextColor
             )
-            guard !textView.attributedText.isEqual(to: normalizedAttributedText) else {
-                return
-            }
+        }
 
-            let selectedRange = textView.selectedRange
+        func beginApplyingReconciledContent() {
             isApplyingBoundContent = true
+        }
+
+        func finishApplyingReconciledContent(
+            previousSelection: NSRange,
+            in textView: UITextView
+        ) {
             defer { isApplyingBoundContent = false }
-            textView.attributedText = normalizedAttributedText
             applyChecklistRendering(in: textView)
             let newLength = textStorageLength(in: textView)
             let restoredRange = EditorSelectionRangeResolver.clampedSelectionRange(
-                selectedRange,
+                previousSelection,
                 textLength: newLength
             )
             restoreSelectionWithoutScrolling(restoredRange, in: textView)
             lastKnownSelectionRange = restoredRange
             reportFormattingState(from: textView)
+        }
+
+        func restoreRequest(
+            for token: MarkdownPreviewUIKitRestoreToken,
+            requestedAttributedText: NSAttributedString
+        ) -> MarkdownPreviewUIKitPostResignationReconciliation.RestoreRequest? {
+            guard token != lastHandledRestoreToken else {
+                pendingRestoreToken = nil
+                pendingRestoreGeneration = nil
+                return nil
+            }
+            if pendingRestoreToken != token {
+                pendingRestoreToken = token
+                pendingRestoreGeneration = restoreGenerationOwner.begin()
+            }
+            guard let generation = pendingRestoreGeneration else { return nil }
+            return .init(
+                token: token,
+                lastHandledToken: lastHandledRestoreToken,
+                generation: generation,
+                lastAppliedGeneration: lastAppliedRestoreGeneration,
+                requestedAttributedText: requestedAttributedText
+            )
+        }
+
+        func markRestoreHandled(
+            token: MarkdownPreviewUIKitRestoreToken,
+            generation: MarkdownPreviewUIKitRestoreGeneration
+        ) {
+            guard pendingRestoreToken == token,
+                  pendingRestoreGeneration == generation else {
+                return
+            }
+            lastHandledRestoreToken = token
+            lastAppliedRestoreGeneration = generation
+            pendingRestoreToken = nil
+            pendingRestoreGeneration = nil
         }
 
         func captureCurrentSelection(in textView: UITextView) {
@@ -3595,40 +4334,8 @@ private struct SelectableTextView: UIViewRepresentable {
         }
 
         func pinCurrentSelection(in textView: UITextView) {
-            let cursorRange = textView.selectedRange.location != NSNotFound
-                ? textView.selectedRange
-                : lastKnownSelectionRange
-            let fullText = textView.text as NSString
-            guard EditorSelectionRangeResolver.isValidRange(cursorRange, textLength: fullText.length) else {
-                _ = onPinSelection("")
-                return
-            }
-
-            let pinCandidate = ChecklistItemEditor.pinCandidate(in: fullText, selection: cursorRange)
-            guard let pinCandidate else {
-                _ = onPinSelection("")
-                return
-            }
-
-            lastKnownSelectionRange = cursorRange
-            let textToPin = pinCandidate.text
-            let deletionRange = pinCandidate.sourceRange
-            guard onPinSelection(textToPin) else {
-                textView.selectedRange = cursorRange
-                textView.becomeFirstResponder()
-                reportFormattingState(from: textView)
-                return
-            }
-
-            let mutable = NSMutableAttributedString(attributedString: textView.attributedText)
-            mutable.deleteCharacters(in: deletionRange)
-            let caretLocation = EditorSelectionRangeResolver.clampedCaretLocation(
-                deletionRange.location,
-                textLength: mutable.length
-            )
-            applyAttributedText(mutable, in: textView, selectedRange: NSRange(location: caretLocation, length: 0))
-            textView.becomeFirstResponder()
-            reportUndoManagerChanged(textView.undoManager)
+            let selection = textView.selectedRange
+            onPinSelection(textView, selection, NSAttributedString(attributedString: textView.attributedText))
         }
 
         private func selectedPlainText(in textView: UITextView) -> String {
@@ -3648,25 +4355,6 @@ private struct SelectableTextView: UIViewRepresentable {
             }
 
             return ""
-        }
-
-        func appendUnpinnedThought(_ thoughtText: String, in textView: UITextView) {
-            let trimmedThought = thoughtText.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedThought.isEmpty else { return }
-
-            let mutable = NSMutableAttributedString(attributedString: textView.attributedText)
-            let needsSeparator = mutable.string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
-            let appendedText = needsSeparator ? "\n\n\(trimmedThought)" : trimmedThought
-            let appendRange = NSRange(location: mutable.length, length: appendedText.utf16.count)
-            mutable.append(NSAttributedString(
-                string: appendedText,
-                attributes: defaultTextAttributes(for: textView)
-            ))
-            applyAttributedText(
-                mutable,
-                in: textView,
-                selectedRange: NSRange(location: NSMaxRange(appendRange), length: 0)
-            )
         }
 
         func ensureEditorTypingParagraphStyle(in textView: UITextView) {
@@ -3851,18 +4539,14 @@ private struct SelectableTextView: UIViewRepresentable {
 
         private func effectiveSelectionRange(in textView: UITextView) -> NSRange {
             let currentRange = textView.selectedRange
-            if currentRange.length > 0 {
-                return currentRange
-            }
-
-            guard !textView.isFirstResponder else {
-                return currentRange
-            }
-
             let fullLength = textStorageLength(in: textView)
-            let cachedRange = lastKnownSelectionRange
-            if EditorSelectionRangeResolver.hasPositiveLengthResolvedRange(cachedRange, textLength: fullLength) {
-                return cachedRange
+            if let policyRange = EditorFocusSelectionPolicy.cachedSelectionRange(
+                currentRange: currentRange,
+                isFirstResponder: textView.isFirstResponder,
+                cachedRange: lastKnownSelectionRange,
+                textLength: fullLength
+            ) {
+                return policyRange
             }
 
             return currentRange
@@ -3870,29 +4554,28 @@ private struct SelectableTextView: UIViewRepresentable {
 
         private func formattingActionRange(in textView: UITextView) -> NSRange {
             let currentRange = safeSelectedRange(in: textView)
-            if currentRange.length > 0 {
-                lastKnownSelectionRange = currentRange
-                return currentRange
-            }
-
-            if textView.isFirstResponder {
-                lastKnownSelectionRange = currentRange
-                return currentRange
-            }
-
             let fullLength = textStorageLength(in: textView)
-            let cachedRange = lastKnownSelectionRange
-            if EditorSelectionRangeResolver.hasPositiveLengthResolvedRange(cachedRange, textLength: fullLength) {
-                restoreSelectionWithoutScrolling(cachedRange, in: textView)
-                return cachedRange
+            guard let policyRange = EditorFocusSelectionPolicy.cachedSelectionRange(
+                currentRange: currentRange,
+                isFirstResponder: textView.isFirstResponder,
+                cachedRange: lastKnownSelectionRange,
+                textLength: fullLength
+            ) else {
+                return currentRange
             }
 
-            return currentRange
+            if policyRange == currentRange {
+                lastKnownSelectionRange = currentRange
+                return currentRange
+            }
+
+            restoreSelectionWithoutScrolling(policyRange, in: textView)
+            return policyRange
         }
 
         private func updateLastKnownSelectionRange(from textView: UITextView) {
             let range = safeSelectedRange(in: textView)
-            if range.length > 0 || textView.isFirstResponder {
+            if EditorFocusSelectionPolicy.shouldCacheSelection(range: range, isFirstResponder: textView.isFirstResponder) {
                 lastKnownSelectionRange = range
                 sessionSelectionRange = range
             }
@@ -3900,7 +4583,7 @@ private struct SelectableTextView: UIViewRepresentable {
 
         private func cacheSelectionFormattingRange(from textView: UITextView) {
             let range = safeSelectedRange(in: textView)
-            if range.length > 0 || textView.isFirstResponder {
+            if EditorFocusSelectionPolicy.shouldCacheSelection(range: range, isFirstResponder: textView.isFirstResponder) {
                 lastKnownSelectionRange = range
                 sessionSelectionRange = range
             }
@@ -3916,16 +4599,22 @@ private struct SelectableTextView: UIViewRepresentable {
 
         private func applyPendingFocusTapSelection(in textView: UITextView) {
             let currentRange = textView.selectedRange
-            if currentRange.location == NSNotFound,
-               let fallbackRange = validSessionSelectionRange(in: textView) {
+            let decision = EditorFocusSelectionPolicy.focusRestoreDecision(
+                currentRange: currentRange,
+                focusAcquisitionRange: focusAcquisitionSelectionRange,
+                sessionRange: sessionSelectionRange,
+                textLength: textStorageLength(in: textView)
+            )
+
+            switch decision {
+            case let .restoreSessionFallback(fallbackRange):
                 restoreSelectionWithoutScrolling(fallbackRange, in: textView)
                 lastKnownSelectionRange = fallbackRange
-            } else if shouldRestoreFocusAcquisitionRange(currentRange, in: textView),
-                      let focusAcquisitionSelectionRange {
+            case let .restoreFocusAcquisition(focusAcquisitionSelectionRange):
                 restoreSelectionWithoutScrolling(focusAcquisitionSelectionRange, in: textView)
                 lastKnownSelectionRange = focusAcquisitionSelectionRange
                 sessionSelectionRange = focusAcquisitionSelectionRange
-            } else {
+            case .acceptCurrent:
                 updateLastKnownSelectionRange(from: textView)
             }
             self.focusAcquisitionSelectionRange = nil
@@ -3937,34 +4626,6 @@ private struct SelectableTextView: UIViewRepresentable {
                 textView.selectedRange,
                 textLength: textStorageLength(in: textView)
             )
-        }
-
-        private func isValidSelectionRange(_ range: NSRange, in textView: UITextView) -> Bool {
-            EditorSelectionRangeResolver.isValidRange(
-                range,
-                textLength: textStorageLength(in: textView)
-            )
-        }
-
-        private func validSessionSelectionRange(in textView: UITextView) -> NSRange? {
-            guard let sessionSelectionRange,
-                  isValidSelectionRange(sessionSelectionRange, in: textView) else {
-                return nil
-            }
-            return sessionSelectionRange
-        }
-
-        private func shouldRestoreFocusAcquisitionRange(_ currentRange: NSRange, in textView: UITextView) -> Bool {
-            let textLength = textStorageLength(in: textView)
-            guard currentRange.location == textLength,
-                  textLength > 0,
-                  let focusAcquisitionSelectionRange,
-                  isValidSelectionRange(focusAcquisitionSelectionRange, in: textView),
-                  focusAcquisitionSelectionRange.location != textLength else {
-                return false
-            }
-
-            return true
         }
 
         private func restoreSelectionWithoutScrolling(_ range: NSRange, in textView: UITextView) {
@@ -4306,6 +4967,31 @@ func chromeAccentPinnedStrokeColor(for colorScheme: ColorScheme) -> Color {
     colorScheme == .dark
         ? Color.white.opacity(0.26)
         : Color(red: 0.60, green: 0.62, blue: 0.68).opacity(0.78)
+}
+
+@MainActor
+final class EditorContentSyncCompletionGate {
+    private var didComplete = false
+    private let completion: @MainActor () -> Void
+
+    init(completion: @escaping @MainActor () -> Void) {
+        self.completion = completion
+    }
+
+    func complete() {
+        guard !didComplete else { return }
+        didComplete = true
+        completion()
+    }
+
+    deinit {
+        if !didComplete {
+            let comp = completion
+            Task { @MainActor in
+                comp()
+            }
+        }
+    }
 }
 
 func chromeAccentPinnedShineGradient(for colorScheme: ColorScheme) -> LinearGradient {

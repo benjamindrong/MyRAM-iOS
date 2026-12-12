@@ -3,17 +3,115 @@ import SwiftUI
 import SwiftData
 import UIKit
 import Combine
+import UniformTypeIdentifiers
+import OSLog
 
 @MainActor
 final class NotesListState: ObservableObject {
+    enum BootstrapState: Equatable {
+        case recovering
+        case ready
+        case failed(String)
+    }
+
+    struct BootstrapActions {
+        var rollbackIfNeededOnLaunch: @MainActor () async throws -> Void
+        var migrateNoteSequenceStates: @MainActor () async throws -> Set<UUID>
+        var completeModelInitializationAfterMigration: @MainActor () -> Void = {}
+        var refreshPendingSyncStatus: @MainActor () async -> Void
+        var resumeOutboundAfterRecovery: @MainActor () -> Void
+        var startNetworkingIfNeeded: @MainActor () -> Void
+        var resumePendingConvergencePresentationIfNeeded: @MainActor () -> Void
+        var hasUnfinishedLocalResolution: @MainActor () async throws -> Bool = { false }
+    }
+
     let vm: NotesViewModel
     let syncController: MyRAMSyncController
+    @Published private(set) var bootstrapState: BootstrapState = .recovering
+    @Published private(set) var divergentNoteIDs: Set<UUID> = []
+    @Published private(set) var readableNotesDuringStartupFailure: [Note] = []
+    @Published private(set) var didFailToReadNotesDuringStartupFailure = false
+    @Published private(set) var startupFailureSupportDetails: String?
+    @Published private(set) var isBootstrapping = false
+    private static let startupLogger = Logger(subsystem: "com.northsignalstudio.myram", category: "Startup")
+    private let noteContext: ModelContext
+    private var didPrepareLocalNotes = false
+    @Published private(set) var syncRecoveryMessage: String?
+    private let bootstrapActions: BootstrapActions
     private var cancellables: Set<AnyCancellable> = []
 
-    init(context: ModelContext) {
-        let syncController = MyRAMSyncController()
+    init(
+        context: ModelContext,
+        startsBootstrapAutomatically: Bool = true,
+        bootstrapActionsFactory: ((NotesViewModel, MyRAMSyncController) -> BootstrapActions)? = nil
+    ) {
+        let syncController = MyRAMSyncController(startsNetworking: false)
+        syncController.suspendOutboundForRecovery()
         self.syncController = syncController
-        vm = NotesViewModel(context: context, syncController: syncController)
+        noteContext = context
+        vm = NotesViewModel(
+            context: context,
+            syncController: syncController,
+            resumesPendingConvergenceOnInit: false,
+            defersModelInitializationUntilMigration: true
+        )
+        bootstrapActions = bootstrapActionsFactory?(vm, syncController)
+            ?? BootstrapActions(
+                rollbackIfNeededOnLaunch: { [vm, syncController] in
+                    try await vm.rollbackIfNeededOnLaunch(syncController: syncController)
+                },
+                migrateNoteSequenceStates: {
+                    // Check durable unfinished intents *before* migrations.
+                    // Otherwise a crash after note save but before queue
+                    // reconciliation could expose the note to mark writes.
+                    let protectedNotes = try await NoteLocalDivergenceEvidenceStore()
+                        .unfinishedResolutionNoteIDs()
+                    return try await NoteSequenceStateBootstrapMigrator(
+                        container: context.container,
+                        legacyFormattingProjection: { data, _ in
+                            await MainActor.run {
+                                EditorStructuralFormattingAdapter.strictLegacyProjection(
+                                    data: data,
+                                    baseBodyFont: EditorTypography.defaultTextFont,
+                                    traitCollection: UITraitCollection.current
+                                )
+                            }
+                        },
+                        renderDerivedFormattingCache: { sequence, marks in
+                            try await MainActor.run {
+                                let attributed = try EditorStructuralFormattingAdapter.render(
+                                    sequence: sequence,
+                                    marks: marks,
+                                    baseBodyFont: EditorTypography.defaultTextFont,
+                                    traitCollection: UITraitCollection.current
+                                )
+                                return RTFCoding.encode(attributed)
+                            }
+                        }
+                    ).runPreservingDivergentStates(
+                        protectedNoteIDs: protectedNotes
+                    )
+                },
+                completeModelInitializationAfterMigration: { [vm] in
+                    vm.completeStartupInitializationAfterMigration()
+                },
+                refreshPendingSyncStatus: { [syncController] in
+                    await syncController.refreshPendingSyncStatus()
+                },
+                resumeOutboundAfterRecovery: { [syncController] in
+                    syncController.resumeOutboundAfterRecovery()
+                },
+                startNetworkingIfNeeded: { [syncController] in
+                    syncController.startNetworkingIfNeeded()
+                },
+                resumePendingConvergencePresentationIfNeeded: { [vm] in
+                    vm.resumePendingConvergencePresentationIfNeeded()
+                },
+                hasUnfinishedLocalResolution: {
+                    try await NoteLocalDivergenceEvidenceStore()
+                        .hasUnfinishedResolutionIntents()
+                }
+            )
 
         vm.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
@@ -21,6 +119,118 @@ final class NotesListState: ObservableObject {
         syncController.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+
+        if startsBootstrapAutomatically {
+            Task { [weak self] in
+                await self?.bootstrapAfterRecovery()
+            }
+        }
+    }
+
+    // Resolve from the authoritative IDs, independent of folder/search visibility.
+    var protectedNotes: [Note] {
+        divergentNoteIDs.sorted { $0.uuidString < $1.uuidString }
+            .compactMap { vm.refreshedNote(withID: $0) }
+    }
+
+    func didCompleteProtectedNoteResolution(_ noteID: UUID) async {
+        divergentNoteIDs.remove(noteID)
+        vm.isolateDivergentNoteIDs(divergentNoteIDs)
+        await bootstrapAfterRecovery()
+    }
+
+    func bootstrapAfterRecovery() async {
+        // Repeated taps must never interleave sync journal rollback or note migrations.
+        guard !isBootstrapping else { return }
+        isBootstrapping = true
+        defer { isBootstrapping = false }
+
+        var recoveryError: Error?
+        do {
+            try await bootstrapActions.rollbackIfNeededOnLaunch()
+        } catch {
+            recoveryError = error
+        }
+
+        do {
+            // Local model preparation is independent of the sync transaction.
+            // Do not rerun migration against an already mounted editor on retry.
+            if !didPrepareLocalNotes {
+                divergentNoteIDs = try await bootstrapActions.migrateNoteSequenceStates()
+                vm.isolateDivergentNoteIDs(divergentNoteIDs)
+                bootstrapActions.completeModelInitializationAfterMigration()
+                didPrepareLocalNotes = true
+            }
+            // A durable owner-choice intent is not a completed resolution.
+            // Do not admit outbound while its queue/SwiftData transaction may
+            // be interrupted, even if the text mismatch is no longer visible.
+            var unfinishedResolution = false
+            var resolutionLedgerError: Error?
+            do {
+                unfinishedResolution = try await bootstrapActions.hasUnfinishedLocalResolution()
+            } catch {
+                resolutionLedgerError = error
+            }
+
+            if !divergentNoteIDs.isEmpty {
+                // The original note text and anchored history remain intact.
+                // A differing note must never trigger bulk replacement, and no
+                // pending sync work can be sent until the conflict is resolved.
+                syncRecoveryMessage = "One or more notes have conflicting saved text and sync history. Those notes are read-only; other notes remain editable. Sync is paused."
+                startupFailureSupportDetails = "Local note-state divergence requires explicit resolution."
+                if let recoveryError {
+                    Self.startupLogger.error(
+                        "Pending sync recovery also failed: \(String(describing: recoveryError), privacy: .private)"
+                    )
+                }
+            } else if let recoveryError {
+                let diagnostic = String(describing: recoveryError)
+                Self.startupLogger.error("Pending sync recovery failed: \(diagnostic, privacy: .private)")
+                startupFailureSupportDetails = "Pending sync recovery: \(diagnostic)"
+                syncRecoveryMessage = "Sync recovery is paused. You can keep working with local notes."
+            } else if let resolutionLedgerError {
+                Self.startupLogger.error(
+                    "Local resolution ledger unavailable: \(String(describing: resolutionLedgerError), privacy: .private)"
+                )
+                startupFailureSupportDetails = "Local resolution ledger needs recovery."
+                syncRecoveryMessage = "Local resolution records cannot be verified. Sync remains paused; healthy notes remain editable."
+            } else if unfinishedResolution {
+                startupFailureSupportDetails = "An explicit local note resolution has not completed."
+                syncRecoveryMessage = "A local note resolution is unfinished. Sync remains paused; healthy notes remain editable."
+            } else {
+                vm.completeStartupSyncRecovery()
+                await bootstrapActions.refreshPendingSyncStatus()
+                bootstrapActions.resumeOutboundAfterRecovery()
+                bootstrapActions.startNetworkingIfNeeded()
+                bootstrapActions.resumePendingConvergencePresentationIfNeeded()
+                startupFailureSupportDetails = nil
+                syncRecoveryMessage = nil
+            }
+            readableNotesDuringStartupFailure = []
+            didFailToReadNotesDuringStartupFailure = false
+            bootstrapState = .ready
+        } catch {
+            let diagnostic = String(describing: error)
+            Self.startupLogger.error("Note-state preparation failed: \(diagnostic, privacy: .private)")
+            startupFailureSupportDetails = "Note-state preparation: \(diagnostic)"
+            do {
+                let storedNotes = try noteContext.fetch(FetchDescriptor<Note>())
+                readableNotesDuringStartupFailure = storedNotes
+                    .filter { $0.deletedAt == nil }
+                    .sorted { $0.modifiedAt > $1.modifiedAt }
+                didFailToReadNotesDuringStartupFailure = false
+                bootstrapState = .failed(
+                    "Note-state preparation failed. Saved notes can be read below. Editing and syncing are paused to protect pending work."
+                )
+            } catch {
+                readableNotesDuringStartupFailure = []
+                didFailToReadNotesDuringStartupFailure = true
+                startupFailureSupportDetails = "Note-state preparation: \(diagnostic); note read: \(String(describing: error))"
+                bootstrapState = .failed(
+                    "Note-state preparation failed, and stored notes cannot be read safely. Existing data has not been reset. Editing and syncing remain paused."
+                )
+            }
+        }
     }
 }
 
@@ -42,14 +252,27 @@ struct NotesListView: View {
 #endif
     @ObservedObject private var state: NotesListState
     @StateObject private var editorToolbarBridge = NoteEditorToolbarBridge()
+    @StateObject private var editorFileOperationBridge = NoteEditorFileOperationBridge()
+    @StateObject private var markdownImportCoordinator = MarkdownImportOperationCoordinator()
+    private let externalImportRouter = ExternalImportURLRouter()
+#if !targetEnvironment(macCatalyst)
+    @EnvironmentObject private var externalOpenDispatcher: MyRAMExternalOpenDispatcher
+    @EnvironmentObject private var widgetCoordinator: MyRAMWidgetHostCoordinator
+#endif
     @State private var editMode: EditMode = .inactive
     @State private var selectedNote: Note? = nil
     @State private var showingRecentlyDeleted = false
     @State private var recentlyDeletedNotes: [Note] = []
+    @State private var includesRetainedExpiredNotes = false
     @State private var selectedNoteIDs: Set<UUID> = []
     @State private var sharePayload: SharePayload?
     @State private var exportErrorMessage: String?
     @State private var importErrorMessage: String?
+    @State private var markdownImportErrorMessage: String?
+    @State private var showingMarkdownImporter = false
+#if targetEnvironment(macCatalyst)
+    @State private var pendingOpenURLs: [URL] = []
+#endif
     @State private var showingCreateFolderPrompt = false
     @State private var newFolderName = ""
     @State private var folderAwaitingRename: Folder?
@@ -63,6 +286,7 @@ struct NotesListView: View {
     @State private var rootTitleUndoHistory: [String] = []
     @State private var rootTitleRedoHistory: [String] = []
     @State private var showingListUndoRedoActions = false
+    @State private var showingProtectedNotes = false
     @State private var showingNearbySync = false
     @State private var searchText = ""
     @State private var searchScope: NotesSearchScope = .allNotes
@@ -93,61 +317,259 @@ struct NotesListView: View {
     
     var body: some View {
         NavigationStack {
-            VStack(spacing: 6) {
-                notesListTopBar
-                    .padding(.horizontal)
-                    .padding(.top, 6)
+            switch state.bootstrapState {
+            case .recovering:
+                ProgressView()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(editorChromeStyle.appBackgroundColor.ignoresSafeArea())
+            case .failed(let message):
+                startupFailureContent(message: message)
+            case .ready:
+                VStack(spacing: 0) {
+                    if let message = state.syncRecoveryMessage {
+                        HStack {
+                            Text(message).font(.footnote)
+                            if !state.divergentNoteIDs.isEmpty {
+                                Button("Review protected notes") {
+                                    showingProtectedNotes = true
+                                }
+                                .accessibilityIdentifier("startup-review-protected-notes")
+                            } else {
+                                Button("Retry Sync") {
+                                    Task { @MainActor in await state.bootstrapAfterRecovery() }
+                                }
+                                .accessibilityIdentifier("startup-retry-sync")
+                            }
+                        }
+                        .padding()
+                        .accessibilityIdentifier("startup-sync-paused")
+                    }
+                    readyContent
+                }
+                .disabled(state.isBootstrapping)
+            }
+        }
+        .sheet(isPresented: $showingProtectedNotes) {
+            NavigationStack {
+                List(state.protectedNotes) { note in
+                    NavigationLink {
+                        DivergentNoteReadOnlyView(
+                            note: note, vm: vm, syncController: syncController,
+                            onCompleted: { noteID in
+                                await state.didCompleteProtectedNoteResolution(noteID)
+                                if state.divergentNoteIDs.isEmpty {
+                                    showingProtectedNotes = false
+                                }
+                            }
+                        )
+                    } label: {
+                        Text(note.title.isEmpty ? "Untitled" : note.title)
+                    }
+                }
+                .navigationTitle("Protected Notes")
+                .toolbar {
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("Done") { showingProtectedNotes = false }
+                    }
+                }
+            }
+        }
+        .fileImporter(
+            isPresented: $showingMarkdownImporter,
+            allowedContentTypes: [MarkdownFileClassifier.markdownContentType],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                Task { @MainActor in
+                    await importMarkdownFile(from: url)
+                }
+            case .failure(let error):
+                guard !isFilePanelCancellation(error) else { return }
+                markdownImportErrorMessage = "The selected Markdown file could not be opened."
+            }
+        }
+        .onOpenURL { url in
+#if targetEnvironment(macCatalyst)
+            pendingOpenURLs.append(url)
+#else
+            _ = externalOpenDispatcher.enqueue(url: url, platform: .iOS)
+#endif
+            Task { @MainActor in
+                await drainPendingOpenURLsIfReady()
+            }
+        }
+        .onChange(of: state.bootstrapState) { _, bootstrapState in
+            guard bootstrapState == .ready else { return }
+            Task { @MainActor in
+                await drainPendingOpenURLsIfReady()
+            }
+        }
+#if !targetEnvironment(macCatalyst)
+        .onChange(of: editorFileOperationBridge.externalOpenRetryRevision) { _, _ in
+            Task { @MainActor in
+                await drainPendingOpenURLsIfReady()
+            }
+        }
+        .onChange(of: markdownImportCoordinator.isProcessing) { _, isProcessing in
+            guard !isProcessing else { return }
+            Task { @MainActor in
+                await drainPendingOpenURLsIfReady()
+            }
+        }
+        .onChange(of: markdownImportErrorMessage) { _, errorMessage in
+            guard errorMessage == nil else { return }
+            Task { @MainActor in
+                await drainPendingOpenURLsIfReady()
+            }
+        }
+        .onChange(of: importErrorMessage) { _, errorMessage in
+            guard errorMessage == nil else { return }
+            Task { @MainActor in
+                await drainPendingOpenURLsIfReady()
+            }
+        }
+        .onChange(of: pinnedHighlightColorRaw) { _, _ in
+            widgetCoordinator.publishNow()
+        }
+#endif
+        .alert("Unable to Import Markdown", isPresented: Binding(
+            get: { markdownImportErrorMessage != nil },
+            set: { if !$0 { markdownImportErrorMessage = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(markdownImportErrorMessage ?? "An unknown Markdown import error occurred.")
+        }
+    }
 
-                notesSearchField
-                    .padding(.horizontal)
+    // Read-only fallback intentionally bypasses the editor and every mutation action.
+    // It is usable even when sequence migration or pending sync rollback is unsafe.
+    private func startupFailureContent(message: String) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(message)
+                .font(.subheadline)
+                .foregroundStyle(.red)
+                .padding(.horizontal)
+                .accessibilityIdentifier("startup-failure-message")
+
+            if state.didFailToReadNotesDuringStartupFailure {
+                ContentUnavailableView(
+                    "Notes Unavailable",
+                    systemImage: "exclamationmark.triangle",
+                    description: Text("The original store could not be read. No data was reset.")
+                )
+            } else {
+                List(state.readableNotesDuringStartupFailure, id: \.id) { note in
+                    NavigationLink {
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 12) {
+                                Text(note.title.isEmpty ? "Untitled" : note.title)
+                                    .font(.title2.bold())
+                                Text(note.content)
+                                    .textSelection(.enabled)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                            .padding()
+                        }
+                        .navigationTitle("Read-Only Note")
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(note.title.isEmpty ? "Untitled" : note.title)
+                                .font(.headline)
+                            Text(note.content)
+                                .lineLimit(2)
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("startup-readonly-note-\(note.id.uuidString)")
+                }
+                .listStyle(.plain)
+            }
+
+            HStack {
+                Button("Retry Recovery") {
+                    Task { @MainActor in await state.bootstrapAfterRecovery() }
+                }
+                .disabled(state.isBootstrapping)
+                .buttonStyle(.borderedProminent)
+                Button("Copy Support Details") {
+                    UIPasteboard.general.string = state.startupFailureSupportDetails ?? message
+                }
+                .buttonStyle(.bordered)
+            }
+            .padding(.horizontal)
+        }
+        .padding(.vertical)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(editorChromeStyle.appBackgroundColor.ignoresSafeArea())
+    }
+
+    private var readyContent: some View {
+        VStack(spacing: 6) {
+            notesListTopBar
+                .padding(.horizontal)
+                .padding(.top, 6)
+
+            notesSearchField
+                .padding(.horizontal)
 
 #if targetEnvironment(macCatalyst)
-                // Legacy Catalyst desktop split view. Future native macOS will use os(macOS)-gated AppKit/SwiftUI code.
-                ZStack(alignment: .topLeading) {
-                    HStack(spacing: 0) {
-                        notesListContent
-                            .frame(width: desktopSidebarWidth)
+            // Legacy Catalyst desktop split view. Future native macOS will use os(macOS)-gated AppKit/SwiftUI code.
+            ZStack(alignment: .topLeading) {
+                HStack(spacing: 0) {
+                    notesListContent
+                        .frame(width: desktopSidebarWidth)
 
-                        desktopEditorDetail
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    }
-
-                    desktopSidebarDivider
-                        .offset(x: desktopSidebarWidth)
-                        .zIndex(1)
-
-                    desktopSidebarResizeHandle
-                        .offset(x: desktopSidebarWidth)
-                        .zIndex(2)
+                    desktopEditorDetail
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-#else
-                notesListContent
-#endif
+
+                desktopSidebarDivider
+                    .offset(x: desktopSidebarWidth)
+                    .zIndex(1)
+
+                desktopSidebarResizeHandle
+                    .offset(x: desktopSidebarWidth)
+                    .zIndex(2)
             }
-            .background(editorChromeStyle.appBackgroundColor.ignoresSafeArea())
-            .toolbar(.hidden, for: .navigationBar)
-            .background(searchKeyboardShortcut)
-            .modifier(MobileNoteEditorSheet(
-                selectedNote: $selectedNote,
-                vm: vm,
-                syncController: syncController,
-                onOpenSyncConflicts: {
-                    showingNearbySync = true
-                }
-            ))
+#else
+            notesListContent
+#endif
+        }
+        .background(editorChromeStyle.appBackgroundColor.ignoresSafeArea())
+        .toolbar(.hidden, for: .navigationBar)
+        .background(searchKeyboardShortcut)
+        .modifier(MobileNoteEditorSheet(
+            selectedNote: $selectedNote,
+            vm: vm,
+            divergentNoteIDs: state.divergentNoteIDs,
+            syncController: syncController,
+            fileOperationBridge: editorFileOperationBridge,
+            onOpenSyncConflicts: {
+                showingNearbySync = true
+            },
+            onResolutionCompleted: { noteID in
+                await state.didCompleteProtectedNoteResolution(noteID)
+            }
+        ))
             .sheet(isPresented: $showingRecentlyDeleted) {
                 RecentlyDeletedView(
                     notes: recentlyDeletedNotes,
+                    includesRetainedExpired: $includesRetainedExpiredNotes,
+                    allowsRetainedExpiredInspection: MyRAMSyncRuntimeConfiguration.current().allowsRetainedDeletedNoteInspection,
                     onAppear: {
-                        recentlyDeletedNotes = vm.fetchRecentlyDeletedNotes()
+                        recentlyDeletedNotes = vm.fetchRecentlyDeletedNotes(includeRetainedExpired: includesRetainedExpiredNotes)
                     },
                     onRestore: { note in
                         vm.restoreNote(note)
-                        recentlyDeletedNotes = vm.fetchRecentlyDeletedNotes()
+                        recentlyDeletedNotes = vm.fetchRecentlyDeletedNotes(includeRetainedExpired: includesRetainedExpiredNotes)
                     },
                     onDelete: { note in
                         vm.permanentlyDeleteNote(note)
-                        recentlyDeletedNotes = vm.fetchRecentlyDeletedNotes()
+                        recentlyDeletedNotes = vm.fetchRecentlyDeletedNotes(includeRetainedExpired: includesRetainedExpiredNotes)
                     }
                 )
             }
@@ -158,7 +580,15 @@ struct NotesListView: View {
                 NavigationStack {
                     NearbySyncView(
                         syncController: syncController,
-                        style: editorChromeStyle
+                        notesViewModel: vm,
+                        style: editorChromeStyle,
+                        resetAvailability: vm.hasMountedActiveEditor
+                            ? NearbySyncView.ResetAvailability(
+                                isAvailable: false,
+                                unavailableReason: "Close the editor or open Nearby Sync from the editor before resetting."
+                            )
+                            : .available,
+                        prepareEditorState: {}
                     )
                         .navigationTitle("Nearby Sync")
                         .navigationBarTitleDisplayMode(.inline)
@@ -170,9 +600,6 @@ struct NotesListView: View {
                             }
                         }
                 }
-            }
-            .onOpenURL { url in
-                importMyRAMFile(from: url)
             }
             .alert("Unable to Export Notes", isPresented: Binding(
                 get: { exportErrorMessage != nil },
@@ -310,9 +737,14 @@ struct NotesListView: View {
                         context: context,
                         selectedCount: selectedNotes.count,
                         pinActionTitle: pinActionTitle(for: context),
+                        widgetActionTitle: widgetActionTitle(for: context),
                         onDismiss: { noteActionDialogContext = nil },
                         onPin: {
                             performPinAction(for: context)
+                            noteActionDialogContext = nil
+                        },
+                        onWidget: {
+                            performWidgetAction(for: context)
                             noteActionDialogContext = nil
                         },
                         onMove: {
@@ -352,7 +784,6 @@ struct NotesListView: View {
                 Text("Only notes created by the demo data generator will be removed.")
             }
 #endif
-        }
         .onChange(of: vm.notes) { _, updatedNotes in
             let currentIDs = Set(updatedNotes.map(\.id))
             selectedNoteIDs = selectedNoteIDs.intersection(currentIDs)
@@ -634,6 +1065,14 @@ struct NotesListView: View {
     @ViewBuilder
     private var desktopEditorDetail: some View {
         if let selectedNote {
+            if state.divergentNoteIDs.contains(selectedNote.id) {
+                DivergentNoteReadOnlyView(
+                    note: selectedNote, vm: vm, syncController: syncController,
+                    onCompleted: { noteID in
+                        await state.didCompleteProtectedNoteResolution(noteID)
+                    }
+                )
+            } else {
             NoteEditorView(
                 vm: vm,
                 note: selectedNote,
@@ -642,6 +1081,7 @@ struct NotesListView: View {
                 },
                 showsTopBar: false,
                 toolbarBridge: editorToolbarBridge,
+                fileOperationBridge: editorFileOperationBridge,
                 syncConflicts: vm.activeSyncConflicts(for: selectedNote),
                 currentNoteSearchText: $currentNoteSearchText,
                 currentNoteSearchFocusToken: currentNoteSearchFocusToken,
@@ -650,6 +1090,7 @@ struct NotesListView: View {
                 }
             )
             .id(selectedNote.id)
+            }
         } else {
             ContentUnavailableView(
                 "Select a Note",
@@ -695,6 +1136,16 @@ struct NotesListView: View {
                         Label("Nearby Sync", systemImage: "dot.radiowaves.left.and.right")
                     }
                     .foregroundStyle(.primary)
+
+                    Divider()
+
+                    Button {
+                        showingMarkdownImporter = true
+                    } label: {
+                        Label("Import Markdown", systemImage: "doc.badge.plus")
+                    }
+                    .foregroundStyle(.primary)
+                    .disabled(markdownImportCoordinator.isProcessing)
 
                     Divider()
 
@@ -811,9 +1262,27 @@ struct NotesListView: View {
 
     private var desktopEditorToolbarActions: some View {
         HStack(spacing: 8) {
-            compactActionButton(systemImage: "square.and.arrow.up", identifier: "desktop-topbar-export-note") {
-                editorToolbarBridge.exportNote?()
+            Menu {
+                Button {
+                    editorToolbarBridge.exportMarkdown?()
+                } label: {
+                    Label("Export Markdown", systemImage: "doc.badge.arrow.up")
+                }
+
+                Button {
+                    editorToolbarBridge.exportNote?()
+                } label: {
+                    Label("Export MyRAM Note", systemImage: "square.and.arrow.up")
+                }
+            } label: {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: topBarIconSize, weight: .semibold))
+                    .frame(width: topBarControlSize, height: topBarControlSize)
+                    .symbolRenderingMode(.monochrome)
+                    .foregroundStyle(.primary)
             }
+            .tint(.primary)
+            .accessibilityIdentifier("desktop-topbar-export-note")
 
             Menu {
                 Button {
@@ -1490,13 +1959,135 @@ struct NotesListView: View {
         }
     }
 
-    private func importMyRAMFile(from url: URL) {
+    private func importMarkdownFile(from url: URL) async {
         do {
-            selectedNote = try vm.importNotes(from: url).first
+            let importedNote = try await markdownImportCoordinator.perform(
+                url: url,
+                expectedEditor: expectedEditor,
+                flushBridge: editorFileOperationBridge,
+                consume: vm.importMarkdownDocument
+            )
+            selectedNote = importedNote
+        } catch {
+            markdownImportErrorMessage = markdownImportMessage(for: error)
+        }
+    }
+
+    private var expectedEditor: ExpectedEditor {
+        selectedNote.map { .note($0.id) } ?? .none
+    }
+
+#if !targetEnvironment(macCatalyst)
+    private func widgetActionTitle(for context: NoteActionDialogContext) -> String? {
+        guard case .single(let note) = context else { return nil }
+        return widgetCoordinator.isSelected(noteID: note.id)
+            ? "Remove from Widget"
+            : "Use in Widget"
+    }
+
+    private func performWidgetAction(for context: NoteActionDialogContext) {
+        guard case .single(let note) = context else { return }
+        if widgetCoordinator.isSelected(noteID: note.id) {
+            widgetCoordinator.removeSelection()
+        } else {
+            widgetCoordinator.select(noteID: note.id)
+        }
+    }
+#endif
+
+    private func routeExternalImport(from url: URL) async {
+        do {
+            let result = try await externalImportRouter.route(
+                url: url,
+                expectedEditor: expectedEditor,
+                markdownCoordinator: markdownImportCoordinator,
+                flushBridge: editorFileOperationBridge,
+                importMarkdown: vm.importMarkdownDocument,
+                importMyRAM: { try await vm.importNotes(from: $0).first }
+            )
+            switch result {
+            case .markdown(let note):
+                selectedNote = note
+            case .myram(let note):
+                selectedNote = note
+            }
+        } catch let error as MarkdownImportOperationError {
+            markdownImportErrorMessage = markdownImportMessage(for: error)
+        } catch let error as MarkdownFileIOError {
+            markdownImportErrorMessage = markdownImportMessage(for: error)
         } catch {
             importErrorMessage = (error as? LocalizedError)?.errorDescription
                 ?? "An unknown import error occurred."
         }
+    }
+
+    private func drainPendingOpenURLsIfReady() async {
+#if targetEnvironment(macCatalyst)
+        guard state.bootstrapState == .ready,
+              !markdownImportCoordinator.isProcessing else {
+            return
+        }
+
+        while !pendingOpenURLs.isEmpty {
+            let url = pendingOpenURLs.removeFirst()
+            await routeExternalImport(from: url)
+        }
+#else
+        guard let request = externalOpenDispatcher.claimNextIfReady(
+            startupIsReady: state.bootstrapState == .ready,
+            externalOperationIsAvailable: !markdownImportCoordinator.isProcessing
+                && markdownImportErrorMessage == nil
+                && importErrorMessage == nil
+        ) else {
+            return
+        }
+
+        switch request.kind {
+        case .file(let url):
+            await routeExternalImport(from: url)
+            externalOpenDispatcher.complete(requestID: request.id)
+            await drainPendingOpenURLsIfReady()
+
+        case .widgetNote(let noteID):
+            let outcome = await MyRAMWidgetIOSNoteRouter().route(
+                noteID: noteID,
+                expectedEditor: expectedEditor,
+                flushBridge: editorFileOperationBridge,
+                fetchActiveNote: vm.refreshedNote(withID:),
+                present: { note in
+                    if let folder = note.folder {
+                        vm.openFolder(folder)
+                    } else {
+                        vm.currentFolder = nil
+                        vm.refreshCurrentFolderContent()
+                    }
+                    vm.selectNote(note)
+                    selectedNote = note
+                }
+            )
+            switch outcome {
+            case .completed:
+                externalOpenDispatcher.complete(requestID: request.id)
+                await drainPendingOpenURLsIfReady()
+            case .retainedForRetry:
+                externalOpenDispatcher.retainForRetry(requestID: request.id)
+            }
+        }
+#endif
+    }
+
+    private func markdownImportMessage(for error: Error) -> String {
+        if let operationError = error as? MarkdownImportOperationError {
+            return operationError.errorDescription ?? "Unable to import the Markdown file."
+        }
+        if let fileError = error as? MarkdownFileIOError {
+            return fileError.errorDescription ?? "Unable to import the Markdown file."
+        }
+        return "The Markdown note could not be created."
+    }
+
+    private func isFilePanelCancellation(_ error: Error) -> Bool {
+        (error as? CocoaError)?.code == .userCancelled
     }
 
     private var notePreviewContentTextColor: Color {
@@ -1517,8 +2108,11 @@ private struct SharePayload: Identifiable {
 private struct MobileNoteEditorSheet: ViewModifier {
     @Binding var selectedNote: Note?
     @ObservedObject var vm: NotesViewModel
+    let divergentNoteIDs: Set<UUID>
     @ObservedObject var syncController: MyRAMSyncController
+    @ObservedObject var fileOperationBridge: NoteEditorFileOperationBridge
     let onOpenSyncConflicts: () -> Void
+    let onResolutionCompleted: @MainActor (UUID) async -> Void
 
     func body(content: Content) -> some View {
         if MyRAMPlatform.isMacCatalyst {
@@ -1527,17 +2121,215 @@ private struct MobileNoteEditorSheet: ViewModifier {
         } else {
             content
                 .sheet(item: $selectedNote) { note in
+                    if divergentNoteIDs.contains(note.id) {
+                        DivergentNoteReadOnlyView(
+                            note: note, vm: vm, syncController: syncController,
+                            onCompleted: { noteID in
+                                selectedNote = nil
+                                await onResolutionCompleted(noteID)
+                            }
+                        )
+                    } else {
                     NoteEditorView(
                         vm: vm,
                         note: note,
                         onNewNote: { newNote in
                             selectedNote = newNote
                         },
+                        fileOperationBridge: fileOperationBridge,
                         syncController: syncController,
                         syncConflicts: vm.activeSyncConflicts(for: note),
                         onOpenSyncConflicts: onOpenSyncConflicts
                     )
+                    }
                 }
+        }
+    }
+}
+
+private struct DivergentNoteReadOnlyView: View {
+    let note: Note
+    @ObservedObject var vm: NotesViewModel
+    @ObservedObject var syncController: MyRAMSyncController
+    let onCompleted: @MainActor (UUID) async -> Void
+
+    @State private var snapshot: NoteLocalDivergenceSnapshot?
+    @State private var selectedChoice: NoteLocalDivergenceResolutionChoice?
+    @State private var inspectedIntent: NoteLocalDivergenceResolutionIntent?
+    @State private var pendingChoice: NoteLocalDivergenceResolutionChoice?
+    @State private var showingConfirmation = false
+    @State private var isPreparing = false
+    @State private var isCompleting = false
+    @State private var errorMessage: String?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Label("Editing paused for this note", systemImage: "exclamationmark.triangle")
+                    .font(.headline)
+                Text("The saved text and synchronization history disagree. Neither version has been discarded. Other notes remain editable; sync is paused.")
+                    .font(.subheadline)
+                Text(note.title.isEmpty ? "Untitled" : note.title)
+                    .font(.title2.bold())
+
+                if let snapshot {
+                    Group {
+                        Text("Saved text").font(.headline)
+                        Text(snapshot.savedBody)
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("divergence-saved-text")
+                        Divider()
+                        Text("Synchronization history").font(.headline)
+                        Text(snapshot.sequenceVisibleText)
+                            .textSelection(.enabled)
+                            .accessibilityIdentifier("divergence-anchored-history")
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                    if let selectedChoice {
+                        Text(selectedChoice == .keepSavedBody
+                             ? "Saved-text choice recorded."
+                             : "Synchronization-history choice recorded.")
+                            .font(.headline)
+                        if selectedChoice == .keepAnchoredHistory {
+                            Text("The choice is preserved. Completion verifies the note commit and pending queue ownership without discarding work.")
+                                .font(.subheadline)
+                                .accessibilityIdentifier("divergence-choice-pending-reconciliation")
+                            Button("Complete recovery") {
+                                Task { await complete() }
+                            }
+                            .disabled(isPreparing || isCompleting)
+                            .accessibilityIdentifier("divergence-complete-recovery")
+                        } else {
+                            // Prior releases could record a saved-body choice whose
+                            // anchored operations cannot be published. Preserve both
+                            // versions without offering a retry that cannot succeed.
+                            Text("This previously recorded saved-text choice cannot be completed in this version. Both versions are preserved; you can still copy the saved text above.")
+                                .font(.subheadline)
+                                .accessibilityIdentifier("divergence-saved-choice-unavailable")
+                        }
+                    } else {
+                        Text("Saved text remains available above to select and copy. Saved-text recovery is unavailable until its pending operations can be published safely.")
+                            .font(.subheadline)
+                            .accessibilityIdentifier("divergence-saved-choice-unavailable")
+                        Text("Choosing synchronization history records an irreversible recovery choice; it does not immediately modify the note or resume syncing.")
+                            .font(.subheadline)
+                        Button("Choose synchronization history") {
+                            pendingChoice = .keepAnchoredHistory
+                            showingConfirmation = true
+                        }
+                        .disabled(isPreparing)
+                        .accessibilityIdentifier("divergence-choose-history")
+                    }
+                } else {
+                    Text(note.content)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if errorMessage == nil {
+                        ProgressView("Loading preserved versions")
+                    }
+                }
+                if isPreparing {
+                    ProgressView("Preserving choice and queue evidence")
+                }
+                if isCompleting {
+                    ProgressView("Verifying note and pending sync work")
+                }
+                if let errorMessage {
+                    Text(errorMessage)
+                        .foregroundStyle(.red)
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("divergence-resolution-error")
+                }
+            }
+            .padding()
+        }
+        .navigationTitle("Protected Note")
+        .accessibilityIdentifier("divergent-note-readonly")
+        .task(id: note.id) {
+            await inspect()
+        }
+        .confirmationDialog(
+            "Confirm owner choice",
+            isPresented: $showingConfirmation,
+            titleVisibility: .visible
+        ) {
+            Button("Record this choice") {
+                if let pendingChoice {
+                    Task { await prepare(pendingChoice) }
+                }
+            }
+            Button("Cancel", role: .cancel) {
+                pendingChoice = nil
+            }
+        } message: {
+            Text("Both original versions remain archived, but the choice cannot be changed during this recovery. No note or sync data will be replaced by this action.")
+        }
+    }
+
+    @MainActor
+    private func inspect() async {
+        do {
+            let store = await NoteLocalDivergenceEvidenceStore()
+            let result = try await vm.inspectProtectedLocalDivergence(
+                noteID: note.id, evidenceStore: store
+            )
+            snapshot = result.snapshot
+            selectedChoice = result.selected
+            inspectedIntent = result.intent
+            errorMessage = nil
+        } catch {
+            errorMessage = "Unable to inspect preserved versions: \(error)"
+        }
+    }
+
+    @MainActor
+    private func complete() async {
+        guard !isPreparing, !isCompleting, selectedChoice != nil else { return }
+        isCompleting = true
+        defer { isCompleting = false }
+        do {
+            let store = await NoteLocalDivergenceEvidenceStore()
+            try await vm.completeProtectedLocalDivergence(
+                noteID: note.id, expectedIntent: inspectedIntent,
+                queueAdmin: syncController,
+                evidenceStore: store
+            )
+            errorMessage = nil
+            await onCompleted(note.id)
+        } catch NoteLocalDivergenceEvidenceStoreError.unresolvedCapturedResolutionChanges {
+            errorMessage = "This saved-text choice has captured edits that still require durable queue reconciliation. Nothing was discarded; the note remains protected."
+        } catch {
+            errorMessage = "Recovery remains incomplete; no pending work was discarded: \(error)"
+        }
+    }
+
+    @MainActor
+    private func prepare(_ choice: NoteLocalDivergenceResolutionChoice) async {
+        guard !isPreparing, selectedChoice == nil, let displayedSnapshot = snapshot else { return }
+        isPreparing = true
+        defer {
+            isPreparing = false
+            pendingChoice = nil
+        }
+        do {
+            let store = await NoteLocalDivergenceEvidenceStore()
+            try await vm.prepareProtectedLocalDivergenceChoice(
+                noteID: note.id, expectedSnapshot: displayedSnapshot,
+                expectedIntent: inspectedIntent, choice: choice,
+                queueAdmin: syncController, evidenceStore: store
+            )
+            let result = try await vm.inspectProtectedLocalDivergence(
+                noteID: note.id, evidenceStore: store
+            )
+            snapshot = result.snapshot
+            selectedChoice = result.selected
+            inspectedIntent = result.intent
+            errorMessage = nil
+        } catch {
+            let detail = String(describing: error)
+            await inspect()
+            errorMessage = "Resolution preparation remains incomplete: \(detail)"
         }
     }
 }
@@ -1653,8 +2445,10 @@ private struct NoteActionSheetOverlay: View {
     let context: NoteActionDialogContext
     let selectedCount: Int
     let pinActionTitle: String
+    let widgetActionTitle: String?
     let onDismiss: () -> Void
     let onPin: () -> Void
+    let onWidget: () -> Void
     let onMove: () -> Void
     let onExport: () -> Void
     let onDelete: () -> Void
@@ -1683,6 +2477,9 @@ private struct NoteActionSheetOverlay: View {
 
                 VStack(spacing: 0) {
                     NoteActionSheetRow(title: pinActionTitle, action: onPin)
+                    if let widgetActionTitle {
+                        NoteActionSheetRow(title: widgetActionTitle, action: onWidget)
+                    }
                     NoteActionSheetRow(title: moveTitle, action: onMove)
                     NoteActionSheetRow(title: exportTitle, action: onExport)
                     NoteActionSheetRow(title: deleteTitle, role: .destructive, showDivider: false, action: onDelete)
@@ -1995,6 +2792,8 @@ struct ActivityShareSheet: UIViewControllerRepresentable {
 private struct RecentlyDeletedView: View {
     @Environment(\.dismiss) private var dismiss
     let notes: [Note]
+    @Binding var includesRetainedExpired: Bool
+    let allowsRetainedExpiredInspection: Bool
     let onAppear: () -> Void
     let onRestore: (Note) -> Void
     let onDelete: (Note) -> Void
@@ -2024,6 +2823,7 @@ private struct RecentlyDeletedView: View {
                                         .foregroundStyle(.secondary)
                                 }
                             }
+                            .accessibilityIdentifier("deleted-note-\(note.id.uuidString)")
                             .swipeActions(edge: .leading, allowsFullSwipe: true) {
                                 Button("Restore") {
                                     onRestore(note)
@@ -2031,10 +2831,10 @@ private struct RecentlyDeletedView: View {
                                 .tint(.green)
                             }
                             .swipeActions(edge: .trailing) {
-                                Button("Delete") {
-                                    onDelete(note)
+                                if !includesRetainedExpired {
+                                    Button("Delete") { onDelete(note) }
+                                        .tint(.red)
                                 }
-                                .tint(.red)
                             }
                         }
                     }
@@ -2047,7 +2847,9 @@ private struct RecentlyDeletedView: View {
                     Image(systemName: "clock.arrow.circlepath")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
-                    Text("Deleted notes are kept here for 7 days.")
+                    Text(includesRetainedExpired
+                         ? "Verification: retained expired notes can be restored."
+                         : "Deleted notes are kept here for 7 days.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -2056,11 +2858,16 @@ private struct RecentlyDeletedView: View {
                 .background(.ultraThinMaterial)
             }
             .toolbar {
+                if allowsRetainedExpiredInspection {
+                    Toggle("Include retained expired notes", isOn: $includesRetainedExpired)
+                        .accessibilityIdentifier("verification-retained-deleted-notes")
+                }
                 Button("Done") {
                     dismiss()
                 }
             }
         }
         .onAppear(perform: onAppear)
+        .onChange(of: includesRetainedExpired) { _, _ in onAppear() }
     }
 }

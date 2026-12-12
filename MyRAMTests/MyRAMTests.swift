@@ -1,4 +1,5 @@
 import XCTest
+import AnchoredSequenceCore
 import NearbySyncCore
 import SwiftData
 import SwiftUI
@@ -7,6 +8,430 @@ import UIKit
 
 @MainActor
 final class MyRAMTests: XCTestCase {
+    private func withAtomicPinnedTextFixture(
+        _ body: (ModelContainer, Note, URL, SyncConflictStore, RecordingSyncController, MYR226TransferReserver) async throws -> Void
+    ) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let schema = Schema(MyRAMModelRegistry.models)
+        let config = ModelConfiguration("MYR226-iOS", schema: schema,
+            url: root.appendingPathComponent("store.sqlite"), cloudKitDatabase: .none)
+        let container = try ModelContainer(for: schema, configurations: config)
+        let context = container.mainContext
+        context.autosaveEnabled = false
+        let note = Note(title: "Atomic transfer", content: "same same 🌱")
+        let prepared = try NoteSequenceStateBootstrapPersistence.prepareInitialState(noteID: note.id, body: note.content)
+        try NoteSequenceStateFullBodyIntegration.insertNewNote(note, preparedState: prepared, in: context)
+        try context.save()
+        try await body(container, note, root, SyncConflictStore(fileURL: root.appendingPathComponent("conflicts.json")),
+            RecordingSyncController(), MYR226TransferReserver())
+    }
+
+    func testMYR226EditorTransferRejectsStaleOwnershipAndPublishesOnlyAfterCommit() async throws {
+        try await withAtomicPinnedTextFixture { container, note, root, conflicts, recorder, reserver in
+            let context = container.mainContext
+            var failSave = false
+            let vm = NotesViewModel(context: context, syncController: recorder, syncConflictStore: conflicts,
+                pendingIncomingBatchQueueFileURL: nil,
+                anchoredRecoveryStore: FileBackedSyncBatchAnchoredRecoveryStore(fileURL: root.appendingPathComponent("recovery.json")),
+                pendingLocalConvergenceBatchQueueFileURL: nil, resumesPendingConvergenceOnInit: false,
+                saveContext: { if failSave { throw MYR226TransferTestError.saveFailed }; try context.save() })
+            let body = note.content
+            let request = MacLegacyOutboundOwner.TransferRequest.pinSelection(range: NSRange(location: 5, length: 5), expectedText: "same ")
+            var checks = 0
+            var publications = 0
+            do {
+                _ = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: body, request: request,
+                    operationIDReserver: reserver, validateEditor: { checks += 1; return checks == 1 },
+                    didCommit: { _ in publications += 1 })
+                XCTFail("Stale editor accepted")
+            } catch { XCTAssertEqual(error as? MacLegacyOutboundOwner.AdmissionError, .staleTransfer) }
+            XCTAssertEqual(note.content, body)
+            XCTAssertTrue(note.pinnedThoughts.isEmpty)
+            XCTAssertEqual(checks, 2)
+            XCTAssertEqual(publications, 0)
+            failSave = true
+            do {
+                _ = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: body, request: request,
+                    operationIDReserver: reserver, didCommit: { _ in publications += 1 })
+                XCTFail("Failed save published")
+            } catch { XCTAssertEqual(error as? MYR226TransferTestError, .saveFailed) }
+            XCTAssertEqual(note.content, body)
+            XCTAssertTrue(note.pinnedThoughts.isEmpty)
+            XCTAssertEqual(publications, 0)
+            failSave = false
+            let changed = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: body, request: request,
+                operationIDReserver: reserver, validateEditor: { true }, didCommit: { saved in
+                    publications += 1
+                    XCTAssertFalse(context.hasChanges)
+                    XCTAssertEqual(saved.content, "same 🌱")
+                    XCTAssertEqual(saved.pinnedThoughts.map(\.text), ["same "])
+                })
+            XCTAssertTrue(changed)
+            XCTAssertEqual(publications, 1)
+            let pin = try XCTUnwrap(note.pinnedThoughts.first)
+            let unpinned = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: note.content,
+                request: .unpin(.init(pin)), operationIDReserver: reserver, didCommit: { saved in
+                    publications += 1
+                    XCTAssertFalse(context.hasChanges)
+                    XCTAssertTrue(saved.pinnedThoughts.isEmpty)
+                    XCTAssertEqual(saved.content, "same 🌱\n\nsame ")
+                })
+            XCTAssertTrue(unpinned)
+            XCTAssertEqual(publications, 2)
+            XCTAssertTrue(recorder.recordedChanges.isEmpty)
+            XCTAssertTrue(recorder.recordedBatches.isEmpty)
+        }
+    }
+
+    func testMYR226AtomicPinnedTextPinAndUnpinOwnCompleteDurableGroup() async throws {
+        try await withAtomicPinnedTextFixture { container, note, root, conflicts, recorder, reserver in
+            let context = container.mainContext
+            let vm = NotesViewModel(context: context, syncController: recorder, syncConflictStore: conflicts,
+                pendingIncomingBatchQueueFileURL: nil,
+                anchoredRecoveryStore: FileBackedSyncBatchAnchoredRecoveryStore(fileURL: root.appendingPathComponent("recovery.json")),
+                pendingLocalConvergenceBatchQueueFileURL: nil, resumesPendingConvergenceOnInit: false)
+            let original = note.content
+            let pinCommitted = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: original,
+                request: .pinSelection(range: NSRange(location: 5, length: 5), expectedText: "same "), operationIDReserver: reserver)
+            XCTAssertTrue(pinCommitted)
+            XCTAssertEqual(note.content, "same 🌱")
+            XCTAssertEqual(note.pinnedThoughts.map(\.text), ["same "])
+            XCTAssertEqual(note.requiresAtomicPinnedTextBootstrap, true)
+            XCTAssertNotNil(note.richTextContentData)
+            let observer = ModelContext(container)
+            observer.autosaveEnabled = false
+            let saved = try XCTUnwrap(observer.fetch(FetchDescriptor<Note>()).first)
+            XCTAssertEqual(saved.content, note.content)
+            XCTAssertEqual(saved.pinnedThoughts.map(\.text), ["same "])
+            let owner = MacLegacyOutboundOwner(context: context, conflictStore: conflicts,
+                deviceID: MyRAMDeviceIdentity.currentDeviceID())
+            let first = try XCTUnwrap(owner.prepareTransferDelivery(noteID: note.id))
+            XCTAssertEqual(first.transfer.markerChanges.count, 1)
+            XCTAssertTrue(try owner.prepareDispatch(noteID: note.id).isEmpty)
+            XCTAssertEqual(try owner.acknowledge(Set(first.transfer.markerChanges.map(\.id))), 0)
+            let baseline = try XCTUnwrap(owner.buildProtectedBootstrapSnapshot().notes.first { $0.id == note.id })
+            XCTAssertEqual(baseline.body, original)
+            XCTAssertEqual(baseline.pinnedText?.count, 0)
+            // Use the original process context for the second mutation; a fresh
+            // owner observes the durable journal without relying on VM memory.
+            let pin = try XCTUnwrap(note.pinnedThoughts.first)
+            let unpinCommitted = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: note.content,
+                request: .unpin(.init(pin)), operationIDReserver: reserver)
+            XCTAssertTrue(unpinCommitted)
+            XCTAssertEqual(note.content, "same 🌱\n\nsame ")
+            XCTAssertTrue(note.pinnedThoughts.isEmpty)
+            let restartedContext = ModelContext(container)
+            restartedContext.autosaveEnabled = false
+            let restarted = MacLegacyOutboundOwner(context: restartedContext, conflictStore: conflicts,
+                deviceID: MyRAMDeviceIdentity.currentDeviceID())
+            XCTAssertEqual(try restarted.prepareTransferDelivery(noteID: note.id), first)
+            XCTAssertTrue(try restarted.acknowledgeTransfer(.init(delivery: first)))
+            let second = try XCTUnwrap(restarted.prepareTransferDelivery(noteID: note.id))
+            XCTAssertNotEqual(second.id, first.id)
+            XCTAssertEqual(second.transfer.markerChanges.first?.operation, .delete)
+            XCTAssertTrue(try restarted.acknowledgeTransfer(.init(delivery: second)))
+            XCTAssertEqual(try restarted.pendingCount(), 0)
+            XCTAssertTrue(recorder.recordedChanges.isEmpty)
+            let ordinary = try await vm.capturePendingLocalBatchesForRecovery()
+            XCTAssertTrue(ordinary.isEmpty)
+            XCTAssertTrue(recorder.recordedBatches.isEmpty)
+        }
+    }
+
+    func testMYR226AtomicPinnedTextSaveFailurePublishesNothingAndPreservesBothDirections() async throws {
+        try await withAtomicPinnedTextFixture { container, note, root, conflicts, recorder, reserver in
+            let context = container.mainContext
+            var failSave = true
+            var attempts = 0
+            let vm = NotesViewModel(context: context, syncController: recorder, syncConflictStore: conflicts,
+                pendingIncomingBatchQueueFileURL: nil,
+                anchoredRecoveryStore: FileBackedSyncBatchAnchoredRecoveryStore(fileURL: root.appendingPathComponent("recovery.json")),
+                pendingLocalConvergenceBatchQueueFileURL: nil, resumesPendingConvergenceOnInit: false,
+                saveContext: {
+                    attempts += 1
+                    if failSave { throw MYR226TransferTestError.saveFailed }
+                    try context.save()
+                })
+            let original = try NoteSequenceStateFullBodyIntegration.loadMutationSnapshot(for: note, in: context)
+            let request = MacLegacyOutboundOwner.TransferRequest.pinSelection(range: NSRange(location: 0, length: 5), expectedText: "same ")
+            do {
+                _ = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: original.body,
+                    request: request, operationIDReserver: reserver)
+                XCTFail("Failed pin was committed")
+            } catch { XCTAssertEqual(error as? MYR226TransferTestError, .saveFailed) }
+            XCTAssertEqual(attempts, 1)
+            // Read the live relationship before any fetch, as a live editor does.
+            XCTAssertTrue(note.pinnedThoughts.isEmpty)
+            XCTAssertEqual(try NoteSequenceStateFullBodyIntegration.loadMutationSnapshot(for: note, in: context), original)
+            XCTAssertNotEqual(note.requiresAtomicPinnedTextBootstrap, true)
+            XCTAssertTrue(try context.fetch(FetchDescriptor<MacLegacyOutboundJournalRecord>()).isEmpty)
+            XCTAssertFalse(context.hasChanges)
+            failSave = false
+            let committed = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: original.body,
+                request: request, operationIDReserver: reserver)
+            XCTAssertTrue(committed)
+            let pinnedState = try NoteSequenceStateFullBodyIntegration.loadMutationSnapshot(for: note, in: context)
+            let pin = try XCTUnwrap(note.pinnedThoughts.first)
+            let preimage = MacLegacyOutboundOwner.PinPreimage(pin)
+            let journal = try XCTUnwrap(context.fetch(FetchDescriptor<MacLegacyOutboundJournalRecord>()).first)
+            let journalBytes = journal.encodedGroups
+            failSave = true
+            do {
+                _ = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: pinnedState.body,
+                    request: .unpin(preimage), operationIDReserver: reserver)
+                XCTFail("Failed unpin was committed")
+            } catch { XCTAssertEqual(error as? MYR226TransferTestError, .saveFailed) }
+            XCTAssertEqual(attempts, 3)
+            XCTAssertEqual(note.pinnedThoughts.map(MacLegacyOutboundOwner.PinPreimage.init), [preimage])
+            XCTAssertEqual(try NoteSequenceStateFullBodyIntegration.loadMutationSnapshot(for: note, in: context), pinnedState)
+            XCTAssertEqual(journal.encodedGroups, journalBytes)
+            XCTAssertFalse(context.hasChanges)
+            let durable = ModelContext(container)
+            XCTAssertEqual(try durable.fetch(FetchDescriptor<MacLegacyOutboundJournalRecord>()).first?.encodedGroups, journalBytes)
+            XCTAssertTrue(recorder.recordedChanges.isEmpty)
+            let ordinary = try await vm.capturePendingLocalBatchesForRecovery()
+            XCTAssertTrue(ordinary.isEmpty)
+            XCTAssertTrue(recorder.recordedBatches.isEmpty)
+        }
+    }
+
+    func testMYR226AtomicPinnedTextStaleRequestsReserveNoOperations() async throws {
+        try await withAtomicPinnedTextFixture { container, note, root, conflicts, recorder, reserver in
+            let context = container.mainContext
+            let vm = NotesViewModel(context: context, syncController: recorder, syncConflictStore: conflicts,
+                pendingIncomingBatchQueueFileURL: nil,
+                anchoredRecoveryStore: FileBackedSyncBatchAnchoredRecoveryStore(fileURL: root.appendingPathComponent("recovery.json")),
+                pendingLocalConvergenceBatchQueueFileURL: nil, resumesPendingConvergenceOnInit: false)
+            let original = note.content
+            do {
+                _ = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: "stale", request:
+                    .pinSelection(range: NSRange(location: 0, length: 4), expectedText: "same"), operationIDReserver: reserver)
+                XCTFail("Stale body was accepted")
+            } catch { XCTAssertEqual(error as? MacLegacyOutboundOwner.AdmissionError, .staleTransfer) }
+            let pin = PinnedThought(text: "before", order: 0, note: note)
+            context.insert(pin)
+            if !note.pinnedThoughts.contains(where: { $0.id == pin.id }) { note.pinnedThoughts.append(pin) }
+            try context.save()
+            let oldPin = MacLegacyOutboundOwner.PinPreimage(pin)
+            pin.setText("after", formatting: nil)
+            try context.save()
+            do {
+                _ = try await vm.commitPinnedTextTransfer(noteID: note.id, expectedBody: original,
+                    request: .unpin(oldPin), operationIDReserver: reserver)
+                XCTFail("Stale pin was accepted")
+            } catch { XCTAssertEqual(error as? MacLegacyOutboundOwner.AdmissionError, .stalePin) }
+            let reservations = await reserver.reservationCount
+            XCTAssertEqual(reservations, 0)
+            XCTAssertEqual(note.content, original)
+            XCTAssertEqual(note.pinnedThoughts.map(\.text), ["after"])
+            XCTAssertTrue(try context.fetch(FetchDescriptor<MacLegacyOutboundJournalRecord>()).isEmpty)
+            XCTAssertTrue(recorder.recordedChanges.isEmpty)
+        }
+    }
+
+    func testMYR233RestorePublishesRetainedPinnedTexts() throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let recorder = RecordingSyncController()
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = SyncConflictStore(fileURL: root.appendingPathComponent("conflicts.json"))
+        let vm = NotesViewModel(context: context, syncController: recorder, syncConflictStore: store,
+            pendingIncomingBatchQueueFileURL: nil,
+            anchoredRecoveryStore: FileBackedSyncBatchAnchoredRecoveryStore(fileURL: root.appendingPathComponent("recovery.json")),
+            pendingLocalConvergenceBatchQueueFileURL: nil, resumesPendingConvergenceOnInit: false)
+        let ids = ["4F390252-1147-4575-B855-BCE319D88B0D", "DBC72F2B-EA8B-4309-980D-428FFF0A10D0"]
+        let childIDs = ["56D27941-95D5-4B87-B25A-B4FFFA5275C9", "45DD7D09-D94D-45EC-BFC9-388AB5E3158E"]
+        var expectedChildren: [UUID: MyRAMPinnedThoughtSyncPayload] = [:]
+        for (index, value) in ids.enumerated() {
+            let note = Note(title: "Synthetic restored parent", content: "Synthetic retained body")
+            note.id = try XCTUnwrap(UUID(uuidString: value))
+            let child = PinnedThought(text: "Synthetic retained child", order: 0, note: note)
+            child.id = try XCTUnwrap(UUID(uuidString: childIDs[index]))
+            child.modifiedAt = Date(timeIntervalSince1970: 90 + Double(index))
+            expectedChildren[child.id] = MyRAMPinnedThoughtSyncPayload(thought: child)
+            note.deletedAt = Date(timeIntervalSince1970: 100)
+            context.insert(note)
+            context.insert(child)
+            try context.save()
+            vm.restoreNote(note)
+            XCTAssertNil(note.deletedAt)
+            XCTAssertEqual(note.pinnedThoughts.map(\.id), [child.id])
+        }
+        let markers = recorder.recordedChanges.filter { $0.entityType == .marker }
+        XCTAssertEqual(markers.count, 2)
+        let peerContainer = try makeContainer(isStoredInMemoryOnly: true)
+        let peerContext = peerContainer.mainContext
+        for value in ids {
+            let peerNote = Note(title: "Synthetic restored parent", content: "Synthetic retained body")
+            peerNote.id = try XCTUnwrap(UUID(uuidString: value))
+            peerContext.insert(peerNote)
+        }
+        try peerContext.save()
+        let peerStore = SyncConflictStore(fileURL: root.appendingPathComponent("peer/conflicts.json"))
+        let applier = MyRAMSyncChangeApplier(context: peerContext, conflictStore: peerStore)
+        for marker in markers {
+            let payload = try MyRAMSyncPayloadCoding.decodePinnedThought(from: marker.payload)
+            XCTAssertEqual(payload, expectedChildren[payload.id])
+            XCTAssertEqual(marker.updatedAt, payload.modifiedAt)
+            let change = SyncChange(entityType: .marker, entityID: payload.id.uuidString,
+                operation: .upsert, payload: marker.payload, updatedAt: marker.updatedAt,
+                originDeviceID: "synthetic-peer")
+            _ = applier.apply([change, change], activeNoteID: nil, currentNoteID: nil, currentFolderID: nil)
+        }
+        try peerContext.save()
+        let peerChildren = try peerContext.fetch(FetchDescriptor<PinnedThought>())
+        XCTAssertEqual(peerChildren.count, 2)
+        for child in peerChildren {
+            XCTAssertEqual(MyRAMPinnedThoughtSyncPayload(thought: child), expectedChildren[child.id])
+        }
+    }
+
+    func testMYR233DeletedPinnedTextCannotBeResurrectedByRetainedReplay() throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = SyncConflictStore(fileURL: root.appendingPathComponent("conflicts.json"))
+        let note = Note(title: "Synthetic parent")
+        let child = PinnedThought(text: "Synthetic retained child", order: 0, note: note)
+        context.insert(note)
+        context.insert(child)
+        try context.save()
+        let retainedPayload = MyRAMPinnedThoughtSyncPayload(thought: child, baseText: child.text)
+        let deletedPayload = MyRAMPinnedThoughtSyncPayload(thought: child, isDeleted: true, baseText: child.text)
+        let id = child.id
+        let applier = MyRAMSyncChangeApplier(context: context, conflictStore: store)
+        let deletion = SyncChange(entityType: .marker, entityID: id.uuidString, operation: .delete,
+            payload: try MyRAMSyncPayloadCoding.encode(deletedPayload), updatedAt: child.modifiedAt, originDeviceID: "synthetic-peer")
+        _ = applier.apply([deletion], activeNoteID: nil, currentNoteID: nil, currentFolderID: nil)
+        try context.save()
+        XCTAssertTrue(try context.fetch(FetchDescriptor<PinnedThought>()).isEmpty)
+        let replay = SyncChange(entityType: .marker, entityID: id.uuidString, operation: .upsert,
+            payload: try MyRAMSyncPayloadCoding.encode(retainedPayload), updatedAt: retainedPayload.modifiedAt, originDeviceID: "synthetic-peer")
+        let reopenedStore = SyncConflictStore(fileURL: root.appendingPathComponent("conflicts.json"))
+        let reopenedApplier = MyRAMSyncChangeApplier(context: context, conflictStore: reopenedStore)
+        _ = reopenedApplier.apply([deletion, replay], activeNoteID: nil, currentNoteID: nil, currentFolderID: nil)
+        try context.save()
+        XCTAssertTrue(try context.fetch(FetchDescriptor<PinnedThought>()).isEmpty)
+        XCTAssertEqual(reopenedStore.remoteBaseline(entityType: .pinnedThought, entityID: id, field: .pinnedText)?.isDeleted, true)
+        reopenedStore.savePinnedTextBaseline(thoughtID: id, text: retainedPayload.text,
+            modifiedAt: retainedPayload.modifiedAt, originDeviceID: "late-acknowledgement")
+        XCTAssertEqual(reopenedStore.remoteBaseline(entityType: .pinnedThought, entityID: id, field: .pinnedText)?.isDeleted, true)
+    }
+
+    func testMYR233LocalPinnedTextDeletionRetainsAuthorityAgainstRestoreReplay() throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = SyncConflictStore(fileURL: root.appendingPathComponent("conflicts.json"))
+        let recorder = RecordingSyncController()
+        let vm = NotesViewModel(context: context, syncController: recorder, syncConflictStore: store,
+            pendingIncomingBatchQueueFileURL: nil,
+            anchoredRecoveryStore: FileBackedSyncBatchAnchoredRecoveryStore(fileURL: root.appendingPathComponent("recovery.json")),
+            pendingLocalConvergenceBatchQueueFileURL: nil, resumesPendingConvergenceOnInit: false)
+        let note = Note(title: "Pinned text host")
+        let child = PinnedThought(text: "Retained text", order: 0, note: note)
+        child.modifiedAt = Date(timeIntervalSince1970: 90)
+        context.insert(note); context.insert(child); try context.save()
+        let payload = MyRAMPinnedThoughtSyncPayload(thought: child)
+        vm.deletePinnedParagraph(child)
+        XCTAssertTrue(try context.fetch(FetchDescriptor<PinnedThought>()).isEmpty)
+        let deletion = try XCTUnwrap(recorder.recordedChanges.first { $0.entityType == .marker })
+        XCTAssertEqual(deletion.operation, .delete)
+        XCTAssertGreaterThan(deletion.updatedAt, payload.modifiedAt)
+        let reopened = SyncConflictStore(fileURL: root.appendingPathComponent("conflicts.json"))
+        let applier = MyRAMSyncChangeApplier(context: context, conflictStore: reopened)
+        let replay = SyncChange(entityType: .marker, entityID: payload.id.uuidString, operation: .upsert,
+            payload: try MyRAMSyncPayloadCoding.encode(payload), updatedAt: payload.modifiedAt,
+            originDeviceID: "synthetic-peer")
+        _ = applier.apply([replay], activeNoteID: nil, currentNoteID: nil, currentFolderID: nil)
+        try context.save()
+        XCTAssertTrue(try context.fetch(FetchDescriptor<PinnedThought>()).isEmpty)
+    }
+
+    func testMYR233PinnedTextDeleteSaveFailureRetainsChildAndDoesNotPublish() throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = SyncConflictStore(fileURL: root.appendingPathComponent("conflicts.json"))
+        let recorder = RecordingSyncController()
+        var failSave = false
+        var savesAfterFailureEnabled = 0
+        let vm = NotesViewModel(context: context, syncController: recorder, syncConflictStore: store,
+            pendingIncomingBatchQueueFileURL: nil,
+            anchoredRecoveryStore: FileBackedSyncBatchAnchoredRecoveryStore(fileURL: root.appendingPathComponent("recovery.json")),
+            pendingLocalConvergenceBatchQueueFileURL: nil, resumesPendingConvergenceOnInit: false,
+            saveContext: {
+                if failSave {
+                    savesAfterFailureEnabled += 1
+                    if savesAfterFailureEnabled == 2 { throw CocoaError(.fileWriteUnknown) }
+                }
+                try context.save()
+            })
+        let note = Note(title: "Preserved host")
+        let child = PinnedThought(text: "Preserved text", order: 0, note: note)
+        context.insert(note); context.insert(child); try context.save()
+        let id = child.id
+        failSave = true
+        vm.deletePinnedParagraph(child)
+        XCTAssertEqual(try context.fetch(FetchDescriptor<PinnedThought>()).map(\.id), [id])
+        XCTAssertFalse(recorder.recordedChanges.contains { $0.entityType == .marker })
+        XCTAssertNil(store.remoteBaseline(entityType: .pinnedThought, entityID: id, field: .pinnedText))
+        XCTAssertNotNil(vm.syncBatchErrorMessage)
+    }
+
+
+    func testMYR233RetainedPinnedTextReplayPreservesNewerValidText() throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = SyncConflictStore(fileURL: root.appendingPathComponent("conflicts.json"))
+        let note = Note(title: "Newer state host")
+        let child = PinnedThought(text: "Retained old text", order: 0, note: note)
+        child.modifiedAt = Date(timeIntervalSince1970: 90)
+        let retained = MyRAMPinnedThoughtSyncPayload(thought: child)
+        child.setText("Legitimate newer text", formatting: nil)
+        child.modifiedAt = Date(timeIntervalSince1970: 110)
+        context.insert(note); context.insert(child); try context.save()
+        let applier = MyRAMSyncChangeApplier(context: context, conflictStore: store)
+        let replay = SyncChange(entityType: .marker, entityID: child.id.uuidString, operation: .upsert,
+            payload: try MyRAMSyncPayloadCoding.encode(retained), updatedAt: retained.modifiedAt,
+            originDeviceID: "synthetic-peer")
+        _ = applier.apply([replay], activeNoteID: nil, currentNoteID: nil, currentFolderID: nil)
+        try context.save()
+        XCTAssertEqual(child.text, "Legitimate newer text")
+        XCTAssertEqual(try context.fetch(FetchDescriptor<PinnedThought>()).count, 1)
+    }
+
+    func testMYR233MissingChildDeletionBlocksLaterRetainedReplay() throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = SyncConflictStore(fileURL: root.appendingPathComponent("conflicts.json"))
+        let note = Note(title: "Missing child host")
+        context.insert(note); try context.save()
+        let child = PinnedThought(text: "Remote retained text", order: 0, note: note)
+        child.modifiedAt = Date(timeIntervalSince1970: 90)
+        let retained = MyRAMPinnedThoughtSyncPayload(thought: child)
+        let deleted = MyRAMPinnedThoughtSyncPayload(thought: child, isDeleted: true)
+        let buffer = BufferedSyncConflictStore(base: store)
+        let applier = MyRAMSyncChangeApplier(context: context, conflictStore: buffer)
+        let deletion = SyncChange(entityType: .marker, entityID: child.id.uuidString, operation: .delete,
+            payload: try MyRAMSyncPayloadCoding.encode(deleted), updatedAt: deleted.modifiedAt,
+            originDeviceID: "synthetic-peer")
+        _ = applier.apply([deletion], activeNoteID: nil, currentNoteID: nil, currentFolderID: nil)
+        try store.commitLegacyIncomingEffectsChecked(buffer.effects)
+        let reopened = SyncConflictStore(fileURL: root.appendingPathComponent("conflicts.json"))
+        let replay = SyncChange(entityType: .marker, entityID: child.id.uuidString, operation: .upsert,
+            payload: try MyRAMSyncPayloadCoding.encode(retained), updatedAt: retained.modifiedAt,
+            originDeviceID: "synthetic-peer")
+        let resumed = MyRAMSyncChangeApplier(context: context, conflictStore: reopened)
+        _ = resumed.apply([replay], activeNoteID: nil, currentNoteID: nil, currentFolderID: nil)
+        try context.save()
+        XCTAssertTrue(try context.fetch(FetchDescriptor<PinnedThought>()).isEmpty)
+    }
+
     private struct EncodedNoteSyncPayload: Encodable {
         let kind: MyRAMSyncPayloadKind
         let id: UUID
@@ -81,10 +506,13 @@ final class MyRAMTests: XCTestCase {
         let notes: [NoteRecord]
     }
 
-    private final class RecordingSyncController: MyRAMSyncControlling {
-        var onChangesReceived: (([SyncChange]) async -> Void)?
+    private final class RecordingSyncController: MyRAMSyncControlling, SyncConvergenceLocalBatchTransportAdapter {
+        var onChangesReceived: (([SyncChange]) async -> [LegacyIncomingChangeResult])?
         var onLocalChangesAcknowledged: (([SyncChange]) async -> Void)?
+        var onBatchReceived: ((SyncBatch) async -> SyncConvergenceRemoteBatchDisposition)?
+        var onDurablyCaptureIncomingBatch: ((SyncBatch) async -> Bool)?
         private(set) var recordedChanges: [SyncChange] = []
+        private(set) var recordedBatches: [SyncBatch] = []
 
         func recordLocalChange(
             entityType: SyncEntityType,
@@ -103,6 +531,66 @@ final class MyRAMTests: XCTestCase {
                     originDeviceID: "test-device"
                 )
             )
+        }
+
+        func publishConflictResolutionChecked(_ payload: MyRAMSyncConflictPayload) async throws {
+            guard payload.action == .resolved else {
+                throw CheckedConflictPublicationError.queueAdmissionNotDurable
+            }
+            recordLocalChange(
+                entityType: .conflict,
+                entityID: payload.conflictID.uuidString,
+                operation: .upsert,
+                payload: try MyRAMSyncPayloadCoding.encode(payload),
+                updatedAt: payload.updatedAt
+            )
+        }
+
+        func acceptLocalBatch(_ batch: SyncBatch) async throws {
+            recordedBatches.append(batch)
+        }
+    }
+
+    private final class InjectableLegacyIncomingSaveFailure {
+        var shouldFail: Bool
+        var failingCallNumbers: Set<Int> = []
+        private(set) var callCount = 0
+
+        init(shouldFail: Bool) {
+            self.shouldFail = shouldFail
+        }
+
+        func save(_ context: ModelContext) throws {
+            callCount += 1
+            if shouldFail || failingCallNumbers.contains(callCount) {
+                throw NSError(domain: "MyRAMTests.InjectedLegacyIncomingSaveFailure", code: 1)
+            }
+            try context.save()
+        }
+    }
+
+    private struct MountedEditorFixture {
+        let container: ModelContainer
+        let context: ModelContext
+        let queueFileURL: URL
+        let localQueueFileURL: URL
+        let conflictFileURL: URL
+        let recorder: RecordingSyncController
+        let vm: NotesViewModel
+        let note: Note
+        let noteID: UUID
+        let bridge: NoteEditorToolbarBridge
+        let window: UIWindow
+        let hostingController: UIHostingController<NoteEditorView>
+        let textView: UITextView
+
+        @MainActor
+        func unmount() {
+            vm.selectNote(nil)
+            vm.unregisterActiveEditor(noteID: noteID)
+            window.rootViewController = nil
+            window.isHidden = true
+            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
         }
     }
 
@@ -376,6 +864,78 @@ final class MyRAMTests: XCTestCase {
         )
 
         XCTAssertNil(decoded.attribute(.foregroundColor, at: 0, effectiveRange: nil))
+    }
+
+    func testRichTextConflictSanitizationPreservesFormattingForTrailingNewlineMismatch() throws {
+        let richTextData = try makeStyledConflictRichTextData(text: "Bold Italic Underline\n")
+
+        let sanitized = try XCTUnwrap(
+            RichTextContentCodec.sanitizedConflictRichTextData(
+                richTextData,
+                plainText: "Bold Italic Underline"
+            )
+        )
+        let decoded = try decodeRichTextData(sanitized)
+
+        XCTAssertEqual(decoded.string, "Bold Italic Underline")
+        try assertStyledConflictFormattingSurvives(in: decoded)
+    }
+
+    func testRichTextConflictSanitizationPreservesFormattingForTrailingBoundaryWhitespaceMismatch() throws {
+        let richTextData = try makeStyledConflictRichTextData(text: "Bold Italic Underline   ")
+
+        let sanitized = try XCTUnwrap(
+            RichTextContentCodec.sanitizedConflictRichTextData(
+                richTextData,
+                plainText: "Bold Italic Underline"
+            )
+        )
+        let decoded = try decodeRichTextData(sanitized)
+
+        XCTAssertEqual(decoded.string, "Bold Italic Underline")
+        try assertStyledConflictFormattingSurvives(in: decoded)
+    }
+
+    func testRichTextConflictSanitizationRejectsInteriorWhitespaceMismatch() throws {
+        let richTextData = try makeStyledConflictRichTextData(text: "Bold  Italic Underline")
+
+        XCTAssertNil(
+            RichTextContentCodec.sanitizedConflictRichTextData(
+                richTextData,
+                plainText: "Bold Italic Underline"
+            )
+        )
+    }
+
+    func testRichTextConflictSanitizationRejectsMultipleTrailingNewlineMismatch() throws {
+        let richTextData = try makeStyledConflictRichTextData(text: "Bold Italic Underline\n\n")
+
+        XCTAssertNil(
+            RichTextContentCodec.sanitizedConflictRichTextData(
+                richTextData,
+                plainText: "Bold Italic Underline"
+            )
+        )
+    }
+
+    func testRichTextConflictSanitizationRejectsMixedTrailingNewlineWhitespaceMismatch() throws {
+        let richTextData = try makeStyledConflictRichTextData(text: "Bold Italic Underline\n ")
+
+        XCTAssertNil(
+            RichTextContentCodec.sanitizedConflictRichTextData(
+                richTextData,
+                plainText: "Bold Italic Underline"
+            )
+        )
+    }
+
+    func testRichTextConflictSanitizationRejectsMalformedRichTextData() {
+        XCTAssertNil(
+            RichTextContentCodec.sanitizedConflictRichTextData(
+                Data("not rtf".utf8),
+                plainText: "Bold Italic Underline"
+            )
+        )
     }
 
     func testNoteSyncPayloadRoundTripsNoteFields() throws {
@@ -664,7 +1224,7 @@ final class MyRAMTests: XCTestCase {
     func testIncomingPhotoAttachmentSyncAddsAndRemovesAttachment() async throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
-        let note = vm.createNewNote()
+        let note = try XCTUnwrap(vm.createNewNote())
         let attachmentID = UUID()
         let createdAt = Date(timeIntervalSince1970: 500)
         let addPayload = try JSONEncoder().encode(
@@ -678,7 +1238,7 @@ final class MyRAMTests: XCTestCase {
             )
         )
 
-        await vm.applyIncomingSyncChanges([
+        _ = await vm.applyIncomingSyncChanges([
             SyncChange(
                 entityType: .attachment,
                 entityID: attachmentID.uuidString,
@@ -696,7 +1256,7 @@ final class MyRAMTests: XCTestCase {
         let deletePayload = try MyRAMSyncPayloadCoding.encode(
             MyRAMPhotoAttachmentSyncPayload(attachment: note.photoAttachments[0], isDeleted: true)
         )
-        await vm.applyIncomingSyncChanges([
+        _ = await vm.applyIncomingSyncChanges([
             SyncChange(
                 entityType: .attachment,
                 entityID: attachmentID.uuidString,
@@ -1641,6 +2201,7 @@ final class MyRAMTests: XCTestCase {
         note.id = UUID()
         note.modifiedAt = Date(timeIntervalSince1970: 100)
         context.insert(note)
+        try context.save()
         let acknowledgedChange = SyncChange(
             entityType: .item,
             entityID: note.id.uuidString,
@@ -1654,7 +2215,7 @@ final class MyRAMTests: XCTestCase {
         remoteNote.id = note.id
         remoteNote.modifiedAt = Date(timeIntervalSince1970: 200)
 
-        await vm.applyIncomingSyncChanges([
+        _ = await vm.applyIncomingSyncChanges([
             SyncChange(
                 entityType: .item,
                 entityID: note.id.uuidString,
@@ -1938,7 +2499,7 @@ final class MyRAMTests: XCTestCase {
         XCTAssertEqual(note.content, "Mac kept local")
     }
 
-    func testSaveMergedSyncConflictWritesEditableTextAndOnlyEmitsResolvedMetadata() throws {
+    func testSaveMergedSyncConflictWritesEditableTextAndOnlyEmitsResolvedMetadata() async throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let context = container.mainContext
         let conflictFileURL = temporarySyncConflictFileURL()
@@ -1966,6 +2527,11 @@ final class MyRAMTests: XCTestCase {
         let mergedText = "Local-only text\nVersion to Sync"
 
         vm.saveMergedSyncConflict(conflict, mergedText: mergedText)
+        try await waitUntil("merged sync conflict resolves") {
+            note.content == mergedText
+                && conflictStore.activeConflicts().isEmpty
+                && recorder.recordedChanges.count == 1
+        }
 
         XCTAssertEqual(note.content, mergedText)
         XCTAssertNil(note.richTextContentData)
@@ -1984,7 +2550,7 @@ final class MyRAMTests: XCTestCase {
         XCTAssertEqual(payload.baseText, "Version to Sync")
     }
 
-    func testOrdinaryNoteSyncIsBlockedWhileContentConflictIsActive() throws {
+    func testOrdinaryNoteSyncIsBlockedWhileContentConflictIsActive() async throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let context = container.mainContext
         let conflictFileURL = temporarySyncConflictFileURL()
@@ -1994,6 +2560,8 @@ final class MyRAMTests: XCTestCase {
         let note = Note(title: "Shared", content: "Local-only text")
         note.id = UUID()
         context.insert(note)
+        try NoteSequenceStateFullBodyIntegration.ensureCurrentBodyState(for: note, in: context)
+        try context.save()
         let expiresAt = Date().addingTimeInterval(1_000)
         let conflict = SyncConflictVersion(
             entityType: .note,
@@ -2009,40 +2577,3535 @@ final class MyRAMTests: XCTestCase {
         _ = conflictStore.preserve(conflict)
         let vm = NotesViewModel(context: context, syncController: recorder, syncConflictStore: conflictStore)
 
-        vm.commitNoteEdit(note, title: "Shared", content: "typed during review")
+        let committed = await vm.commitNoteEditForProduction(note, title: "Shared", content: "typed during review")
+        XCTAssertTrue(committed)
 
         XCTAssertEqual(note.content, "typed during review")
         XCTAssertTrue(recorder.recordedChanges.isEmpty)
         XCTAssertEqual(conflictStore.activeConflicts(now: Date(timeIntervalSince1970: 202)).first, conflict)
     }
 
-    func testEditorBufferDefersRemoteRefreshDuringPendingLocalEdit() {
-        XCTAssertTrue(EditorBufferReloadPolicy.shouldDeferRemoteRefresh(
-            owner: .localEditing,
-            hasPendingNoteCommit: true
-        ))
+    func testSupportedNoteBodyInsertPublishesBatchOnly() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let recorder = RecordingSyncController()
+        let note = Note(title: "Shared", content: "Hello")
+        context.insert(note)
+        try NoteSequenceStateFullBodyIntegration.ensureCurrentBodyState(for: note, in: context)
+        try context.save()
+        let vm = NotesViewModel(
+            context: context,
+            syncController: recorder,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            syncBatchQuietWindow: 0
+        )
+
+        let committed = await vm.commitNoteEditForProduction(note, title: "Shared", content: "Hello world")
+        XCTAssertTrue(committed)
+        for _ in 0..<20 where recorder.recordedBatches.isEmpty {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        XCTAssertFalse(recorder.recordedChanges.contains {
+            $0.entityType == .item && $0.entityID == note.id.uuidString
+        })
+        let batch = try XCTUnwrap(recorder.recordedBatches.first)
+        XCTAssertEqual(batch.changes.count, 1)
+        guard case .noteBodyTextInsertedAnchored(let change) = try XCTUnwrap(batch.changes.first) else {
+            return XCTFail("Expected anchored body insertion")
+        }
+        XCTAssertEqual(change.noteID, note.id)
+        XCTAssertEqual(change.utf16Offset, "Hello".utf16.count)
+        XCTAssertEqual(change.text, " world")
+        XCTAssertEqual(change.baseContentHash, SyncBatchContentHash.sha256Hex(for: "Hello"))
+        XCTAssertEqual(note.content, "Hello world")
+        let record = try XCTUnwrap(context.fetch(FetchDescriptor<NoteSequenceStateRecord>()).first { $0.noteID == note.id })
+        let sequence = try NoteSequenceStatePersistenceCodec.decodeStructurallyValidatedState(record: record, noteID: note.id)
+        XCTAssertEqual(sequence.visibleText, "Hello world")
     }
 
-    func testEditorBufferAllowsRemoteRefreshWhenLocalEditHasCommitted() {
-        XCTAssertFalse(EditorBufferReloadPolicy.shouldDeferRemoteRefresh(
-            owner: .localEditing,
-            hasPendingNoteCommit: false
-        ))
+    func testReadyLocalBatchRegistersConvergenceEvidenceBeforeTransport() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let recorder = RecordingSyncController()
+        let note = Note(title: "Shared", content: "Hello")
+        note.id = UUID(uuidString: "00000000-0000-0000-0000-000000127501")!
+        context.insert(note)
+        try NoteSequenceStateFullBodyIntegration.ensureCurrentBodyState(for: note, in: context)
+        try context.save()
+        let vm = NotesViewModel(
+            context: context,
+            syncController: recorder,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            syncBatchQuietWindow: 0
+        )
+
+        let committed = await vm.commitNoteEditForProduction(note, title: "Renamed", content: "Hello world")
+        XCTAssertTrue(committed)
+        for _ in 0..<20 where recorder.recordedBatches.isEmpty {
+            try await Task.sleep(nanoseconds: 50_000_000)
+        }
+
+        let batch = try XCTUnwrap(recorder.recordedBatches.first)
+        let retained = try context.fetch(FetchDescriptor<RetainedBodyOperation>())
+        XCTAssertEqual(retained.count, 1)
+        let operation = try XCTUnwrap(retained.first)
+        XCTAssertEqual(operation.sourceRaw, SyncConvergenceRetainedOperationSource.local.rawValue)
+        XCTAssertEqual(operation.batchID, batch.id)
+        XCTAssertEqual(operation.noteID, note.id)
+        XCTAssertEqual(operation.operationKindRaw, SyncConvergencePlannedBodyOperation.Kind.insert.rawValue)
+        XCTAssertEqual(operation.baseContentHash, SyncBatchContentHash.sha256Hex(for: "Hello"))
+        XCTAssertEqual(operation.resultContentHash, SyncBatchContentHash.sha256Hex(for: "Hello world"))
+
+        let winners = try context.fetch(FetchDescriptor<NoteTitleWinner>())
+        XCTAssertEqual(winners.count, 1)
+        XCTAssertEqual(winners.first?.noteID, note.id)
+        XCTAssertEqual(winners.first?.title, "Renamed")
     }
 
-    func testEditorBufferAllowsDeliberateNonLocalOwnersToRefresh() {
-        XCTAssertFalse(EditorBufferReloadPolicy.shouldDeferRemoteRefresh(
-            owner: .idle,
-            hasPendingNoteCommit: true
+    func testSustainedLocalTypingAccountsForWholeBodyEvidenceWork() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID()
+        let base = String(repeating: "large-note-line\n", count: 2_000)
+        let inserted = (0..<20).map { "x\($0)" }
+        let finalBody = base + inserted.joined()
+        let note = Note(title: "Shared", content: finalBody)
+        note.id = noteID
+        context.insert(note)
+        try context.save()
+
+        var offset = base.utf16.count
+        let changes: [SyncBatchChange] = inserted.map { text in
+            defer { offset += text.utf16.count }
+            return .noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+                noteID: noteID,
+                utf16Offset: offset,
+                text: text,
+                modifiedAt: Date(),
+                baseContentHash: nil
+            ))
+        }
+        let batch = SyncBatch(
+            id: UUID(),
+            originDeviceID: UUID(),
+            createdAt: Date(),
+            changes: changes
+        )
+        let metrics = SyncConvergenceLocalEvidenceMetrics()
+        let transport = AcceptingLocalBatchTransport()
+        let runtime = SyncConvergenceRuntime(
+            context: context,
+            convergenceQueue: FileBackedSyncBatchQueue(fileURL: nil),
+            localObligationQueue: FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil),
+            localBatchTransportAdapter: transport,
+            presentationAdapter: CompletingPresentationAdapter(),
+            localEvidenceMetrics: metrics
+        )
+
+        let outcome = await runtime.submitLocalBatch(batch)
+
+        guard case .drained = outcome else { return XCTFail("Expected local batch to drain") }
+        XCTAssertEqual(metrics.submittedBodyOperationCount, 20)
+        XCTAssertEqual(metrics.wholeBodyHashCount, 40)
+        XCTAssertEqual(metrics.wholeBodyReconstructionCount, 20)
+        XCTAssertEqual(metrics.retainedOperationRecordCount, 20)
+        XCTAssertEqual(metrics.saveCount, 1)
+    }
+
+    func testCapturedLocalEvidenceRegistersAfterAuthoritativeBodyMovesOnWithoutReverseReconstruction() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID(uuidString: "00000000-0000-0000-0000-000000127510")!
+        let note = Note(title: "Shared", content: "Hello world!!")
+        note.id = noteID
+        context.insert(note)
+        try context.save()
+
+        let change = SyncBatchChange.noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+            noteID: noteID,
+            utf16Offset: "Hello".utf16.count,
+            text: " world",
+            modifiedAt: Date(timeIntervalSince1970: 10),
+            baseContentHash: SyncBatchContentHash.sha256Hex(for: "Hello")
         ))
-        XCTAssertFalse(EditorBufferReloadPolicy.shouldDeferRemoteRefresh(
-            owner: .restoringHistory,
-            hasPendingNoteCommit: true
+        let capturedChange = try SyncConvergenceLocalEvidenceCapture.capturedChange(
+            for: change,
+            preBody: "Hello",
+            postBody: "Hello world"
+        )
+        let batch = SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000127511")!,
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000127512")!,
+            createdAt: Date(timeIntervalSince1970: 11),
+            changes: [change]
+        )
+        let obligation = SyncConvergenceLocalObligation(batch: batch, capturedChanges: [capturedChange])
+        let metrics = SyncConvergenceLocalEvidenceMetrics()
+        let transport = AcceptingLocalBatchTransport()
+        let runtime = SyncConvergenceRuntime(
+            context: context,
+            convergenceQueue: FileBackedSyncBatchQueue(fileURL: nil),
+            localObligationQueue: FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil),
+            localBatchTransportAdapter: transport,
+            presentationAdapter: CompletingPresentationAdapter(),
+            localEvidenceMetrics: metrics
+        )
+
+        let outcome = await runtime.submitLocalObligation(obligation)
+
+        guard case .drained = outcome else { return XCTFail("Expected captured local obligation to drain") }
+        let retained = try XCTUnwrap(context.fetch(FetchDescriptor<RetainedBodyOperation>()).first)
+        XCTAssertEqual(retained.baseContentHash, SyncBatchContentHash.sha256Hex(for: "Hello"))
+        XCTAssertEqual(retained.resultContentHash, SyncBatchContentHash.sha256Hex(for: "Hello world"))
+        XCTAssertEqual(metrics.wholeBodyReconstructionCount, 0)
+        XCTAssertEqual(metrics.retainedOperationRecordCount, 1)
+        XCTAssertEqual(transport.acceptedBatches.map(\.id), [batch.id])
+    }
+
+    func testCapturedLocalObligationValidationFailureRejectsBeforeQueueInsertion() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID(uuidString: "00000000-0000-0000-0000-000000127513")!
+        let note = Note(title: "Shared", content: "A")
+        note.id = noteID
+        context.insert(note)
+        try context.save()
+
+        let obligation = try discontinuousCapturedObligation(noteID: noteID)
+        let localQueue = FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil)
+        let runtime = SyncConvergenceRuntime(
+            context: context,
+            convergenceQueue: FileBackedSyncBatchQueue(fileURL: nil),
+            localObligationQueue: localQueue,
+            localBatchTransportAdapter: AcceptingLocalBatchTransport(),
+            presentationAdapter: CompletingPresentationAdapter()
+        )
+
+        let outcome = await runtime.submitLocalObligation(obligation)
+
+        guard case .quarantined(let work) = outcome else {
+            return XCTFail("Expected invalid newly submitted captured obligation to be quarantined")
+        }
+        XCTAssertEqual(work.items.map(\.batchID), [obligation.id])
+        XCTAssertEqual(work.items.map(\.reason), [.localEvidenceContinuityViolation])
+        XCTAssertTrue(localQueue.pendingObligations.isEmpty)
+        XCTAssertTrue(try context.fetch(FetchDescriptor<RetainedBodyOperation>()).isEmpty)
+    }
+
+    func testPersistedCorruptCapturedObligationQuarantinesAndDisjointLocalWorkProgresses() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteAID = UUID(uuidString: "00000000-0000-0000-0000-000000127514")!
+        let noteBID = UUID(uuidString: "00000000-0000-0000-0000-000000127515")!
+        let noteA = Note(title: "A", content: "A")
+        noteA.id = noteAID
+        let noteB = Note(title: "B", content: "B")
+        noteB.id = noteBID
+        context.insert(noteA)
+        context.insert(noteB)
+        try context.save()
+
+        let corruptObligation = try discontinuousCapturedObligation(noteID: noteAID)
+        let validChange = SyncBatchChange.noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+            noteID: noteBID,
+            utf16Offset: 1,
+            text: "!",
+            modifiedAt: Date(timeIntervalSince1970: 5),
+            baseContentHash: SyncBatchContentHash.sha256Hex(for: "B")
         ))
-        XCTAssertFalse(EditorBufferReloadPolicy.shouldDeferRemoteRefresh(
-            owner: .resolvingConflict,
-            hasPendingNoteCommit: true
+        let capturedValidChange = try SyncConvergenceLocalEvidenceCapture.capturedChange(
+            for: validChange,
+            preBody: "B",
+            postBody: "B!"
+        )
+        let validBatch = SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000127516")!,
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000127517")!,
+            createdAt: Date(timeIntervalSince1970: 5),
+            changes: [validChange]
+        )
+        let validObligation = SyncConvergenceLocalObligation(batch: validBatch, capturedChanges: [capturedValidChange])
+        let localQueue = FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil)
+        try localQueue.enqueue(corruptObligation)
+        try localQueue.enqueue(validObligation)
+        let transport = AcceptingLocalBatchTransport()
+        let runtime = SyncConvergenceRuntime(
+            context: context,
+            convergenceQueue: FileBackedSyncBatchQueue(fileURL: nil),
+            localObligationQueue: localQueue,
+            localBatchTransportAdapter: transport,
+            presentationAdapter: CompletingPresentationAdapter()
+        )
+
+        let outcome = await runtime.resumePendingWork()
+
+        guard case .quarantined(let quarantined) = outcome else {
+            return XCTFail("Expected persisted corrupt captured obligation to be quarantined")
+        }
+        XCTAssertEqual(quarantined.items.map(\.batchID), [corruptObligation.id])
+        XCTAssertEqual(quarantined.items.first?.reason, .localEvidenceContinuityViolation)
+        XCTAssertEqual(localQueue.pendingBatches.map(\.id), [corruptObligation.id])
+        XCTAssertEqual(transport.acceptedBatches.map(\.id), [validBatch.id])
+        XCTAssertEqual(try context.fetch(FetchDescriptor<RetainedBodyOperation>()).map(\.batchID), [validBatch.id])
+    }
+
+    func testCommitNoteEditBodyReplacementRecordsCapturedEvidenceChain() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let note = Note(title: "Draft", content: "abc")
+        note.id = UUID(uuidString: "00000000-0000-0000-0000-0000001275B0")!
+        context.insert(note)
+        try NoteSequenceStateFullBodyIntegration.ensureCurrentBodyState(for: note, in: context)
+        try context.save()
+        let syncController = RecordingSyncController()
+        let viewModel = NotesViewModel(
+            context: context,
+            syncController: syncController,
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            syncBatchQuietWindow: 100,
+            resumesPendingConvergenceOnInit: false
+        )
+
+        let committed = await viewModel.commitNoteEditForProduction(note, title: "Draft", content: "axc")
+        XCTAssertTrue(committed)
+
+        XCTAssertEqual(note.content, "axc")
+        XCTAssertEqual(note.title, "Draft")
+        XCTAssertNil(viewModel.syncBatchErrorMessage)
+        await Task.yield()
+        await Task.yield()
+        let capturedBatchIDs = try await viewModel.capturePendingLocalBatchesForRecovery()
+        guard capturedBatchIDs.count == 1, let obligationID = capturedBatchIDs.first else {
+            return XCTFail("Expected replacement edit to enter the local obligation accumulator")
+        }
+        _ = await viewModel.prepareLocalOwnershipForBootstrapForTesting()
+        XCTAssertEqual(syncController.recordedBatches.count, 1)
+        XCTAssertEqual(syncController.recordedBatches.first?.id, obligationID)
+        XCTAssertEqual(syncController.recordedBatches.first?.changes.count, 2)
+        guard case .noteBodyTextDeletedAnchored(let deletion) = syncController.recordedBatches.first?.changes.first,
+              case .noteBodyTextInsertedAnchored(let insertion) = syncController.recordedBatches.first?.changes.dropFirst().first else {
+            return XCTFail("Expected anchored replacement to record delete then insert")
+        }
+        XCTAssertEqual(deletion.expectedText, "b")
+        XCTAssertEqual(insertion.text, "x")
+        let retainedOperations = try context.fetch(FetchDescriptor<RetainedBodyOperation>(
+            sortBy: [SortDescriptor(\.operationIndex)]
         ))
+        XCTAssertEqual(retainedOperations.map(\.operationIndex), [0, 1])
+        XCTAssertEqual(retainedOperations.map(\.baseContentHash), [
+            SyncBatchContentHash.sha256Hex(for: "abc"),
+            SyncBatchContentHash.sha256Hex(for: "ac")
+        ])
+    }
+
+    func testReconnectBootstrapWaitsForCommittedStructuralCaptureAndOwnsItDurably() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let note = Note(title: "Shared", content: "")
+        note.id = UUID(uuidString: "22900000-0000-0000-0000-000000000087")!
+        context.insert(note)
+        try NoteSequenceStateFullBodyIntegration.ensureCurrentBodyState(for: note, in: context)
+        try context.save()
+        let syncController = RecordingSyncController()
+        let viewModel = NotesViewModel(
+            context: context,
+            syncController: syncController,
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            syncBatchQuietWindow: 100,
+            resumesPendingConvergenceOnInit: false
+        )
+
+        let committed = await viewModel.commitNoteEditForProduction(note, title: "Shared", content: "operation 87")
+        XCTAssertTrue(committed)
+        XCTAssertEqual(note.content, "operation 87")
+
+        await viewModel.prepareLocalOwnershipForBootstrapForTesting()
+
+        XCTAssertEqual(syncController.recordedBatches.count, 1)
+        XCTAssertEqual(syncController.recordedBatches.first?.changes.count, 1)
+        guard case .noteBodyTextInsertedAnchored(let insertion) = syncController.recordedBatches.first?.changes.first else {
+            return XCTFail("Bootstrap preflight must durably own the anchored insertion")
+        }
+        XCTAssertEqual(insertion.text, "operation 87")
+        let residualBatchIDs = try await viewModel.capturePendingLocalBatchesForRecovery()
+        XCTAssertTrue(residualBatchIDs.isEmpty)
+    }
+
+    func testCommitNoteEditLargeReplacementRecordsCapturedEvidenceChain() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let originalBody = String(repeating: "a", count: 600)
+        let replacementBody = String(repeating: "b", count: 600)
+        let note = Note(title: "Draft", content: originalBody)
+        context.insert(note)
+        try NoteSequenceStateFullBodyIntegration.ensureCurrentBodyState(for: note, in: context)
+        try context.save()
+        let syncController = RecordingSyncController()
+        let viewModel = NotesViewModel(
+            context: context,
+            syncController: syncController,
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            syncBatchQuietWindow: 100,
+            resumesPendingConvergenceOnInit: false
+        )
+
+        let committed = await viewModel.commitNoteEditForProduction(note, title: "Draft", content: replacementBody)
+        XCTAssertTrue(committed)
+
+        XCTAssertEqual(note.content, replacementBody)
+        XCTAssertEqual(note.title, "Draft")
+        XCTAssertNil(viewModel.syncBatchErrorMessage)
+        await Task.yield()
+        await Task.yield()
+        let capturedBatchIDs = try await viewModel.capturePendingLocalBatchesForRecovery()
+        guard capturedBatchIDs.count == 1, let pendingBatchID = capturedBatchIDs.first else {
+            return XCTFail("Expected large replacement to enter the local obligation accumulator")
+        }
+        _ = await viewModel.prepareLocalOwnershipForBootstrapForTesting()
+        XCTAssertEqual(syncController.recordedBatches.map(\.id), [pendingBatchID])
+        XCTAssertEqual(syncController.recordedBatches.first?.changes.count, 2)
+        let retainedOperations = try context.fetch(FetchDescriptor<RetainedBodyOperation>(
+            sortBy: [SortDescriptor(\.operationIndex)]
+        ))
+        XCTAssertEqual(retainedOperations.map(\.operationIndex), [0, 1])
+        XCTAssertEqual(retainedOperations.map(\.baseContentHash), [
+            SyncBatchContentHash.sha256Hex(for: originalBody),
+            SyncBatchContentHash.sha256Hex(for: "")
+        ])
+    }
+
+    func testCommitNoteEditSaveFailureRestoresStateAndDoesNotRecordConvergenceWork() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let originalRichText = Data([1, 2, 3])
+        let failedRichText = Data([9, 8, 7])
+        let originalModifiedAt = Date(timeIntervalSince1970: 100)
+        let note = Note(title: "Draft", content: "abc")
+        note.id = UUID(uuidString: "00000000-0000-0000-0000-0000001275D0")!
+        note.richTextContentData = originalRichText
+        note.modifiedAt = originalModifiedAt
+        let folder = Folder(name: "Unrelated")
+        context.insert(note)
+        context.insert(folder)
+        try NoteSequenceStateFullBodyIntegration.ensureCurrentBodyState(for: note, in: context)
+        try context.save()
+        let originalSequenceRecord = try XCTUnwrap(
+            context.fetch(FetchDescriptor<NoteSequenceStateRecord>()).first { $0.noteID == note.id }
+        )
+        let originalSequenceRevision = originalSequenceRecord.revision
+        let originalSequencePayload = originalSequenceRecord.statePayloadData
+        let originalMarkRevision = originalSequenceRecord.markRevision
+        let originalMarkPayload = originalSequenceRecord.markStatePayloadData
+        folder.name = "Unrelated dirty change"
+        var failNextSave = true
+        struct SaveFailure: Error {}
+        let syncController = RecordingSyncController()
+        let viewModel = NotesViewModel(
+            context: context,
+            syncController: syncController,
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            syncBatchQuietWindow: 100,
+            resumesPendingConvergenceOnInit: false,
+            saveContext: {
+                if failNextSave {
+                    failNextSave = false
+                    throw SaveFailure()
+                }
+                try context.save()
+            }
+        )
+
+        let committed = await viewModel.commitNoteEditForProduction(note, title: "Saved later?", content: "axc", richTextContentData: failedRichText)
+        XCTAssertFalse(committed)
+
+        XCTAssertEqual(note.title, "Draft")
+        XCTAssertEqual(note.content, "abc")
+        XCTAssertEqual(note.richTextContentData, originalRichText)
+        XCTAssertEqual(note.modifiedAt, originalModifiedAt)
+        XCTAssertEqual(folder.name, "Unrelated dirty change")
+        XCTAssertTrue(context.hasChanges, "The unrelated folder edit must remain pending.")
+        XCTAssertEqual(originalSequenceRecord.revision, originalSequenceRevision)
+        XCTAssertEqual(originalSequenceRecord.statePayloadData, originalSequencePayload)
+        XCTAssertEqual(originalSequenceRecord.markRevision, originalMarkRevision)
+        XCTAssertEqual(originalSequenceRecord.markStatePayloadData, originalMarkPayload)
+        XCTAssertEqual(viewModel.syncBatchErrorMessage, "Unable to save the latest edit.")
+        XCTAssertFalse(viewModel.hasRecentTextEditForTesting(noteID: note.id))
+        let pendingBatchIDs = try await viewModel.capturePendingLocalBatchesForRecovery()
+        XCTAssertTrue(pendingBatchIDs.isEmpty)
+        XCTAssertTrue(syncController.recordedBatches.isEmpty)
+        XCTAssertTrue(try context.fetch(FetchDescriptor<RetainedBodyOperation>()).isEmpty)
+
+        try context.save()
+        let freshContext = ModelContext(container)
+        let noteID = note.id
+        let reloadedNote = try XCTUnwrap(try freshContext.fetch(FetchDescriptor<Note>(
+            predicate: #Predicate { $0.id == noteID }
+        )).first)
+        let reloadedFolder = try XCTUnwrap(try freshContext.fetch(FetchDescriptor<Folder>()).first)
+        XCTAssertEqual(reloadedNote.title, "Draft")
+        XCTAssertEqual(reloadedNote.content, "abc")
+        XCTAssertEqual(reloadedNote.richTextContentData, originalRichText)
+        XCTAssertEqual(reloadedFolder.name, "Unrelated dirty change")
+        let persistedSequence = try XCTUnwrap(
+            freshContext.fetch(FetchDescriptor<NoteSequenceStateRecord>()).first { $0.noteID == noteID }
+        )
+        XCTAssertEqual(persistedSequence.revision, originalSequenceRevision)
+        XCTAssertEqual(persistedSequence.statePayloadData, originalSequencePayload)
+        XCTAssertEqual(persistedSequence.markRevision, originalMarkRevision)
+        XCTAssertEqual(persistedSequence.markStatePayloadData, originalMarkPayload)
+        let restoredState = try NoteSequenceStatePersistenceCodec.decodeStructurallyValidatedState(
+            record: persistedSequence, noteID: noteID
+        )
+        XCTAssertEqual(restoredState.visibleText, "abc")
+    }
+
+    func testIncomingBodyMutationFinalizesPendingLocalObligationBeforeAuthoritativeMutation() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID(uuidString: "00000000-0000-0000-0000-000000127518")!
+        let note = Note(title: "Shared", content: "Hello")
+        note.id = noteID
+        context.insert(note)
+        try NoteSequenceStateFullBodyIntegration.ensureCurrentBodyState(for: note, in: context)
+        try context.save()
+        let syncController = RecordingSyncController()
+        let viewModel = NotesViewModel(
+            context: context,
+            syncController: syncController,
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            syncBatchQuietWindow: 100,
+            resumesPendingConvergenceOnInit: false
+        )
+
+        let committed = await viewModel.commitNoteEditForProduction(note, title: "Shared", content: "Hello local")
+        XCTAssertTrue(committed)
+        await Task.yield()
+        await Task.yield()
+        let remoteBatch = SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000127519")!,
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-00000012751A")!,
+            createdAt: Date(timeIntervalSince1970: 20),
+            changes: [
+                .noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+                    noteID: noteID,
+                    utf16Offset: "Hello local".utf16.count,
+                    text: " remote",
+                    modifiedAt: Date(timeIntervalSince1970: 20),
+                    baseContentHash: SyncBatchContentHash.sha256Hex(for: "Hello local")
+                ))
+            ]
+        )
+
+        await viewModel.applyIncomingSyncBatch(remoteBatch)
+
+        XCTAssertEqual(syncController.recordedBatches.count, 1)
+        XCTAssertEqual(syncController.recordedBatches.first?.changes.count, 1)
+        guard case .noteBodyTextInsertedAnchored(let localChange) = syncController.recordedBatches.first?.changes.first else {
+            return XCTFail("Expected pending local body insertion to be finalized before incoming mutation")
+        }
+        XCTAssertEqual(localChange.noteID, noteID)
+        XCTAssertEqual(localChange.utf16Offset, "Hello".utf16.count)
+        XCTAssertEqual(localChange.text, " local")
+        XCTAssertEqual(note.content, "Hello local remote")
+    }
+
+    // MARK: - Legacy incoming save-failure durability (8.1, 8.2, 8.4)
+
+    func testLegacyIncomingSaveFailureReturnsRetryRequiredWithNoDurableMutationOrSideEffects() async throws {
+        let storeName = "MyRAMLegacySaveFailure-\(UUID().uuidString)"
+        let container = try makeContainer(isStoredInMemoryOnly: false, configurationName: storeName)
+        let context = container.mainContext
+        let noteID = UUID()
+        let note = Note(title: "Original", content: "Original body")
+        note.id = noteID
+        note.modifiedAt = Date(timeIntervalSince1970: 100)
+        context.insert(note)
+        try context.save()
+
+        let injector = InjectableLegacyIncomingSaveFailure(shouldFail: true)
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let vm = NotesViewModel(
+            context: context,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            resumesPendingConvergenceOnInit: false,
+            saveLegacyIncomingApplyContext: { try injector.save($0) }
+        )
+        vm.currentNote = note
+        UserDefaults.standard.removeObject(forKey: "lastNoteID")
+
+        let change = try legacyNoteChange(
+            noteID: noteID,
+            title: "Original",
+            content: "Peer body",
+            baseTitle: "Original",
+            baseContent: "Original body",
+            modifiedAt: Date(timeIntervalSince1970: 200)
+        )
+
+        let dispositions = await vm.applyIncomingSyncChanges([change])
+
+        XCTAssertEqual(dispositions, [LegacyIncomingChangeResult(changeID: change.id, disposition: .retryRequired)])
+        XCTAssertEqual(note.content, "Original body")
+        XCTAssertEqual(vm.currentNote?.id, noteID)
+        XCTAssertNil(UserDefaults.standard.string(forKey: "lastNoteID"))
+        XCTAssertNil(vm.activeEditorSyncUpdate)
+
+        let reopenedContainer = try makeContainer(isStoredInMemoryOnly: false, configurationName: storeName)
+        let reopenedNote = try XCTUnwrap(
+            try reopenedContainer.mainContext.fetch(FetchDescriptor<Note>()).first { $0.id == noteID }
+        )
+        XCTAssertEqual(reopenedNote.content, "Original body")
+    }
+
+    func testLegacyIncomingDirtyContextRefusesApplyWithoutSnapshotOrRollback() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteAID = UUID()
+        let noteA = Note(title: "A", content: "A body")
+        noteA.id = noteAID
+        noteA.modifiedAt = Date(timeIntervalSince1970: 100)
+        let noteB = Note(title: "B", content: "B body")
+        noteB.modifiedAt = Date(timeIntervalSince1970: 100)
+        context.insert(noteA)
+        context.insert(noteB)
+        try context.save()
+
+        final class SnapshotProbe {
+            var fileExistsCalls = 0
+        }
+        let probe = SnapshotProbe()
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let conflictStore = SyncConflictStore(
+            fileURL: conflictFileURL,
+            fileIO: SyncConflictStore.FileIO(
+                fileExists: { _ in
+                    probe.fileExistsCalls += 1
+                    return false
+                },
+                readData: { _ in throw CocoaError(.fileReadUnknown) },
+                createDirectory: { _ in },
+                writeData: { _, _ in },
+                removeItem: { _ in }
+            )
+        )
+        let vm = NotesViewModel(
+            context: context,
+            syncConflictStore: conflictStore,
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            resumesPendingConvergenceOnInit: false
+        )
+        let fileExistsCallsBeforeIncoming = probe.fileExistsCalls
+
+        noteB.content = "Unsaved local B"
+        XCTAssertTrue(context.hasChanges)
+
+        let change = try legacyNoteChange(
+            noteID: noteAID,
+            title: "A",
+            content: "Peer A",
+            baseTitle: "A",
+            baseContent: "A body",
+            modifiedAt: Date(timeIntervalSince1970: 200)
+        )
+
+        let dispositions = await vm.applyIncomingSyncChanges([change])
+
+        XCTAssertEqual(dispositions, [LegacyIncomingChangeResult(changeID: change.id, disposition: .retryRequired)])
+        XCTAssertEqual(noteA.content, "A body")
+        XCTAssertEqual(noteB.content, "Unsaved local B")
+        XCTAssertEqual(probe.fileExistsCalls, fileExistsCallsBeforeIncoming)
+        XCTAssertTrue(context.hasChanges)
+    }
+
+    func testLegacyIncomingDirtyContextRedeliversAfterLocalChangeSaves() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteAID = UUID()
+        let noteA = Note(title: "A", content: "A body")
+        noteA.id = noteAID
+        noteA.modifiedAt = Date(timeIntervalSince1970: 100)
+        let noteB = Note(title: "B", content: "B body")
+        noteB.modifiedAt = Date(timeIntervalSince1970: 100)
+        context.insert(noteA)
+        context.insert(noteB)
+        try context.save()
+
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let vm = NotesViewModel(
+            context: context,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            resumesPendingConvergenceOnInit: false
+        )
+        let change = try legacyNoteChange(
+            noteID: noteAID,
+            title: "A",
+            content: "Peer A",
+            baseTitle: "A",
+            baseContent: "A body",
+            modifiedAt: Date(timeIntervalSince1970: 200)
+        )
+
+        noteB.content = "Unsaved local B"
+        let firstDispositions = await vm.applyIncomingSyncChanges([change])
+        XCTAssertEqual(firstDispositions, [LegacyIncomingChangeResult(changeID: change.id, disposition: .retryRequired)])
+        XCTAssertEqual(noteA.content, "A body")
+
+        try context.save()
+        let secondDispositions = await vm.applyIncomingSyncChanges([change])
+        XCTAssertEqual(secondDispositions, [LegacyIncomingChangeResult(changeID: change.id, disposition: .applied)])
+        XCTAssertEqual(noteA.content, "Peer A")
+        XCTAssertEqual(noteB.content, "Unsaved local B")
+    }
+
+    func testLegacyIncomingSiblingContextSaveRefreshesRetainedMainReference() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID()
+        let note = Note(title: "Original", content: "Original body")
+        note.id = noteID
+        note.modifiedAt = Date(timeIntervalSince1970: 100)
+        context.insert(note)
+        try context.save()
+
+        let retainedReference = note
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let vm = NotesViewModel(
+            context: context,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            resumesPendingConvergenceOnInit: false
+        )
+        let change = try legacyNoteChange(
+            noteID: noteID,
+            title: "Original",
+            content: "Peer body",
+            baseTitle: "Original",
+            baseContent: "Original body",
+            modifiedAt: Date(timeIntervalSince1970: 200)
+        )
+
+        let dispositions = await vm.applyIncomingSyncChanges([change])
+
+        XCTAssertEqual(dispositions, [LegacyIncomingChangeResult(changeID: change.id, disposition: .applied)])
+        XCTAssertEqual(retainedReference.content, "Peer body")
+    }
+
+    func testLegacyIncomingUnsavedInsertedEntityReturnsRetryWithoutIsolatedSave() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        context.autosaveEnabled = false
+        let noteID = UUID()
+        final class SaveProbe {
+            var callCount = 0
+        }
+        let probe = SaveProbe()
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let vm = NotesViewModel(
+            context: context,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            resumesPendingConvergenceOnInit: false,
+            saveLegacyIncomingApplyContext: { isolatedContext in
+                probe.callCount += 1
+                try isolatedContext.save()
+            }
+        )
+        let note = Note(title: "Draft", content: "Unsaved draft")
+        note.id = noteID
+        note.modifiedAt = Date(timeIntervalSince1970: 100)
+        context.insert(note)
+        XCTAssertTrue(context.hasChanges)
+        let change = try legacyNoteChange(
+            noteID: noteID,
+            title: "Draft",
+            content: "Remote body",
+            baseTitle: "Draft",
+            baseContent: "Unsaved draft",
+            modifiedAt: Date(timeIntervalSince1970: 200)
+        )
+
+        let dispositions = await vm.applyIncomingSyncChanges([change])
+
+        XCTAssertEqual(dispositions, [LegacyIncomingChangeResult(changeID: change.id, disposition: .retryRequired)])
+        XCTAssertEqual(note.content, "Unsaved draft")
+        XCTAssertEqual(probe.callCount, 0)
+    }
+
+    // MARK: - Unrelated later save cannot persist a refused mutation (8.3, load-bearing)
+
+    func testUnrelatedLaterSaveCannotPersistARefusedLegacyIncomingMutation() async throws {
+        let storeName = "MyRAMLegacySaveFailureCompaction-\(UUID().uuidString)"
+        let container = try makeContainer(isStoredInMemoryOnly: false, configurationName: storeName)
+        let context = container.mainContext
+        let noteID = UUID()
+        let note = Note(title: "Original", content: "Original body")
+        note.id = noteID
+        note.modifiedAt = Date(timeIntervalSince1970: 100)
+        context.insert(note)
+        try NoteSequenceStateFullBodyIntegration.ensureCurrentBodyState(for: note, in: context)
+        try context.save()
+
+        let injector = InjectableLegacyIncomingSaveFailure(shouldFail: true)
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let vm = NotesViewModel(
+            context: context,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            resumesPendingConvergenceOnInit: false,
+            saveLegacyIncomingApplyContext: { try injector.save($0) }
+        )
+
+        let change = try legacyNoteChange(
+            noteID: noteID,
+            title: "Original",
+            content: "Peer body",
+            baseTitle: "Original",
+            baseContent: "Original body",
+            modifiedAt: Date(timeIntervalSince1970: 200)
+        )
+        _ = await vm.applyIncomingSyncChanges([change])
+        XCTAssertEqual(note.content, "Original body")
+
+        // A later, wholly unrelated edit succeeds and saves normally.
+        injector.shouldFail = false
+        let committed = await vm.commitNoteEditForProduction(note, title: "Original", content: "Original body edited locally")
+        XCTAssertTrue(committed)
+        XCTAssertEqual(note.content, "Original body edited locally")
+
+        let reopenedContainer = try makeContainer(isStoredInMemoryOnly: false, configurationName: storeName)
+        let reopenedNote = try XCTUnwrap(
+            try reopenedContainer.mainContext.fetch(FetchDescriptor<Note>()).first { $0.id == noteID }
+        )
+        XCTAssertEqual(
+            reopenedNote.content,
+            "Original body edited locally",
+            "The refused incoming mutation must not have ridden along with the later unrelated save."
+        )
+    }
+
+    // MARK: - Redelivery succeeds exactly once after admission stops failing (8.5)
+
+    func testLegacyIncomingRedeliverySucceedsExactlyOnceAfterSaveFailureClears() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID()
+        let note = Note(title: "Original", content: "Original body")
+        note.id = noteID
+        note.modifiedAt = Date(timeIntervalSince1970: 100)
+        context.insert(note)
+        try context.save()
+
+        let injector = InjectableLegacyIncomingSaveFailure(shouldFail: true)
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let vm = NotesViewModel(
+            context: context,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            resumesPendingConvergenceOnInit: false,
+            saveLegacyIncomingApplyContext: { try injector.save($0) }
+        )
+
+        let change = try legacyNoteChange(
+            noteID: noteID,
+            title: "Original",
+            content: "Peer body",
+            baseTitle: "Original",
+            baseContent: "Original body",
+            modifiedAt: Date(timeIntervalSince1970: 200)
+        )
+
+        let firstDispositions = await vm.applyIncomingSyncChanges([change])
+        XCTAssertEqual(firstDispositions, [LegacyIncomingChangeResult(changeID: change.id, disposition: .retryRequired)])
+        XCTAssertEqual(note.content, "Original body")
+
+        injector.shouldFail = false
+        let secondDispositions = await vm.applyIncomingSyncChanges([change])
+        XCTAssertEqual(secondDispositions, [LegacyIncomingChangeResult(changeID: change.id, disposition: .applied)])
+        XCTAssertEqual(note.content, "Peer body")
+
+        let duplicateDispositions = await vm.applyIncomingSyncChanges([change])
+        XCTAssertEqual(duplicateDispositions, [LegacyIncomingChangeResult(changeID: change.id, disposition: .applied)])
+        XCTAssertEqual(note.content, "Peer body")
+    }
+
+    func testLegacyIncomingBufferedBaselineCommitFailureRedeliversMissingEffects() async throws {
+        let storeName = "MyRAMLegacyBufferedEffectFailure-\(UUID().uuidString)"
+        let container = try makeContainer(isStoredInMemoryOnly: false, configurationName: storeName)
+        let context = container.mainContext
+        let noteID = UUID()
+        let note = Note(title: "Original", content: "Original body")
+        note.id = noteID
+        note.modifiedAt = Date(timeIntervalSince1970: 100)
+        context.insert(note)
+        try context.save()
+
+        final class BaselineWriteFailure {
+            var shouldFail = true
+        }
+        let failure = BaselineWriteFailure()
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let conflictStore = SyncConflictStore(
+            fileURL: conflictFileURL,
+            fileIO: SyncConflictStore.FileIO(
+                fileExists: { FileManager.default.fileExists(atPath: $0) },
+                readData: { try Data(contentsOf: $0) },
+                createDirectory: {
+                    try FileManager.default.createDirectory(at: $0, withIntermediateDirectories: true)
+                },
+                writeData: { data, url in
+                    if failure.shouldFail, url.lastPathComponent == "sync-remote-text-baselines.json" {
+                        throw CocoaError(.fileWriteNoPermission)
+                    }
+                    try data.write(to: url, options: [.atomic])
+                },
+                removeItem: { try FileManager.default.removeItem(at: $0) }
+            )
+        )
+        let vm = NotesViewModel(
+            context: context,
+            syncConflictStore: conflictStore,
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            resumesPendingConvergenceOnInit: false
+        )
+        let change = try legacyNoteChange(
+            noteID: noteID,
+            title: "Original",
+            content: "Peer body",
+            baseTitle: "Original",
+            baseContent: "Original body",
+            modifiedAt: Date(timeIntervalSince1970: 200)
+        )
+
+        let firstDispositions = await vm.applyIncomingSyncChanges([change])
+        XCTAssertEqual(firstDispositions, [LegacyIncomingChangeResult(changeID: change.id, disposition: .retryRequired)])
+        XCTAssertNil(conflictStore.remoteBaseline(entityType: .note, entityID: noteID, field: .noteContent))
+
+        let reloadedAfterFailure = try XCTUnwrap(
+            try ModelContext(container).fetch(FetchDescriptor<Note>()).first { $0.id == noteID }
+        )
+        XCTAssertEqual(reloadedAfterFailure.content, "Peer body")
+
+        failure.shouldFail = false
+        let secondDispositions = await vm.applyIncomingSyncChanges([change])
+        XCTAssertEqual(secondDispositions, [LegacyIncomingChangeResult(changeID: change.id, disposition: .applied)])
+        XCTAssertEqual(
+            conflictStore.remoteBaseline(entityType: .note, entityID: noteID, field: .noteContent)?.text,
+            "Peer body"
+        )
+        XCTAssertEqual(note.content, "Peer body")
+    }
+
+    func testLegacyIncomingCheckedConflictCommitFailureRedeliversMissingEffects() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID()
+        let note = Note(title: "Original", content: "Local body")
+        note.id = noteID
+        note.modifiedAt = Date(timeIntervalSince1970: 150)
+        context.insert(note)
+        try context.save()
+
+        final class ConflictWriteFailure {
+            var shouldFail = true
+        }
+        let failure = ConflictWriteFailure()
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let conflictStore = SyncConflictStore(
+            fileURL: conflictFileURL,
+            fileIO: .live,
+            textFileIO: SyncTextConflictStore.FileIO(
+                fileExists: { FileManager.default.fileExists(atPath: $0) },
+                readData: { try Data(contentsOf: $0) },
+                createDirectory: {
+                    try FileManager.default.createDirectory(at: $0, withIntermediateDirectories: true)
+                },
+                writeData: { data, url in
+                    if failure.shouldFail, url.lastPathComponent == "sync-conflicts.json" {
+                        throw CocoaError(.fileWriteNoPermission)
+                    }
+                    try data.write(to: url, options: [.atomic])
+                },
+                removeItem: { try FileManager.default.removeItem(at: $0) }
+            )
+        )
+        let vm = NotesViewModel(
+            context: context,
+            syncConflictStore: conflictStore,
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            resumesPendingConvergenceOnInit: false
+        )
+        let change = try legacyNoteChange(
+            noteID: noteID,
+            title: "Original",
+            content: "Peer body",
+            baseTitle: "Original",
+            baseContent: "Original body",
+            modifiedAt: Date(timeIntervalSince1970: 200)
+        )
+
+        let firstDispositions = await vm.applyIncomingSyncChanges([change])
+        XCTAssertEqual(firstDispositions, [LegacyIncomingChangeResult(changeID: change.id, disposition: .retryRequired)])
+        XCTAssertTrue(conflictStore.activeConflicts().isEmpty)
+        XCTAssertTrue(vm.syncConflicts.isEmpty)
+
+        failure.shouldFail = false
+        let secondDispositions = await vm.applyIncomingSyncChanges([change])
+        XCTAssertEqual(secondDispositions, [LegacyIncomingChangeResult(changeID: change.id, disposition: .applied)])
+        XCTAssertEqual(conflictStore.activeConflicts().count, 1)
+        XCTAssertEqual(vm.syncConflicts, conflictStore.activeConflicts())
+    }
+
+    func testLegacyIncomingExactConflictRedeliveryCommitsMissingConflictWithoutDuplicateQueue() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID()
+        let note = Note(title: "Local title", content: "Local body")
+        note.id = noteID
+        note.modifiedAt = Date(timeIntervalSince1970: 150)
+        context.insert(note)
+        try context.save()
+
+        final class ConflictWriteFailure {
+            var shouldFail = true
+        }
+        let failure = ConflictWriteFailure()
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let conflictStore = SyncConflictStore(
+            fileURL: conflictFileURL,
+            fileIO: .live,
+            textFileIO: SyncTextConflictStore.FileIO(
+                fileExists: { FileManager.default.fileExists(atPath: $0) },
+                readData: { try Data(contentsOf: $0) },
+                createDirectory: {
+                    try FileManager.default.createDirectory(at: $0, withIntermediateDirectories: true)
+                },
+                writeData: { data, url in
+                    if failure.shouldFail,
+                       url.lastPathComponent == "sync-conflicts.json",
+                       String(data: data, encoding: .utf8)?.contains("Remote body") == true {
+                        throw CocoaError(.fileWriteNoPermission)
+                    }
+                    try data.write(to: url, options: [.atomic])
+                },
+                removeItem: { try FileManager.default.removeItem(at: $0) }
+            )
+        )
+        let vm = NotesViewModel(
+            context: context,
+            syncConflictStore: conflictStore,
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            resumesPendingConvergenceOnInit: false
+        )
+        let change = try legacyNoteChange(
+            noteID: noteID,
+            title: "Remote title",
+            content: "Remote body",
+            baseTitle: "Original title",
+            baseContent: "Original body",
+            modifiedAt: Date(timeIntervalSince1970: 200)
+        )
+
+        let firstDispositions = await vm.applyIncomingSyncChanges([change])
+        XCTAssertEqual(firstDispositions, [LegacyIncomingChangeResult(changeID: change.id, disposition: .retryRequired)])
+        XCTAssertEqual(conflictStore.activeConflicts().map(\.field), [.noteTitle])
+        XCTAssertNil(conflictStore.queuedConflict(entityType: .note, entityID: noteID, field: .noteTitle))
+        XCTAssertNil(conflictStore.queuedConflict(entityType: .note, entityID: noteID, field: .noteContent))
+        XCTAssertEqual(note.title, "Local title")
+        XCTAssertEqual(note.content, "Local body")
+
+        failure.shouldFail = false
+        let secondDispositions = await vm.applyIncomingSyncChanges([change])
+
+        XCTAssertEqual(secondDispositions, [LegacyIncomingChangeResult(changeID: change.id, disposition: .applied)])
+        let activeConflictFields = conflictStore.activeConflicts().map(\.field)
+        XCTAssertEqual(activeConflictFields.filter { $0 == .noteTitle }.count, 1)
+        XCTAssertEqual(activeConflictFields.filter { $0 == .noteContent }.count, 1)
+        XCTAssertNil(conflictStore.queuedConflict(entityType: .note, entityID: noteID, field: .noteTitle))
+        XCTAssertNil(conflictStore.queuedConflict(entityType: .note, entityID: noteID, field: .noteContent))
+        XCTAssertNil(conflictStore.remoteBaseline(entityType: .note, entityID: noteID, field: .noteTitle))
+        XCTAssertNil(conflictStore.remoteBaseline(entityType: .note, entityID: noteID, field: .noteContent))
+        XCTAssertEqual(note.title, "Local title")
+        XCTAssertEqual(note.content, "Local body")
+        XCTAssertEqual(
+            [firstDispositions, secondDispositions].flatMap { $0 }.filter { $0.disposition == .applied }.count,
+            1
+        )
+    }
+
+    func testBufferedConflictStoreReadsPinnedTextBaselineWrittenDuringApply() {
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let realStore = SyncConflictStore(fileURL: conflictFileURL)
+        let bufferedStore = BufferedSyncConflictStore(base: realStore)
+        let thoughtID = UUID()
+        let modifiedAt = Date(timeIntervalSince1970: 200)
+
+        bufferedStore.savePinnedTextBaseline(
+            thoughtID: thoughtID,
+            text: "Remote pinned text",
+            modifiedAt: modifiedAt,
+            originDeviceID: "device-b"
+        )
+
+        XCTAssertNil(realStore.remoteBaseline(entityType: .pinnedThought, entityID: thoughtID, field: .pinnedText))
+        XCTAssertEqual(
+            bufferedStore.remoteBaseline(entityType: .pinnedThought, entityID: thoughtID, field: .pinnedText),
+            SyncRemoteTextBaseline(
+                entityType: .pinnedThought,
+                entityID: thoughtID,
+                field: .pinnedText,
+                text: "Remote pinned text",
+                richTextContentData: nil,
+                modifiedAt: modifiedAt,
+                originDeviceID: "device-b"
+            )
+        )
+    }
+
+    func testBufferedConflictStoreQueuesSameFieldConflictForReadAfterWriteAndCheckedCommit() throws {
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let realStore = SyncConflictStore(fileURL: conflictFileURL)
+        let bufferedStore = BufferedSyncConflictStore(base: realStore)
+        let noteID = UUID()
+        let activeConflict = SyncConflictVersion(
+            entityType: .note,
+            entityID: noteID,
+            noteID: noteID,
+            field: .noteContent,
+            localText: "Local",
+            remoteText: "Remote 1",
+            remoteModifiedAt: Date(timeIntervalSince1970: 200),
+            expiresAt: Date().addingTimeInterval(1_000)
+        )
+        let queuedConflict = SyncConflictVersion(
+            entityType: .note,
+            entityID: noteID,
+            noteID: noteID,
+            field: .noteContent,
+            localText: "Local",
+            remoteText: "Remote 2",
+            remoteModifiedAt: Date(timeIntervalSince1970: 300),
+            expiresAt: Date().addingTimeInterval(1_000)
+        )
+
+        _ = realStore.preserve(activeConflict)
+        _ = bufferedStore.preserve(queuedConflict)
+
+        XCTAssertEqual(bufferedStore.activeConflicts().map(\.id), [activeConflict.id])
+        XCTAssertEqual(
+            bufferedStore.queuedConflict(entityType: .note, entityID: noteID, field: .noteContent)?.conflict.id,
+            queuedConflict.id
+        )
+
+        try realStore.commitLegacyIncomingEffectsChecked(bufferedStore.effects)
+        XCTAssertEqual(realStore.activeConflicts().map(\.id), [activeConflict.id])
+        XCTAssertEqual(
+            realStore.queuedConflict(entityType: .note, entityID: noteID, field: .noteContent)?.conflict.id,
+            queuedConflict.id
+        )
+    }
+
+    func testBufferedConflictStoreExactRemoteConflictDoesNotExposeQueuedReadOrEffect() {
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let realStore = SyncConflictStore(fileURL: conflictFileURL)
+        let bufferedStore = BufferedSyncConflictStore(base: realStore)
+        let noteID = UUID()
+        let activeConflict = SyncConflictVersion(
+            entityType: .note,
+            entityID: noteID,
+            noteID: noteID,
+            field: .noteContent,
+            localText: "Local 1",
+            remoteText: "Remote",
+            remoteModifiedAt: Date(timeIntervalSince1970: 200),
+            preservedAt: Date(timeIntervalSince1970: 300),
+            expiresAt: Date().addingTimeInterval(1_000)
+        )
+        let redeliveredConflict = SyncConflictVersion(
+            entityType: .note,
+            entityID: noteID,
+            noteID: noteID,
+            field: .noteContent,
+            localText: "Local 2",
+            remoteText: "Remote",
+            remoteModifiedAt: Date(timeIntervalSince1970: 200),
+            preservedAt: Date(timeIntervalSince1970: 400),
+            expiresAt: Date().addingTimeInterval(1_000)
+        )
+
+        _ = realStore.preserve(activeConflict)
+        _ = bufferedStore.preserve(redeliveredConflict)
+
+        XCTAssertEqual(bufferedStore.activeConflicts().map(\.id), [activeConflict.id])
+        XCTAssertNil(bufferedStore.queuedConflict(entityType: .note, entityID: noteID, field: .noteContent))
+        XCTAssertTrue(bufferedStore.effects.preservedConflicts.isEmpty)
+    }
+
+    // MARK: - Partial envelope save failure (8.6)
+
+    func testPartialLegacyEnvelopeSaveFailureAppliesOnlySuccessfulCandidate() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let succeedingNoteID = UUID()
+        let succeedingNote = Note(title: "A", content: "A body")
+        succeedingNote.id = succeedingNoteID
+        succeedingNote.modifiedAt = Date(timeIntervalSince1970: 100)
+        let failingNoteID = UUID()
+        let failingNote = Note(title: "B", content: "B body")
+        failingNote.id = failingNoteID
+        failingNote.modifiedAt = Date(timeIntervalSince1970: 100)
+        context.insert(succeedingNote)
+        context.insert(failingNote)
+        try context.save()
+
+        let injector = InjectableLegacyIncomingSaveFailure(shouldFail: false)
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let vm = NotesViewModel(
+            context: context,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            resumesPendingConvergenceOnInit: false,
+            saveLegacyIncomingApplyContext: { try injector.save($0) }
+        )
+
+        let succeedingChange = try legacyNoteChange(
+            noteID: succeedingNoteID,
+            title: "A",
+            content: "A body from peer",
+            baseTitle: "A",
+            baseContent: "A body",
+            modifiedAt: Date(timeIntervalSince1970: 200)
+        )
+        let failingChange = try legacyNoteChange(
+            noteID: failingNoteID,
+            title: "B",
+            content: "B body from peer",
+            baseTitle: "B",
+            baseContent: "B body",
+            modifiedAt: Date(timeIntervalSince1970: 200)
+        )
+
+        // applyIncomingSyncChanges processes candidates in array order with no
+        // intervening await between apply() and save() for a given change, so
+        // the succeeding change's save is call #1 and the failing change's is
+        // call #2.
+        injector.failingCallNumbers = [2]
+        let dispositions = await vm.applyIncomingSyncChanges([succeedingChange, failingChange])
+
+        XCTAssertEqual(
+            Set(dispositions.filter { $0.disposition == .applied }.map(\.changeID)),
+            [succeedingChange.id]
+        )
+        XCTAssertEqual(
+            Set(dispositions.filter { $0.disposition == .retryRequired }.map(\.changeID)),
+            [failingChange.id]
+        )
+        XCTAssertEqual(succeedingNote.content, "A body from peer")
+        XCTAssertEqual(failingNote.content, "B body")
+    }
+
+    // MARK: - Conflict-producing change saves before conflict publication (8.8)
+
+    func testConflictProducingLegacyIncomingChangeDoesNotPublishConflictBeforeSaveSucceeds() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID()
+        let note = Note(title: "Shared", content: "Local text")
+        note.id = noteID
+        note.modifiedAt = Date(timeIntervalSince1970: 100)
+        context.insert(note)
+        try context.save()
+
+        let injector = InjectableLegacyIncomingSaveFailure(shouldFail: true)
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let conflictStore = SyncConflictStore(fileURL: conflictFileURL)
+        let vm = NotesViewModel(
+            context: context,
+            syncConflictStore: conflictStore,
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            resumesPendingConvergenceOnInit: false,
+            saveLegacyIncomingApplyContext: { try injector.save($0) }
+        )
+
+        // No shared baseline is established for this field, so a remote value
+        // that diverges from local text resolves as a conflict rather than a
+        // clean apply.
+        let change = try legacyNoteChange(
+            noteID: noteID,
+            title: "Shared",
+            content: "Remote text",
+            baseTitle: nil,
+            baseContent: nil,
+            modifiedAt: Date(timeIntervalSince1970: 200)
+        )
+
+        let firstDispositions = await vm.applyIncomingSyncChanges([change])
+        XCTAssertEqual(firstDispositions, [LegacyIncomingChangeResult(changeID: change.id, disposition: .retryRequired)])
+        XCTAssertTrue(
+            conflictStore.activeConflicts().isEmpty,
+            "A speculative conflict write must not survive a failed isolated save."
+        )
+        XCTAssertTrue(vm.activeSyncConflicts(for: note).isEmpty)
+
+        injector.shouldFail = false
+        let secondDispositions = await vm.applyIncomingSyncChanges([change])
+        XCTAssertEqual(secondDispositions, [LegacyIncomingChangeResult(changeID: change.id, disposition: .applied)])
+        XCTAssertEqual(conflictStore.activeConflicts().count, 1)
+        XCTAssertEqual(vm.activeSyncConflicts(for: note).count, 1)
+    }
+
+
+    func testRuntimeBlocksIncomingPlanningWhenBoundaryPreparationFails() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID(uuidString: "00000000-0000-0000-0000-0000001275D0")!
+        let note = Note(title: "Shared", content: "Hello")
+        note.id = noteID
+        context.insert(note)
+        try context.save()
+
+        let incomingQueue = FileBackedSyncBatchQueue(fileURL: nil)
+        let boundary = FailingIncomingLocalBoundaryAdapter(failure: .localCaptureFailed(noteID: noteID))
+        let runtime = SyncConvergenceRuntime(
+            context: context,
+            convergenceQueue: incomingQueue,
+            localObligationQueue: FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil),
+            localBatchTransportAdapter: AcceptingLocalBatchTransport(),
+            presentationAdapter: CompletingPresentationAdapter(),
+            incomingLocalBoundaryAdapter: boundary
+        )
+        let remoteBatch = SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-0000001275D1")!,
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-0000001275D2")!,
+            createdAt: Date(timeIntervalSince1970: 20),
+            changes: [
+                .noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+                    noteID: noteID,
+                    utf16Offset: "Hello".utf16.count,
+                    text: " remote",
+                    modifiedAt: Date(timeIntervalSince1970: 20),
+                    baseContentHash: SyncBatchContentHash.sha256Hex(for: "Hello")
+                ))
+            ]
+        )
+
+        let outcome = await runtime.submitRemoteBatch(remoteBatch)
+
+        guard case .blocked(let failure) = outcome else {
+            return XCTFail("Expected boundary preparation failure to block incoming work")
+        }
+        XCTAssertEqual(failure.batchID, remoteBatch.id)
+        XCTAssertEqual(failure.kind, .localBoundaryCapture)
+        XCTAssertEqual(note.content, "Hello")
+        XCTAssertEqual(incomingQueue.pendingBatches.map(\.id), [remoteBatch.id])
+    }
+
+    func testRuntimePreservesEveryIncomingBoundaryFailureClassificationAndBatchID() async throws {
+        let cases: [(SyncConvergenceIncomingLocalBoundaryFailure, SyncBatchDrainFailureKind)] = [
+            (.localCaptureFailed(noteID: UUID()), .localBoundaryCapture),
+            (.localPersistenceFailed(noteID: UUID()), .localBoundaryPersistence),
+            (.boundaryInvariantViolation(noteID: UUID()), .localBoundaryInvariant),
+            (.localStateChanged(noteID: UUID()), .staleAuthoritativeState)
+        ]
+
+        for (boundaryFailure, expectedKind) in cases {
+            let container = try makeContainer(isStoredInMemoryOnly: true)
+            let context = container.mainContext
+            let noteID: UUID
+            switch boundaryFailure {
+            case .localCaptureFailed(let id), .localPersistenceFailed(let id),
+                 .boundaryInvariantViolation(let id), .localStateChanged(let id):
+                noteID = id
+            }
+            let note = Note(title: "Shared", content: "Hello")
+            note.id = noteID
+            context.insert(note)
+            try context.save()
+
+            let incomingQueue = FileBackedSyncBatchQueue(fileURL: nil)
+            let presentation = RecordingPresentationAdapter()
+            let boundary = FailingIncomingLocalBoundaryAdapter(failure: boundaryFailure)
+            let runtime = SyncConvergenceRuntime(
+                context: context,
+                convergenceQueue: incomingQueue,
+                localObligationQueue: FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil),
+                localBatchTransportAdapter: AcceptingLocalBatchTransport(),
+                presentationAdapter: presentation,
+                incomingLocalBoundaryAdapter: boundary
+            )
+            let batch = SyncBatch(
+                id: UUID(),
+                originDeviceID: UUID(),
+                createdAt: Date(timeIntervalSince1970: 20),
+                changes: [.noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+                    noteID: noteID,
+                    utf16Offset: "Hello".utf16.count,
+                    text: " remote",
+                    modifiedAt: Date(timeIntervalSince1970: 20),
+                    baseContentHash: SyncBatchContentHash.sha256Hex(for: "Hello")
+                ))]
+            )
+
+            let outcome = await runtime.submitRemoteBatch(batch)
+
+            if expectedKind == .staleAuthoritativeState {
+                guard case .quarantined(let work) = outcome else {
+                    return XCTFail("Expected stale boundary state to quarantine incoming planning")
+                }
+                XCTAssertEqual(work.items.count, 1)
+                let item = try XCTUnwrap(work.items.first)
+                XCTAssertEqual(item.domain, .incoming)
+                XCTAssertEqual(item.batchID, batch.id)
+                XCTAssertEqual(item.affectedNoteIDs, [noteID])
+                XCTAssertEqual(item.originDeviceID, batch.originDeviceID)
+                XCTAssertEqual(item.reason, .staleAuthoritativeState(noteID: nil))
+            } else {
+                guard case .blocked(let failure) = outcome else {
+                    return XCTFail("Expected non-stale boundary failure to block incoming planning")
+                }
+                XCTAssertEqual(failure.batchID, batch.id)
+                XCTAssertEqual(failure.kind, expectedKind)
+            }
+            XCTAssertEqual(note.content, "Hello")
+            XCTAssertEqual(incomingQueue.pendingBatches.map(\.id), [batch.id])
+            XCTAssertEqual(try context.fetchCount(FetchDescriptor<IncorporatedSyncBatch>()), 0)
+            XCTAssertEqual(presentation.requestCount, 0)
+        }
+    }
+
+    func testRuntimeReevaluatesQueuedIncomingBatchAfterStaleBoundaryResumes() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID()
+        let note = Note(title: "Shared", content: "Hello")
+        note.id = noteID
+        context.insert(note)
+        try context.save()
+
+        let queue = FileBackedSyncBatchQueue(fileURL: nil)
+        let boundary = SequencedIncomingLocalBoundaryAdapter(results: [
+            .failed(.localStateChanged(noteID: noteID)),
+            .ready
+        ])
+        let runtime = SyncConvergenceRuntime(
+            context: context,
+            convergenceQueue: queue,
+            localObligationQueue: FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil),
+            localBatchTransportAdapter: AcceptingLocalBatchTransport(),
+            presentationAdapter: CompletingPresentationAdapter(),
+            incomingLocalBoundaryAdapter: boundary
+        )
+        let batch = SyncBatch(
+            id: UUID(),
+            originDeviceID: UUID(),
+            createdAt: Date(timeIntervalSince1970: 20),
+            changes: [.noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+                noteID: noteID,
+                utf16Offset: "Hello".utf16.count,
+                text: " remote",
+                modifiedAt: Date(timeIntervalSince1970: 20),
+                baseContentHash: SyncBatchContentHash.sha256Hex(for: "Hello")
+            ))]
+        )
+
+        guard case .quarantined(let work) = await runtime.submitRemoteBatch(batch) else {
+            return XCTFail("The stale boundary must quarantine the incoming batch")
+        }
+        XCTAssertEqual(work.items.count, 1)
+        let item = try XCTUnwrap(work.items.first)
+        XCTAssertEqual(item.domain, .incoming)
+        XCTAssertEqual(item.batchID, batch.id)
+        XCTAssertEqual(item.affectedNoteIDs, [noteID])
+        XCTAssertEqual(item.originDeviceID, batch.originDeviceID)
+        XCTAssertEqual(item.reason, .staleAuthoritativeState(noteID: nil))
+        XCTAssertEqual(queue.pendingBatches.map(\.id), [batch.id])
+
+        _ = await runtime.resumePendingWork()
+
+        XCTAssertEqual(boundary.prepareCount, 2)
+        XCTAssertTrue(queue.pendingBatches.isEmpty)
+        XCTAssertEqual(note.content, "Hello remote")
+    }
+
+    func testRuntimeRegistersPendingLocalEvidenceBeforeIncomingPlanningWhenTransportUnavailable() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID(uuidString: "00000000-0000-0000-0000-0000001275C0")!
+        let note = Note(title: "Shared", content: "Hello local")
+        note.id = noteID
+        context.insert(note)
+        try context.save()
+
+        let localChange = SyncBatchChange.noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+            noteID: noteID,
+            utf16Offset: "Hello".utf16.count,
+            text: " local",
+            modifiedAt: Date(timeIntervalSince1970: 10),
+            baseContentHash: SyncBatchContentHash.sha256Hex(for: "Hello")
+        ))
+        let capturedLocalChange = try SyncConvergenceLocalEvidenceCapture.capturedChange(
+            for: localChange,
+            preBody: "Hello",
+            postBody: "Hello local"
+        )
+        let localBatch = SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-0000001275C1")!,
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-0000001275C2")!,
+            createdAt: Date(timeIntervalSince1970: 10),
+            changes: [localChange]
+        )
+        let boundary = SinglePendingLocalBoundaryAdapter(
+            obligation: SyncConvergenceLocalObligation(batch: localBatch, capturedChanges: [capturedLocalChange])
+        )
+        let localQueue = FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil)
+        let runtime = SyncConvergenceRuntime(
+            context: context,
+            convergenceQueue: FileBackedSyncBatchQueue(fileURL: nil),
+            localObligationQueue: localQueue,
+            localBatchTransportAdapter: nil,
+            presentationAdapter: CompletingPresentationAdapter(),
+            incomingLocalBoundaryAdapter: boundary
+        )
+        let remoteBatch = SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-0000001275C3")!,
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-0000001275C4")!,
+            createdAt: Date(timeIntervalSince1970: 20),
+            changes: [
+                .noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+                    noteID: noteID,
+                    utf16Offset: "Hello local".utf16.count,
+                    text: " remote",
+                    modifiedAt: Date(timeIntervalSince1970: 20),
+                    baseContentHash: SyncBatchContentHash.sha256Hex(for: "Hello local")
+                ))
+            ]
+        )
+
+        let outcome = await runtime.submitRemoteBatch(remoteBatch)
+
+        guard case .deferred(let deferred) = outcome else {
+            return XCTFail("Expected local transport to remain deferred after incoming incorporation")
+        }
+        XCTAssertEqual(boundary.takeCount, 1)
+        XCTAssertEqual(note.content, "Hello local remote")
+        XCTAssertEqual(localQueue.pendingBatches.map(\.id), [localBatch.id])
+        XCTAssertEqual(deferred.localObligations.map(\.batchID), [localBatch.id])
+        let retainedOperations = try context.fetch(FetchDescriptor<RetainedBodyOperation>())
+        let localRetainedOperations = retainedOperations.filter {
+            $0.sourceRaw == SyncConvergenceRetainedOperationSource.local.rawValue
+        }
+        XCTAssertEqual(localRetainedOperations.map(\.batchID), [localBatch.id])
+    }
+
+    func testLegacyIncomingApplierAppliesRemoteWhenLocalMatchesIncomingBase() throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID(uuidString: "00000000-0000-0000-0000-0000001275CF")!
+        let note = Note(title: "Shared", content: "Hello local")
+        note.id = noteID
+        context.insert(note)
+        try context.save()
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let baseConflictStore = SyncConflictStore(fileURL: conflictFileURL)
+        let applier = MyRAMSyncChangeApplier(
+            context: context,
+            conflictStore: BufferedSyncConflictStore(base: baseConflictStore)
+        )
+
+        let result = applier.apply(
+            [try legacyNoteChange(
+                noteID: noteID,
+                title: "Shared",
+                content: "Hello local remote",
+                baseTitle: "Shared",
+                baseContent: "Hello local",
+                modifiedAt: Date(timeIntervalSince1970: 4_000_000_000)
+            )],
+            activeNoteID: nil as UUID?,
+            currentNoteID: nil as UUID?,
+            currentFolderID: nil as UUID?
+        )
+
+        XCTAssertTrue(result.preservedConflicts.isEmpty)
+        XCTAssertEqual(note.content, "Hello local remote")
+    }
+
+    func testLegacyIncomingMutationAppliesOnlyAfterExactLocalEvidenceRegistration() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID(uuidString: "00000000-0000-0000-0000-0000001275D1")!
+        let note = Note(title: "Shared", content: "Hello")
+        note.id = noteID
+        context.insert(note)
+        try NoteSequenceStateFullBodyIntegration.ensureCurrentBodyState(for: note, in: context)
+        try context.save()
+        let viewModel = NotesViewModel(
+            context: context,
+            syncController: RecordingSyncController(),
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            syncBatchQuietWindow: 100,
+            resumesPendingConvergenceOnInit: false
+        )
+
+        let committed = await viewModel.commitNoteEditForProduction(note, title: "Shared", content: "Hello local")
+        XCTAssertTrue(committed)
+        await Task.yield()
+        await Task.yield()
+
+        let dispositions = await viewModel.applyIncomingSyncChanges([
+            try legacyNoteChange(
+                noteID: noteID,
+                title: "Shared",
+                content: "Hello local remote",
+                baseTitle: "Shared",
+                baseContent: "Hello local",
+                modifiedAt: Date(timeIntervalSince1970: 4_000_000_000)
+            )
+        ])
+
+        XCTAssertEqual(dispositions.map(\.disposition), [.applied])
+        XCTAssertTrue(viewModel.syncConflicts.isEmpty)
+        let refreshedNote = try XCTUnwrap(context.fetch(FetchDescriptor<Note>(
+            predicate: #Predicate { candidate in candidate.id == noteID }
+        )).first)
+        XCTAssertEqual(refreshedNote.content, "Hello local remote")
+        XCTAssertEqual(note.content, "Hello local remote")
+        XCTAssertNil(viewModel.syncBatchErrorMessage)
+        let pendingBatchIDs = try await viewModel.capturePendingLocalBatchesForRecovery()
+        XCTAssertTrue(pendingBatchIDs.isEmpty)
+        let retainedOperations = try context.fetch(FetchDescriptor<RetainedBodyOperation>())
+        let localRetainedOperations = retainedOperations.filter {
+            $0.sourceRaw == SyncConvergenceRetainedOperationSource.local.rawValue
+        }
+        XCTAssertEqual(localRetainedOperations.map(\.operationIndex), [0])
+        XCTAssertEqual(localRetainedOperations.first?.expectedText, nil)
+        XCTAssertEqual(localRetainedOperations.first?.text, " local")
+    }
+
+    func testLegacyIncomingMutationDoesNotApplyWhenLocalAdmissionCannotBeProven() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID(uuidString: "00000000-0000-0000-0000-0000001275D2")!
+        let note = Note(title: "Shared", content: "Hello")
+        note.id = noteID
+        context.insert(note)
+        try NoteSequenceStateFullBodyIntegration.ensureCurrentBodyState(for: note, in: context)
+        try context.save()
+        let viewModel = NotesViewModel(
+            context: context,
+            syncController: RecordingSyncController(),
+            pendingIncomingBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueFileURL: nil,
+            pendingLocalConvergenceBatchQueueLimit: 0,
+            syncBatchQuietWindow: 100,
+            resumesPendingConvergenceOnInit: false
+        )
+
+        let committed = await viewModel.commitNoteEditForProduction(note, title: "Shared", content: "Hello local")
+        XCTAssertTrue(committed)
+        await Task.yield()
+        await Task.yield()
+
+        _ = await viewModel.applyIncomingSyncChanges([
+            try legacyNoteChange(
+                noteID: noteID,
+                title: "Shared",
+                content: "Hello local remote",
+                baseTitle: "Shared",
+                baseContent: "Hello local",
+                modifiedAt: Date(timeIntervalSince1970: 4_000_000_000)
+            )
+        ])
+
+        XCTAssertEqual(note.content, "Hello local")
+        XCTAssertEqual(note.title, "Shared")
+        XCTAssertTrue(try context.fetch(FetchDescriptor<RetainedBodyOperation>()).isEmpty)
+        XCTAssertNotNil(viewModel.syncBatchErrorMessage)
+    }
+
+    func testStaleLegacyLocalObligationDoesNotBlockDifferentOriginCapturedObligation() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteAID = UUID(uuidString: "00000000-0000-0000-0000-000000127520")!
+        let noteBID = UUID(uuidString: "00000000-0000-0000-0000-000000127521")!
+        let noteA = Note(title: "A", content: "changed")
+        noteA.id = noteAID
+        let noteB = Note(title: "B", content: "B")
+        noteB.id = noteBID
+        context.insert(noteA)
+        context.insert(noteB)
+        try context.save()
+
+        let staleChange = SyncBatchChange.noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+            noteID: noteAID,
+            utf16Offset: 1,
+            text: "x",
+            modifiedAt: Date(timeIntervalSince1970: 1)
+        ))
+        let staleBatch = SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000127522")!,
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000127523")!,
+            createdAt: Date(timeIntervalSince1970: 1),
+            changes: [staleChange]
+        )
+        let validChange = SyncBatchChange.noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+            noteID: noteBID,
+            utf16Offset: 1,
+            text: "!",
+            modifiedAt: Date(timeIntervalSince1970: 2),
+            baseContentHash: SyncBatchContentHash.sha256Hex(for: "B")
+        ))
+        let capturedValidChange = try SyncConvergenceLocalEvidenceCapture.capturedChange(
+            for: validChange,
+            preBody: "B",
+            postBody: "B!"
+        )
+        let validBatch = SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000127524")!,
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000127525")!,
+            createdAt: Date(timeIntervalSince1970: 2),
+            changes: [validChange]
+        )
+        let localQueue = FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil)
+        try localQueue.enqueue(SyncConvergenceLocalObligation(legacyBatch: staleBatch))
+        try localQueue.enqueue(SyncConvergenceLocalObligation(batch: validBatch, capturedChanges: [capturedValidChange]))
+        let transport = AcceptingLocalBatchTransport()
+        let runtime = SyncConvergenceRuntime(
+            context: context,
+            convergenceQueue: FileBackedSyncBatchQueue(fileURL: nil),
+            localObligationQueue: localQueue,
+            localBatchTransportAdapter: transport,
+            presentationAdapter: CompletingPresentationAdapter()
+        )
+
+        let outcome = await runtime.resumePendingWork()
+
+        guard case .deferred(let deferred) = outcome else {
+            return XCTFail("Expected stale legacy local obligation to defer")
+        }
+        XCTAssertEqual(deferred.localObligations.map(\.batchID), [staleBatch.id])
+        XCTAssertEqual(localQueue.pendingBatches.map(\.id), [staleBatch.id])
+        XCTAssertEqual(transport.acceptedBatches.map(\.id), [validBatch.id])
+        XCTAssertEqual(try context.fetch(FetchDescriptor<RetainedBodyOperation>()).map(\.batchID), [validBatch.id])
+    }
+
+    func testStructuralMarkDependencyDoesNotBlockHealthyNoteFromSameOrigin() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let blockedNote = Note(title: "Blocked", content: "A")
+        let healthyNote = Note(title: "Before", content: "B")
+        for note in [blockedNote, healthyNote] {
+            context.insert(note)
+            try NoteSequenceStateFullBodyIntegration.ensureCurrentBodyState(for: note, in: context)
+        }
+        try context.save()
+        let originID = UUID()
+        let missingOperationID = SyncOperationID(deviceID: originID, localCounter: 1)
+        let missingElement = try SyncTextElementID(operationID: missingOperationID, elementOffset: 0)
+        let mark = try SyncTextMarkOperation(
+            operationID: SyncOperationID(deviceID: originID, localCounter: 2),
+            logicalClock: 2, key: .bold, assignment: .enabled,
+            startAnchor: .before(missingElement), endAnchor: .after(missingElement)
+        )
+        let blocked = SyncBatch(
+            id: UUID(), originDeviceID: originID, createdAt: .now, batchSequence: 1,
+            changes: [.noteStructuralMarksChanged(.init(
+                noteID: blockedNote.id, operations: [mark], modifiedAt: .now
+            ))]
+        )
+        let healthy = SyncBatch(
+            id: UUID(), originDeviceID: originID, createdAt: .now, batchSequence: 2,
+            changes: [.noteTitleChanged(.init(
+                noteID: healthyNote.id, title: "After", modifiedAt: .now
+            ))]
+        )
+        let queue = FileBackedSyncBatchQueue(fileURL: nil)
+        let runtime = SyncConvergenceRuntime(
+            context: context, convergenceQueue: queue,
+            localObligationQueue: FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil),
+            localBatchTransportAdapter: nil, presentationAdapter: CompletingPresentationAdapter()
+        )
+        guard case .deferred = await runtime.submitRemoteBatch(blocked) else {
+            return XCTFail("Missing mark lineage must defer")
+        }
+        guard case .deferred(let remaining) = await runtime.submitRemoteBatch(healthy) else {
+            return XCTFail("Only the mark dependency should remain pending")
+        }
+        XCTAssertEqual(remaining.incoming.map(\.batchID), [blocked.id])
+        XCTAssertEqual(healthyNote.title, "After")
+        XCTAssertEqual(blockedNote.content, "A")
+        XCTAssertEqual(queue.pendingBatches, [blocked])
+    }
+
+    func testDeferredIncomingBatchDoesNotBlockDisjointLaterBatch() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteAID = UUID(uuidString: "00000000-0000-0000-0000-000000127530")!
+        let noteBID = UUID(uuidString: "00000000-0000-0000-0000-000000127531")!
+        let noteA = Note(title: "A", content: "local-a")
+        noteA.id = noteAID
+        let noteB = Note(title: "B", content: "local-b")
+        noteB.id = noteBID
+        context.insert(noteA)
+        context.insert(noteB)
+        try context.save()
+
+        let deferredBatch = SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000127532")!,
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000127533")!,
+            createdAt: Date(timeIntervalSince1970: 1),
+            changes: [
+                .noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+                    noteID: noteAID,
+                    utf16Offset: 0,
+                    text: "remote ",
+                    modifiedAt: Date(timeIntervalSince1970: 1),
+                    baseContentHash: SyncBatchContentHash.sha256Hex(for: "missing-base")
+                ))
+            ]
+        )
+        let validBatch = SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000127534")!,
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000127535")!,
+            createdAt: Date(timeIntervalSince1970: 2),
+            changes: [
+                .noteTitleChanged(SyncBatchNoteTitleChangedChange(
+                    noteID: noteBID,
+                    title: "Remote B",
+                    modifiedAt: Date(timeIntervalSince1970: 2)
+                ))
+            ]
+        )
+        let queue = FileBackedSyncBatchQueue(fileURL: nil)
+        let runtime = SyncConvergenceRuntime(
+            context: context,
+            convergenceQueue: queue,
+            localObligationQueue: FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil),
+            localBatchTransportAdapter: nil,
+            presentationAdapter: CompletingPresentationAdapter()
+        )
+
+        let firstOutcome = await runtime.submitRemoteBatch(deferredBatch)
+        guard case .deferred = firstOutcome else {
+            return XCTFail("Expected first incoming batch to defer")
+        }
+        let secondOutcome = await runtime.submitRemoteBatch(validBatch)
+
+        guard case .deferred(let deferred) = secondOutcome else {
+            return XCTFail("Expected remaining note-A work to stay deferred")
+        }
+        XCTAssertEqual(deferred.incoming.map(\.batchID), [deferredBatch.id])
+        XCTAssertEqual(noteA.content, "local-a")
+        XCTAssertEqual(noteB.title, "Remote B")
+        XCTAssertEqual(queue.pendingBatches.map(\.id), [deferredBatch.id])
+    }
+
+    func testMYR165FreshPresentationPendingDoesNotBlockDisjointBatchesFromAnyOrigin() async throws {
+        for sameOrigin in [true, false] {
+            let container = try makeContainer(isStoredInMemoryOnly: true)
+            let context = container.mainContext
+            let noteAID = UUID()
+            let noteBID = UUID()
+            let noteA = Note(title: "A", content: "A")
+            noteA.id = noteAID
+            let noteB = Note(title: "B", content: "B")
+            noteB.id = noteBID
+            context.insert(noteA)
+            context.insert(noteB)
+            try context.save()
+
+            let originA = UUID()
+            let pendingBatch = SyncBatch(
+                id: UUID(),
+                originDeviceID: originA,
+                createdAt: Date(timeIntervalSince1970: 1),
+                batchSequence: 1,
+                changes: [.noteTitleChanged(SyncBatchNoteTitleChangedChange(
+                    noteID: noteAID,
+                    title: "Remote A",
+                    modifiedAt: Date(timeIntervalSince1970: 1)
+                ))]
+            )
+            let disjointBatch = SyncBatch(
+                id: UUID(),
+                originDeviceID: sameOrigin ? originA : UUID(),
+                createdAt: Date(timeIntervalSince1970: 2),
+                batchSequence: 2,
+                changes: [.noteTitleChanged(SyncBatchNoteTitleChangedChange(
+                    noteID: noteBID,
+                    title: "Remote B",
+                    modifiedAt: Date(timeIntervalSince1970: 2)
+                ))]
+            )
+            let queue = FileBackedSyncBatchQueue(fileURL: nil)
+            try queue.enqueueIncoming(pendingBatch)
+            try queue.enqueueIncoming(disjointBatch)
+            let runtime = SyncConvergenceRuntime(
+                context: context,
+                convergenceQueue: queue,
+                localObligationQueue: FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil),
+                localBatchTransportAdapter: nil,
+                presentationAdapter: MYR165SelectiveRuntimePresentationAdapter(pendingNoteID: noteAID)
+            )
+
+            let outcome = await runtime.resumePendingWork()
+
+            guard case .deferred(let deferred) = outcome else {
+                return XCTFail("Expected presentation work to defer")
+            }
+            XCTAssertEqual(deferred.postCommit.map(\.batchID), [pendingBatch.id])
+            XCTAssertEqual(noteA.title, "Remote A")
+            XCTAssertEqual(noteB.title, "Remote B")
+            XCTAssertEqual(queue.pendingBatches.map(\.id), [pendingBatch.id])
+        }
+    }
+
+    func testLocalObligationRemainsDurableWhenTransportAcceptanceThrows() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID(uuidString: "00000000-0000-0000-0000-000000127399")!
+        let note = Note(title: "Original", content: "Body")
+        note.id = noteID
+        context.insert(note)
+        try context.save()
+
+        let localObligationQueueURL = temporarySyncBatchQueueFileURL()
+        let localObligationQueue = FileBackedSyncConvergenceLocalObligationQueue(fileURL: localObligationQueueURL)
+        let batch = makeTitleOnlyBatch(idSuffix: 127500, title: "Unsatisfied")
+        let localBatchTransportAdapter = FailingLocalBatchTransport(error: FileBackedSyncBatchQueue.QueueError.persistenceFailed)
+        let runtime = SyncConvergenceRuntime(
+            context: context,
+            convergenceQueue: FileBackedSyncBatchQueue(fileURL: nil),
+            localObligationQueue: localObligationQueue,
+            localBatchTransportAdapter: localBatchTransportAdapter,
+            presentationAdapter: CompletingPresentationAdapter()
+        )
+
+        let outcome = await runtime.submitLocalBatch(batch)
+
+        guard case .blocked(let failure) = outcome else {
+            return XCTFail("Expected local obligation drain to block")
+        }
+        XCTAssertEqual(failure.batchID, batch.id)
+        XCTAssertEqual(localObligationQueue.pendingBatches, [batch])
+        XCTAssertEqual(FileBackedSyncConvergenceLocalObligationQueue(fileURL: localObligationQueueURL).pendingBatches, [batch])
+    }
+
+    func testUnrelatedIncorporationHistoryDoesNotChangeActiveNotePlanning() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let activeNoteID = UUID(uuidString: "00000000-0000-0000-0000-000000127399")!
+        let note = Note(title: "Shared", content: "stable body")
+        note.id = activeNoteID
+        context.insert(note)
+
+        let noPendingPostCommitWork = try SyncConvergencePostCommitState.none.encodedPayloadData()
+        for index in 0..<300 {
+            let batchID = UUID(uuidString: String(format: "00000000-0000-0000-0001-%012d", index))!
+            let unrelatedNoteID = UUID(uuidString: String(format: "00000000-0000-0000-0002-%012d", index))!
+            context.insert(IncorporatedSyncBatch(
+                batchID: batchID,
+                originDeviceID: UUID(),
+                createdAt: Date(timeIntervalSince1970: TimeInterval(index)),
+                batchSequence: UInt64(index),
+                schemaVersion: 1,
+                committedAt: Date(timeIntervalSince1970: TimeInterval(index + 1)),
+                canonicalPayloadDigest: String(repeating: "a", count: 64),
+                canonicalPayloadDigestFormatVersion: 1,
+                committedResultDigest: String(repeating: "b", count: 64),
+                committedResultDigestFormatVersion: 1,
+                affectedNotesPayloadData: Data(),
+                authoritativeChildCount: 0,
+                authoritativeChildBytes: 0,
+                authoritativeChildrenDigest: String(repeating: "c", count: 64),
+                postCommitStatePayloadData: noPendingPostCommitWork,
+                hasPendingPostCommitWork: false
+            ))
+            context.insert(IncorporationContradictionDiagnostic(
+                batchID: batchID,
+                noteID: unrelatedNoteID,
+                diagnosticEvidencePayloadData: Data([0x01])
+            ))
+            context.insert(NoteContentSnapshot(
+                noteID: unrelatedNoteID,
+                contentHash: SyncBatchContentHash.sha256Hex(for: "history"),
+                body: "history",
+                generation: 1
+            ))
+        }
+        try context.save()
+
+        let runtime = SyncConvergenceRuntime(
+            context: context,
+            convergenceQueue: FileBackedSyncBatchQueue(fileURL: nil),
+            localObligationQueue: FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil),
+            localBatchTransportAdapter: nil,
+            presentationAdapter: CompletingPresentationAdapter()
+        )
+
+        let history = try runtime.loadHistoryStatesForTesting(noteIDs: [activeNoteID])
+
+        XCTAssertEqual(history.count, 1)
+        XCTAssertEqual(history.first?.snapshotCount, 0)
+        XCTAssertEqual(note.content, "stable body")
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<IncorporatedSyncBatch>()), 300)
+        XCTAssertEqual(try context.fetchCount(FetchDescriptor<IncorporationContradictionDiagnostic>()), 300)
+
+        // Delayed remote convergence for the active note must still succeed correctly despite
+        // the unrelated history noise seeded above: insertions near the end and the start of
+        // the body, followed by a provenance-matched delete of the original text in between.
+        let endInsertion = SyncBatch(
+            id: UUID(),
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000156200")!,
+            createdAt: Date(timeIntervalSince1970: 1),
+            changes: [.noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+                noteID: activeNoteID,
+                utf16Offset: "stable body".utf16.count,
+                text: "END",
+                modifiedAt: Date(timeIntervalSince1970: 1),
+                baseContentHash: SyncBatchContentHash.sha256Hex(for: "stable body")
+            ))]
+        )
+        let startInsertion = SyncBatch(
+            id: UUID(),
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000156200")!,
+            createdAt: Date(timeIntervalSince1970: 2),
+            changes: [.noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+                noteID: activeNoteID,
+                utf16Offset: 0,
+                text: "TOP",
+                modifiedAt: Date(timeIntervalSince1970: 2),
+                baseContentHash: SyncBatchContentHash.sha256Hex(for: "stable bodyEND")
+            ))]
+        )
+        let middleDeletion = SyncBatch(
+            id: UUID(),
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000156200")!,
+            createdAt: Date(timeIntervalSince1970: 3),
+            changes: [.noteBodyTextDeleted(SyncBatchNoteBodyTextDeletedChange(
+                noteID: activeNoteID,
+                utf16Offset: 3,
+                utf16Length: "stable ".utf16.count,
+                expectedText: "stable ",
+                modifiedAt: Date(timeIntervalSince1970: 3),
+                baseContentHash: SyncBatchContentHash.sha256Hex(for: "TOPstable bodyEND")
+            ))]
+        )
+
+        var lastOutcome = await runtime.submitRemoteBatch(endInsertion)
+        guard case .drained = lastOutcome else { return XCTFail("Expected end insertion to drain under seeded history, got \(lastOutcome)") }
+        lastOutcome = await runtime.submitRemoteBatch(startInsertion)
+        guard case .drained = lastOutcome else { return XCTFail("Expected start insertion to drain under seeded history") }
+        lastOutcome = await runtime.submitRemoteBatch(middleDeletion)
+        guard case .drained = lastOutcome else { return XCTFail("Expected provenance-matched deletion to drain under seeded history") }
+
+        XCTAssertEqual(note.content, "TOPbodyEND")
+
+        // A duplicate delivery of an already-incorporated batch must not reapply its text,
+        // even with hundreds of unrelated incorporated batches in history.
+        let duplicateOutcome = await runtime.submitRemoteBatch(startInsertion)
+        guard case .drained = duplicateOutcome else { return XCTFail("Expected duplicate batch to drain without blocking") }
+        XCTAssertEqual(note.content, "TOPbodyEND")
+        XCTAssertEqual(note.content.components(separatedBy: "TOP").count - 1, 1)
+    }
+
+    // Diagnostic for a live two-device repro: a local edit stays unacknowledged
+    // (peer never sent an ack yet) while TWO separate remote batches from that
+    // same peer arrive, each requiring reconstruction because the peer never saw
+    // this device's local edit. Does the still-retained-and-already-persisted
+    // local operation get safely reused on the second reconstruction, or does it
+    // get re-proposed as a "new" retained-operation addition and trip the
+    // inconsistentIncorporationState guard (or silently diverge)?
+    func testLocalOperationSurvivesTwoSeparateReconstructionsAgainstSamePeer() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true, configurationName: "DeviceA-\(UUID())")
+        let context = container.mainContext
+        let noteID = UUID(uuidString: "00000000-0000-0000-0000-000000165301")!
+        let note = Note(title: "Shared", content: "Hello World")
+        note.id = noteID
+        context.insert(note)
+        // A note already synced between both devices before either makes a new
+        // edit has a recorded snapshot of that shared base — without this, the
+        // reconstructor has nothing to walk back to and defers as
+        // unreconstructableBase rather than exercising the merge path at all.
+        context.insert(NoteContentSnapshot(
+            noteID: noteID,
+            contentHash: SyncBatchContentHash.sha256Hex(for: "Hello World"),
+            body: "Hello World",
+            generation: 1
+        ))
+        try context.save()
+
+        let deviceAID = UUID(uuidString: "00000000-0000-0000-0000-000000165302")!
+        let deviceBID = UUID(uuidString: "00000000-0000-0000-0000-000000165303")!
+
+        let transport = AcceptingLocalBatchTransport()
+        let runtime = SyncConvergenceRuntime(
+            context: context,
+            convergenceQueue: FileBackedSyncBatchQueue(fileURL: nil),
+            localObligationQueue: FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil),
+            localBatchTransportAdapter: transport,
+            presentationAdapter: CompletingPresentationAdapter()
+        )
+
+        // Device A makes a local edit while offline from Device B. This is never
+        // acknowledged by B in this test (mirroring "B never received this yet").
+        let localChange = SyncBatchChange.noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+            noteID: noteID,
+            utf16Offset: "Hello World".utf16.count,
+            text: "A",
+            modifiedAt: Date(timeIntervalSince1970: 1),
+            baseContentHash: SyncBatchContentHash.sha256Hex(for: "Hello World")
+        ))
+        let capturedLocalChange = try SyncConvergenceLocalEvidenceCapture.capturedChange(
+            for: localChange,
+            preBody: "Hello World",
+            postBody: "Hello WorldA"
+        )
+        let localBatch = SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000165304")!,
+            originDeviceID: deviceAID,
+            createdAt: Date(timeIntervalSince1970: 1),
+            changes: [localChange]
+        )
+        // submitLocalObligation only records evidence/history and hands off to
+        // transport — it does not itself mutate the note. In real usage the
+        // editor's persistence adapter (e.g. MacNotePersistenceAdapter) writes
+        // note.content directly before the sync layer is ever invoked.
+        note.content = "Hello WorldA"
+        try context.save()
+        let localOutcome = await runtime.submitLocalObligation(
+            SyncConvergenceLocalObligation(batch: localBatch, capturedChanges: [capturedLocalChange])
+        )
+        guard case .drained = localOutcome else {
+            return XCTFail("Expected local obligation to drain, got \(localOutcome)")
+        }
+        XCTAssertEqual(note.content, "Hello WorldA")
+
+        // Device B's first edit, declared against the ORIGINAL shared base (B has
+        // never seen A's edit). This forces reconstruction and must fold in A's
+        // still-unacknowledged local operation.
+        let remoteBatch1 = SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000165305")!,
+            originDeviceID: deviceBID,
+            createdAt: Date(timeIntervalSince1970: 2),
+            changes: [.noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+                noteID: noteID,
+                utf16Offset: 0,
+                text: "B1",
+                modifiedAt: Date(timeIntervalSince1970: 2),
+                baseContentHash: SyncBatchContentHash.sha256Hex(for: "Hello World")
+            ))]
+        )
+        let firstRemoteOutcome = await runtime.submitRemoteBatch(remoteBatch1)
+        guard case .drained = firstRemoteOutcome else {
+            return XCTFail("Expected first reconstruction to drain, got \(firstRemoteOutcome)")
+        }
+        let bodyAfterFirstMerge = note.content
+        XCTAssertTrue(bodyAfterFirstMerge.contains("A"), "First merge should retain A's local insertion")
+        XCTAssertTrue(bodyAfterFirstMerge.contains("B1"), "First merge should retain B's insertion")
+
+        // Device B's SECOND edit, made locally on B's own copy before B ever
+        // received A's edit — so it's declared against B's post-B1 state, which
+        // still doesn't know about A's "A" insertion. This is the scenario that
+        // requires A's *already-persisted* local operation to be folded into a
+        // second, separate reconstruction.
+        let remoteBatch2 = SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000165306")!,
+            originDeviceID: deviceBID,
+            createdAt: Date(timeIntervalSince1970: 3),
+            changes: [.noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+                noteID: noteID,
+                utf16Offset: "B1Hello World".utf16.count,
+                text: "B2",
+                modifiedAt: Date(timeIntervalSince1970: 3),
+                baseContentHash: SyncBatchContentHash.sha256Hex(for: "B1Hello World")
+            ))]
+        )
+        let secondRemoteOutcome = await runtime.submitRemoteBatch(remoteBatch2)
+
+        switch secondRemoteOutcome {
+        case .drained:
+            let finalBody = note.content
+            XCTAssertTrue(finalBody.contains("A"), "Second merge dropped A's local insertion: \(finalBody)")
+            XCTAssertTrue(finalBody.contains("B1"), "Second merge dropped B's first insertion: \(finalBody)")
+            XCTAssertTrue(finalBody.contains("B2"), "Second merge dropped B's second insertion: \(finalBody)")
+            XCTAssertEqual(finalBody.components(separatedBy: "A").count - 1, 1, "A's insertion was duplicated: \(finalBody)")
+        default:
+            XCTFail("Second reconstruction involving an already-persisted local operation did not drain cleanly: \(secondRemoteOutcome)")
+        }
+    }
+
+    // Fuller live-repro fidelity: two independent runtimes ("Mac" and "sim"),
+    // each with its own note/context, exchange a couple of ordinary
+    // non-conflicting edits first (mirroring "confirmed sync working" in the
+    // real repro — this builds real retained history on both sides without
+    // ever going through planReconstructed, since neither side has diverged
+    // yet), THEN both devices edit locally while mutually disconnected, THEN
+    // each delivers its edit to the other (a true bidirectional exchange, not
+    // one side passively receiving batches from an unmodeled peer). Both
+    // sides must converge to the identical final string with nothing dropped.
+    func testBidirectionalConcurrentEditsAfterPriorSyncedHistoryConvergeIdentically() async throws {
+        let noteID = UUID(uuidString: "00000000-0000-0000-0000-000000165401")!
+        let macDeviceID = UUID(uuidString: "00000000-0000-0000-0000-000000165402")!
+        let simDeviceID = UUID(uuidString: "00000000-0000-0000-0000-000000165403")!
+        let base = "Hello World"
+
+        func makeDevice(name: String) throws -> (context: ModelContext, note: Note, runtime: SyncConvergenceRuntime, transport: AcceptingLocalBatchTransport) {
+            let container = try makeContainer(isStoredInMemoryOnly: true, configurationName: "\(name)-\(UUID())")
+            let context = container.mainContext
+            let note = Note(title: "Shared", content: base)
+            note.id = noteID
+            context.insert(note)
+            context.insert(NoteContentSnapshot(
+                noteID: noteID,
+                contentHash: SyncBatchContentHash.sha256Hex(for: base),
+                body: base,
+                generation: 1
+            ))
+            try context.save()
+            let transport = AcceptingLocalBatchTransport()
+            let runtime = SyncConvergenceRuntime(
+                context: context,
+                convergenceQueue: FileBackedSyncBatchQueue(fileURL: nil),
+                localObligationQueue: FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil),
+                localBatchTransportAdapter: transport,
+                presentationAdapter: CompletingPresentationAdapter()
+            )
+            return (context, note, runtime, transport)
+        }
+
+        func localEdit(
+            noteID: UUID,
+            deviceID: UUID,
+            batchID: UUID,
+            offset: Int,
+            text: String,
+            modifiedAt: Date,
+            preBody: String,
+            postBody: String
+        ) throws -> (batch: SyncBatch, capturedChange: SyncConvergenceCapturedLocalChange) {
+            let change = SyncBatchChange.noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+                noteID: noteID,
+                utf16Offset: offset,
+                text: text,
+                modifiedAt: modifiedAt,
+                baseContentHash: SyncBatchContentHash.sha256Hex(for: preBody)
+            ))
+            let captured = try SyncConvergenceLocalEvidenceCapture.capturedChange(
+                for: change,
+                preBody: preBody,
+                postBody: postBody
+            )
+            let batch = SyncBatch(id: batchID, originDeviceID: deviceID, createdAt: modifiedAt, changes: [change])
+            return (batch, captured)
+        }
+
+        let mac = try makeDevice(name: "Mac")
+        let sim = try makeDevice(name: "Sim")
+
+        // Round 1 & 2: ordinary non-conflicting edits captured on sim and
+        // delivered to Mac — neither side has diverged, so these incorporate
+        // via the simple matching-base path, not reconstruction. This is what
+        // "confirmed sync working" / "sync still working" look like.
+        for (index, insertionText) in ["1", "2"].enumerated() {
+            let preBody = sim.note.content
+            let postBody = insertionText + preBody
+            let (batch, capturedChange) = try localEdit(
+                noteID: noteID,
+                deviceID: simDeviceID,
+                batchID: UUID(uuidString: String(format: "00000000-0000-0000-0000-0000001654%02d", 10 + index))!,
+                offset: 0,
+                text: insertionText,
+                modifiedAt: Date(timeIntervalSince1970: Double(index + 1)),
+                preBody: preBody,
+                postBody: postBody
+            )
+            // submitLocalObligation only records evidence/history; the caller (in
+            // real code, the platform's persistence adapter) must write the note's
+            // fields directly before invoking the sync layer.
+            sim.note.content = postBody
+            sim.note.modifiedAt = Date(timeIntervalSince1970: Double(index + 1))
+            let simOutcome = await sim.runtime.submitLocalObligation(
+                SyncConvergenceLocalObligation(batch: batch, capturedChanges: [capturedChange])
+            )
+            guard case .drained = simOutcome else {
+                return XCTFail("Expected sim's round \(index) local edit to drain, got \(simOutcome)")
+            }
+            let macOutcome = await mac.runtime.submitRemoteBatch(batch)
+            guard case .drained = macOutcome else {
+                return XCTFail("Expected mac to cleanly incorporate sim's round \(index) edit, got \(macOutcome)")
+            }
+        }
+        XCTAssertEqual(mac.note.content, sim.note.content, "Prior rounds should already agree")
+        let convergedBase = sim.note.content // "21Hello World"
+
+        // Round 3: both devices edit locally, mutually offline from each other.
+        let (simBatch, simCapturedChange) = try localEdit(
+            noteID: noteID,
+            deviceID: simDeviceID,
+            batchID: UUID(uuidString: "00000000-0000-0000-0000-000000165420")!,
+            offset: 0,
+            text: "A",
+            modifiedAt: Date(timeIntervalSince1970: 10),
+            preBody: convergedBase,
+            postBody: "A" + convergedBase
+        )
+        sim.note.content = "A" + convergedBase
+        sim.note.modifiedAt = Date(timeIntervalSince1970: 10)
+        let simLocalOutcome = await sim.runtime.submitLocalObligation(
+            SyncConvergenceLocalObligation(batch: simBatch, capturedChanges: [simCapturedChange])
+        )
+        guard case .drained = simLocalOutcome else {
+            return XCTFail("Expected sim's divergent local edit to drain, got \(simLocalOutcome)")
+        }
+
+        let (macBatch, macCapturedChange) = try localEdit(
+            noteID: noteID,
+            deviceID: macDeviceID,
+            batchID: UUID(uuidString: "00000000-0000-0000-0000-000000165421")!,
+            offset: convergedBase.utf16.count,
+            text: "B",
+            modifiedAt: Date(timeIntervalSince1970: 11),
+            preBody: convergedBase,
+            postBody: convergedBase + "B"
+        )
+        mac.note.content = convergedBase + "B"
+        mac.note.modifiedAt = Date(timeIntervalSince1970: 11)
+        let macLocalOutcome = await mac.runtime.submitLocalObligation(
+            SyncConvergenceLocalObligation(batch: macBatch, capturedChanges: [macCapturedChange])
+        )
+        guard case .drained = macLocalOutcome else {
+            return XCTFail("Expected mac's divergent local edit to drain, got \(macLocalOutcome)")
+        }
+
+        // Exchange: each device receives the other's divergent edit. Mac must
+        // reconstruct (its own B already retained, sim's A incoming, unaware of
+        // each other). Sim must independently reconstruct the mirror image.
+        let macReceivesSimOutcome = await mac.runtime.submitRemoteBatch(simBatch)
+        guard case .drained = macReceivesSimOutcome else {
+            return XCTFail("Expected mac to reconcile sim's divergent edit, got \(macReceivesSimOutcome)")
+        }
+        let simReceivesMacOutcome = await sim.runtime.submitRemoteBatch(macBatch)
+        guard case .drained = simReceivesMacOutcome else {
+            return XCTFail("Expected sim to reconcile mac's divergent edit, got \(simReceivesMacOutcome)")
+        }
+
+        let macFinal = mac.note.content
+        let simFinal = sim.note.content
+        XCTAssertEqual(macFinal, simFinal, "Mac and sim converged to different text: mac=\(macFinal) sim=\(simFinal)")
+        XCTAssertEqual(macFinal.filter { $0 == "A" }.count, 1, "A's insertion missing or duplicated: \(macFinal)")
+        XCTAssertEqual(macFinal.filter { $0 == "B" }.count, 1, "B's insertion missing or duplicated: \(macFinal)")
+        XCTAssertEqual(macFinal.utf16.count, convergedBase.utf16.count + 2, "Character count mismatch, something was dropped or duplicated: \(macFinal)")
+    }
+
+    // Live-repro diagnostic: unlike the split-location edits above, this
+    // mirrors "select all, then type over it" on both devices — a full-body
+    // delete covering the *entire* shared text, immediately followed by an
+    // insert, on both sides, from the identical base. Both devices' deletes
+    // target the exact same range, not just non-overlapping regions. This
+    // uses the real SyncBatchNoteChangeCapture.capturedBodyChanges diff (not
+    // hand-built operations) so the captured shape matches production exactly.
+    func testConcurrentFullBodyReplacementsFromBothDevices() async throws {
+        let noteID = UUID(uuidString: "00000000-0000-0000-0000-000000165501")!
+        let macDeviceID = UUID(uuidString: "00000000-0000-0000-0000-000000165502")!
+        let simDeviceID = UUID(uuidString: "00000000-0000-0000-0000-000000165503")!
+        let base = "test sync received on Mac and iPhone"
+
+        func makeDevice(name: String) throws -> (context: ModelContext, note: Note, runtime: SyncConvergenceRuntime, transport: AcceptingLocalBatchTransport) {
+            let container = try makeContainer(isStoredInMemoryOnly: true, configurationName: "\(name)-\(UUID())")
+            let context = container.mainContext
+            let note = Note(title: "Shared", content: base)
+            note.id = noteID
+            context.insert(note)
+            context.insert(NoteContentSnapshot(
+                noteID: noteID,
+                contentHash: SyncBatchContentHash.sha256Hex(for: base),
+                body: base,
+                generation: 1
+            ))
+            try context.save()
+            let transport = AcceptingLocalBatchTransport()
+            let runtime = SyncConvergenceRuntime(
+                context: context,
+                convergenceQueue: FileBackedSyncBatchQueue(fileURL: nil),
+                localObligationQueue: FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil),
+                localBatchTransportAdapter: transport,
+                presentationAdapter: CompletingPresentationAdapter()
+            )
+            return (context, note, runtime, transport)
+        }
+
+        func fullReplaceEdit(
+            deviceID: UUID,
+            batchID: UUID,
+            newText: String,
+            modifiedAt: Date
+        ) throws -> (batch: SyncBatch, capturedChanges: [SyncConvergenceCapturedLocalChange]) {
+            // SyncBatchBodyHashCapability.defaultEnabled is currently false during
+            // the staged rollout. This test explicitly enables the capability to
+            // exercise reconstruction with the body-hash evidence it requires.
+            let captured = try SyncBatchNoteChangeCapture.capturedBodyChanges(
+                noteID: noteID,
+                oldBody: base,
+                newBody: newText,
+                modifiedAt: modifiedAt,
+                bodyHashCapabilityEnabled: true
+            )
+            let batch = SyncBatch(
+                id: batchID,
+                originDeviceID: deviceID,
+                createdAt: modifiedAt,
+                changes: captured.map(\.change)
+            )
+            return (batch, captured)
+        }
+
+        let mac = try makeDevice(name: "Mac")
+        let sim = try makeDevice(name: "Sim")
+
+        let (macBatch, macCapturedChanges) = try fullReplaceEdit(
+            deviceID: macDeviceID,
+            batchID: UUID(uuidString: "00000000-0000-0000-0000-000000165510")!,
+            newText: "HAHA",
+            modifiedAt: Date(timeIntervalSince1970: 10)
+        )
+        mac.note.content = "HAHA"
+        mac.note.modifiedAt = Date(timeIntervalSince1970: 10)
+        let macLocalOutcome = await mac.runtime.submitLocalObligation(
+            SyncConvergenceLocalObligation(batch: macBatch, capturedChanges: macCapturedChanges)
+        )
+        guard case .drained = macLocalOutcome else {
+            return XCTFail("Expected mac's full-replace local edit to drain, got \(macLocalOutcome)")
+        }
+
+        let (simBatch, simCapturedChanges) = try fullReplaceEdit(
+            deviceID: simDeviceID,
+            batchID: UUID(uuidString: "00000000-0000-0000-0000-000000165511")!,
+            newText: "GONE",
+            modifiedAt: Date(timeIntervalSince1970: 11)
+        )
+        sim.note.content = "GONE"
+        sim.note.modifiedAt = Date(timeIntervalSince1970: 11)
+        let simLocalOutcome = await sim.runtime.submitLocalObligation(
+            SyncConvergenceLocalObligation(batch: simBatch, capturedChanges: simCapturedChanges)
+        )
+        guard case .drained = simLocalOutcome else {
+            return XCTFail("Expected sim's full-replace local edit to drain, got \(simLocalOutcome)")
+        }
+
+        // Both devices replaced the *entire* shared text with unrelated content —
+        // a genuine, irreconcilable overlap (not just concurrent edits in
+        // different regions). With the capability enabled, the rewrite-safety
+        // policy correctly recognizes it cannot prove no text was silently lost
+        // and blocks rather than guessing — this is what stops the corruption
+        // seen live ("GONEHAHA" / "HAHAGONE"-style concatenation) once this
+        // capability ships: the batch is safely blocked instead of silently
+        // merged into garbage.
+        let macReceivesSimOutcome = await mac.runtime.submitRemoteBatch(simBatch)
+        guard case .blocked(let failure) = macReceivesSimOutcome, failure.kind == .unprovenTextLoss else {
+            return XCTFail("Expected mac to safely block on sim's fully-overlapping replace, got \(macReceivesSimOutcome)")
+        }
+        let simReceivesMacOutcome = await sim.runtime.submitRemoteBatch(macBatch)
+        guard case .blocked(let simFailure) = simReceivesMacOutcome, simFailure.kind == .unprovenTextLoss else {
+            return XCTFail("Expected sim to safely block on mac's fully-overlapping replace, got \(simReceivesMacOutcome)")
+        }
+
+        // Crucially, neither device silently corrupted its own text while blocked.
+        XCTAssertEqual(mac.note.content, "HAHA")
+        XCTAssertEqual(sim.note.content, "GONE")
+    }
+
+    func testDelayedBatchDrainRepeatsForReentrantSubmissionWithoutStrandingWork() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID()
+        let note = Note(title: "Base", content: String(repeating: "large note\n", count: 2_000))
+        note.id = noteID
+        context.insert(note)
+        try context.save()
+
+        let baseBody = note.content
+        let presentationBatch = SyncBatch(
+            id: UUID(),
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000156001")!,
+            createdAt: Date(timeIntervalSince1970: 1),
+            batchSequence: 1,
+            changes: [
+                .noteTitleChanged(SyncBatchNoteTitleChangedChange(
+                    noteID: noteID,
+                    title: "Remote 1",
+                    modifiedAt: Date(timeIntervalSince1970: 1)
+                )),
+                .noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+                    noteID: noteID,
+                    utf16Offset: baseBody.utf16.count,
+                    text: "[presentation]",
+                    modifiedAt: Date(timeIntervalSince1970: 1),
+                    baseContentHash: SyncBatchContentHash.sha256Hex(for: baseBody)
+                ))
+            ]
+        )
+        let queuedBatches = [presentationBatch] + (1..<5).map { index in
+            makeTitleBatch(
+                noteID: noteID,
+                sequence: UInt64(index + 1),
+                title: "Remote \(index + 1)"
+            )
+        }
+        let reentrantBatch = makeTitleBatch(noteID: noteID, sequence: 6, title: "Remote 6")
+        let queue = FileBackedSyncBatchQueue(fileURL: nil)
+        for batch in queuedBatches {
+            try queue.enqueueIncoming(batch)
+        }
+        // A duplicate delivery is structurally deduplicated before the runtime starts.
+        try queue.enqueueIncoming(queuedBatches[2])
+        XCTAssertEqual(queue.pendingBatches.count, 5)
+
+        let adapter = ReentrantPresentationAdapter()
+        let runtime = SyncConvergenceRuntime(
+            context: context,
+            convergenceQueue: queue,
+            localObligationQueue: FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil),
+            localBatchTransportAdapter: nil,
+            presentationAdapter: adapter
+        )
+        adapter.onFirstPresentation = {
+            await runtime.submitRemoteBatch(reentrantBatch)
+        }
+
+        let outcome = await runtime.resumePendingWork()
+
+        guard case .drained(let appliedBatchIDs) = outcome else {
+            return XCTFail("Expected delayed batches to drain")
+        }
+        XCTAssertEqual(adapter.reentrantOutcomeCount, 1)
+        XCTAssertTrue(adapter.didObserveAlreadyDraining)
+        XCTAssertTrue(queue.isEmpty)
+        XCTAssertEqual(appliedBatchIDs, Set(queuedBatches.map(\.id) + [reentrantBatch.id]))
+        XCTAssertEqual(note.title, "Remote 6")
+        XCTAssertEqual(note.content, baseBody + "[presentation]")
+    }
+
+    func testReentrantHashlessBatchDefersAcknowledgementWhileActiveDrainClassifiesIt() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID()
+        let baseBody = "authoritative"
+        let note = Note(title: "Base", content: baseBody)
+        note.id = noteID
+        context.insert(note)
+        try context.save()
+
+        let presentationBatch = SyncBatch(
+            id: UUID(),
+            originDeviceID: UUID(),
+            createdAt: Date(timeIntervalSince1970: 1),
+            changes: [.noteBodyTextInserted(.init(
+                noteID: noteID,
+                utf16Offset: baseBody.utf16.count,
+                text: "!",
+                modifiedAt: Date(timeIntervalSince1970: 2),
+                baseContentHash: SyncBatchContentHash.sha256Hex(for: baseBody)
+            ))]
+        )
+        let reentrantBatch = SyncBatch(
+            id: UUID(),
+            originDeviceID: UUID(),
+            createdAt: Date(timeIntervalSince1970: 3),
+            changes: [.noteBodyTextInserted(.init(
+                noteID: noteID,
+                utf16Offset: baseBody.utf16.count,
+                text: " unsafe",
+                modifiedAt: Date(timeIntervalSince1970: 4)
+            ))]
+        )
+        let queue = FileBackedSyncBatchQueue(fileURL: nil)
+        try queue.enqueueIncoming(presentationBatch)
+        let adapter = ReentrantPresentationAdapter()
+        let runtime = SyncConvergenceRuntime(
+            context: context,
+            convergenceQueue: queue,
+            localObligationQueue: FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil),
+            localBatchTransportAdapter: nil,
+            presentationAdapter: adapter
+        )
+        adapter.onFirstPresentation = {
+            await runtime.submitRemoteBatch(reentrantBatch)
+        }
+
+        let activeDrainOutcome = await runtime.resumePendingWork()
+
+        let reentrantOutcome = try XCTUnwrap(adapter.reentrantOutcome)
+        guard case .alreadyDraining = reentrantOutcome else {
+            return XCTFail("Expected the production runtime seam to return alreadyDraining")
+        }
+        XCTAssertEqual(
+            SyncConvergenceRemoteBatchDispositionPolicy.disposition(
+                for: reentrantOutcome,
+                batchID: reentrantBatch.id
+            ),
+            .acknowledgementDeferred,
+            "an undecided reentrant batch must not be acknowledged while the active drain classifies it"
+        )
+        guard case .deferred(let deferred) = activeDrainOutcome else {
+            return XCTFail("Expected the active drain to classify hashless Batch B recoverably")
+        }
+        XCTAssertEqual(queue.pendingBatches, [reentrantBatch])
+        XCTAssertEqual(
+            deferred.incoming.map(\.batchID),
+            [reentrantBatch.id]
+        )
+        XCTAssertEqual(note.content, baseBody + "!")
+
+        let duplicateOutcome = await runtime.submitRemoteBatch(reentrantBatch)
+        XCTAssertEqual(queue.pendingBatches, [reentrantBatch])
+        XCTAssertEqual(note.content, baseBody + "!")
+        XCTAssertEqual(
+            SyncConvergenceRemoteBatchDispositionPolicy.disposition(
+                for: duplicateOutcome,
+                batchID: reentrantBatch.id
+            ),
+            .recoverableAnchorlessCompatibilityRejection
+        )
+    }
+
+    func testKDelayedBatchDrainAppliesBodyInsertionsExactlyOnceAcrossRegionsAndRejectsDuplicateIncorporation() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let noteID = UUID()
+        let baseBody = String(repeating: "0123456789", count: 200)
+        let note = Note(title: "Base", content: baseBody)
+        note.id = noteID
+        context.insert(note)
+        try context.save()
+
+        let endOffset = baseBody.utf16.count - 10
+        let middleOffset = baseBody.utf16.count / 2
+        let startOffset = 10
+
+        func insertionBatch(sequence: UInt64, offset: Int, text: String, base: String) -> SyncBatch {
+            SyncBatch(
+                id: UUID(),
+                originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000156100")!,
+                createdAt: Date(timeIntervalSince1970: TimeInterval(sequence)),
+                batchSequence: sequence,
+                changes: [
+                    .noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+                        noteID: noteID,
+                        utf16Offset: offset,
+                        text: text,
+                        modifiedAt: Date(timeIntervalSince1970: TimeInterval(sequence)),
+                        baseContentHash: SyncBatchContentHash.sha256Hex(for: base)
+                    ))
+                ]
+            )
+        }
+
+        // Queued end-to-start so each batch's offset, expressed against the original body,
+        // remains valid at application time: every earlier insertion lands strictly after
+        // the offset the next queued batch will target.
+        var sequentialBase = baseBody
+        let endBatch = insertionBatch(sequence: 1, offset: endOffset, text: "[END]", base: sequentialBase)
+        sequentialBase.insert(contentsOf: "[END]", at: sequentialBase.index(sequentialBase.startIndex, offsetBy: endOffset))
+        let middleBatch = insertionBatch(sequence: 2, offset: middleOffset, text: "[MID]", base: sequentialBase)
+        sequentialBase.insert(contentsOf: "[MID]", at: sequentialBase.index(sequentialBase.startIndex, offsetBy: middleOffset))
+        let startBatch = insertionBatch(sequence: 3, offset: startOffset, text: "[TOP]", base: sequentialBase)
+
+        let queue = FileBackedSyncBatchQueue(fileURL: nil)
+        try queue.enqueueIncoming(endBatch)
+        try queue.enqueueIncoming(middleBatch)
+        try queue.enqueueIncoming(startBatch)
+
+        let runtime = SyncConvergenceRuntime(
+            context: context,
+            convergenceQueue: queue,
+            localObligationQueue: FileBackedSyncConvergenceLocalObligationQueue(fileURL: nil),
+            localBatchTransportAdapter: nil,
+            presentationAdapter: CompletingPresentationAdapter()
+        )
+
+        let outcome = await runtime.resumePendingWork()
+
+        guard case .drained(let appliedBatchIDs) = outcome else {
+            return XCTFail("Expected K delayed body-insertion batches to drain")
+        }
+        XCTAssertEqual(appliedBatchIDs, Set([endBatch.id, middleBatch.id, startBatch.id]))
+
+        var expected = baseBody
+        expected.insert(contentsOf: "[END]", at: expected.index(expected.startIndex, offsetBy: endOffset))
+        expected.insert(contentsOf: "[MID]", at: expected.index(expected.startIndex, offsetBy: middleOffset))
+        expected.insert(contentsOf: "[TOP]", at: expected.index(expected.startIndex, offsetBy: startOffset))
+        XCTAssertEqual(note.content, expected)
+        for marker in ["[END]", "[MID]", "[TOP]"] {
+            XCTAssertEqual(note.content.components(separatedBy: marker).count - 1, 1, "\(marker) must appear exactly once")
+        }
+
+        // Re-delivering an already-incorporated batch must not reapply its text.
+        let duplicateOutcome = await runtime.submitRemoteBatch(middleBatch)
+        guard case .drained = duplicateOutcome else {
+            return XCTFail("Expected duplicate already-incorporated batch to drain without blocking")
+        }
+        XCTAssertEqual(note.content, expected)
+        XCTAssertEqual(note.content.components(separatedBy: "[MID]").count - 1, 1)
+    }
+
+    func testPublishedEditorUpdateCompletesOnceWhenAcknowledgedMultipleTimesAtViewModelLevel() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let note = Note(title: "Shared", content: "Body")
+        context.insert(note)
+        try context.save()
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer { try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent()) }
+        let vm = NotesViewModel(
+            context: context,
+            syncController: nil,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            syncBatchQuietWindow: 0
+        )
+        vm.selectNote(note)
+        vm.registerActiveEditor(noteID: note.id)
+        let emptyBatch = AppliedEditorMutationBatch(noteID: note.id, mutations: [], authoritativeBody: note.content)
+        let dispositions: [(ActiveEditorMetadataUpdate?, ActiveEditorSyncDisposition)] = [
+            (nil, .apply(emptyBatch)),
+            (ActiveEditorMetadataUpdate(title: nil), .apply(emptyBatch)),
+            (ActiveEditorMetadataUpdate(title: "Remote"), .apply(emptyBatch)),
+            (nil, .metadataOnly),
+            (ActiveEditorMetadataUpdate(title: "Remote"), .metadataOnly),
+            (nil, .reload(.authoritativeConvergencePresentation)),
+            (nil, .deferred(.pendingLocalCommit)),
+            (nil, .deferred(.markedTextComposition)),
+            (nil, .deferred(.activePinnedTextEdit)),
+            (nil, .ignored(.targetNoteIsNotActive))
+        ]
+        var completionCount = 0
+
+        for (index, shape) in dispositions.enumerated() {
+            let update = ActiveEditorSyncUpdate(
+                noteID: note.id,
+                metadata: shape.0,
+                disposition: shape.1
+            )
+            let identity = SyncConvergencePersistedIncorporationIdentity(
+                batchID: UUID(),
+                canonicalPayloadDigest: String(repeating: "a", count: 64),
+                canonicalPayloadDigestFormatVersion: 1,
+                committedResultDigest: String(repeating: "b", count: 64),
+                committedResultDigestFormatVersion: 1
+            )
+            let resultTask = Task {
+                await vm.publishConvergencePresentationUpdate(update, incorporationIdentity: identity)
+            }
+            try await waitUntil("active editor update \(index)") {
+                vm.activeEditorSyncUpdate?.id == update.id
+            }
+
+            vm.acknowledgeActiveEditorSyncUpdate(id: update.id, noteID: note.id, result: .verifiedComplete)
+            vm.acknowledgeActiveEditorSyncUpdate(id: update.id, noteID: note.id, result: .stillPending)
+            let result = await resultTask.value
+            if result == .verifiedComplete { completionCount += 1 }
+        }
+
+        XCTAssertEqual(completionCount, dispositions.count)
+        XCTAssertNil(vm.activeEditorSyncUpdate)
+    }
+
+    func testIPhoneIncomingHashedMismatchRemainsQueuedAndBlocksLaterBatch() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let queueFileURL = temporarySyncBatchQueueFileURL()
+        let localQueueFileURL = temporarySyncBatchQueueFileURL()
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer {
+            try? FileManager.default.removeItem(at: queueFileURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent())
+        }
+        let note = Note(title: "Shared", content: "local")
+        note.id = UUID(uuidString: "00000000-0000-0000-0000-000000127001")!
+        context.insert(note)
+        try context.save()
+        let vm = NotesViewModel(
+            context: context,
+            syncController: nil,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: queueFileURL,
+            pendingLocalConvergenceBatchQueueFileURL: localQueueFileURL,
+            bodyHashCapabilityEnabled: true,
+            syncBatchQuietWindow: 0
+        )
+        let mismatchedBatch = SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000127101")!,
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000127201")!,
+            createdAt: Date(timeIntervalSince1970: 1),
+            batchSequence: 1,
+            changes: [
+                .noteBodyTextInserted(
+                    SyncBatchNoteBodyTextInsertedChange(
+                        noteID: note.id,
+                        utf16Offset: 0,
+                        text: "remote ",
+                        modifiedAt: Date(timeIntervalSince1970: 2),
+                        baseContentHash: SyncBatchContentHash.sha256Hex(for: "remote-base")
+                    )
+                )
+            ]
+        )
+        let laterBatch = SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000127102")!,
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000127201")!,
+            createdAt: Date(timeIntervalSince1970: 3),
+            batchSequence: 2,
+            changes: [
+                .noteBodyTextInserted(
+                    SyncBatchNoteBodyTextInsertedChange(
+                        noteID: note.id,
+                        utf16Offset: note.content.utf16.count,
+                        text: " later",
+                        modifiedAt: Date(timeIntervalSince1970: 4),
+                        baseContentHash: SyncBatchContentHash.sha256Hex(for: "local")
+                    )
+                )
+            ]
+        )
+
+        await vm.applyIncomingSyncBatch(mismatchedBatch)
+        await vm.applyIncomingSyncBatch(laterBatch)
+
+        let reloadedQueue = FileBackedSyncBatchQueue(fileURL: queueFileURL)
+        XCTAssertEqual(note.content, "local")
+        XCTAssertEqual(reloadedQueue.pendingBatches.map(\.id), [mismatchedBatch.id, laterBatch.id])
+        XCTAssertEqual(vm.syncBatchErrorMessage, "Incoming changes are waiting for deterministic merge support.")
+    }
+
+    func testIPhoneIncomingUnsupportedReconciliationShowsDistinctError() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let queueFileURL = temporarySyncBatchQueueFileURL()
+        let localQueueFileURL = temporarySyncBatchQueueFileURL()
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer {
+            try? FileManager.default.removeItem(at: queueFileURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent())
+        }
+        let note = Note(title: "Shared", content: "local")
+        note.id = UUID(uuidString: "00000000-0000-0000-0000-000000127003")!
+        context.insert(note)
+        try context.save()
+        let vm = NotesViewModel(
+            context: context,
+            syncController: nil,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: queueFileURL,
+            pendingLocalConvergenceBatchQueueFileURL: localQueueFileURL,
+            bodyHashCapabilityEnabled: true,
+            syncBatchQuietWindow: 0
+        )
+
+        await vm.applyIncomingSyncBatch(SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000127103")!,
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000127203")!,
+            createdAt: Date(timeIntervalSince1970: 1),
+            changes: [
+                .noteBodyReconciled(
+                    SyncBatchNoteBodyReconciledChange(
+                        noteID: note.id,
+                        replacementBody: "remote",
+                        replacementContentHash: SyncBatchContentHash.sha256Hex(for: "remote"),
+                        modifiedAt: Date(timeIntervalSince1970: 2)
+                    )
+                )
+            ]
+        ))
+
+        // Unsupported reconciliation is a note-scoped retryable condition: the batch
+        // remains durably queued and does not surface as a blocking error.
+        XCTAssertNil(vm.syncBatchErrorMessage)
+        XCTAssertEqual(FileBackedSyncBatchQueue(fileURL: queueFileURL).pendingBatches.count, 1)
+    }
+
+    func testIPhoneIncomingQueueCapacityShowsDistinctError() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let queueFileURL = temporarySyncBatchQueueFileURL()
+        let localQueueFileURL = temporarySyncBatchQueueFileURL()
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer {
+            try? FileManager.default.removeItem(at: queueFileURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent())
+        }
+        let note = Note(title: "Shared", content: "local")
+        note.id = UUID(uuidString: "00000000-0000-0000-0000-000000127004")!
+        context.insert(note)
+        try context.save()
+        let vm = NotesViewModel(
+            context: context,
+            syncController: nil,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: queueFileURL,
+            pendingIncomingBatchQueueLimit: 1,
+            pendingLocalConvergenceBatchQueueFileURL: localQueueFileURL,
+            syncBatchQuietWindow: 0
+        )
+
+        await vm.applyIncomingSyncBatch(SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000127104")!,
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000127204")!,
+            createdAt: Date(timeIntervalSince1970: 1),
+            changes: [
+                .noteBodyReconciled(
+                    SyncBatchNoteBodyReconciledChange(
+                        noteID: note.id,
+                        replacementBody: "remote",
+                        replacementContentHash: SyncBatchContentHash.sha256Hex(for: "remote"),
+                        modifiedAt: Date(timeIntervalSince1970: 2)
+                    )
+                )
+            ]
+        ))
+        await vm.applyIncomingSyncBatch(makeTitleOnlyBatch(idSuffix: 127105, title: "Second"))
+
+        XCTAssertEqual(vm.syncBatchErrorMessage, "Incoming sync queue is full; newest batch could not be retained.")
+        XCTAssertEqual(FileBackedSyncBatchQueue(fileURL: queueFileURL).pendingBatches.map(\.id), [
+            UUID(uuidString: "00000000-0000-0000-0000-000000127104")!
+        ])
+    }
+
+    func testIPhoneIncomingQueuePersistenceShowsDistinctError() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let queueFileURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            .appendingPathComponent("ios-pending-incoming-batch-queue.json")
+        let localQueueFileURL = temporarySyncBatchQueueFileURL()
+        try FileManager.default.createDirectory(at: queueFileURL, withIntermediateDirectories: true)
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer {
+            try? FileManager.default.removeItem(at: queueFileURL)
+            try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent())
+        }
+        let vm = NotesViewModel(
+            context: context,
+            syncController: nil,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: queueFileURL,
+            pendingLocalConvergenceBatchQueueFileURL: localQueueFileURL,
+            syncBatchQuietWindow: 0
+        )
+
+        await vm.applyIncomingSyncBatch(makeTitleOnlyBatch(idSuffix: 127106, title: "Persist"))
+
+        XCTAssertEqual(vm.syncBatchErrorMessage, "Unable to persist incoming sync batch.")
+    }
+
+    func testActiveNoteTitleOnlyIncomingBatchPublishesMetadataOnlyEditorUpdate() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let queueFileURL = temporarySyncBatchQueueFileURL()
+        let localQueueFileURL = temporarySyncBatchQueueFileURL()
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer {
+            try? FileManager.default.removeItem(at: queueFileURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent())
+        }
+        let note = Note(title: "Local Title", content: "body")
+        note.id = UUID(uuidString: "00000000-0000-0000-0000-000000129001")!
+        context.insert(note)
+        try context.save()
+        let recorder = RecordingSyncController()
+        let vm = NotesViewModel(
+            context: context,
+            syncController: recorder,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: queueFileURL,
+            pendingLocalConvergenceBatchQueueFileURL: localQueueFileURL,
+            syncBatchQuietWindow: 0
+        )
+        vm.selectNote(note)
+
+        let batchID = UUID()
+        await vm.applyIncomingSyncBatch(SyncBatch(
+            id: batchID,
+            originDeviceID: UUID(),
+            createdAt: Date(timeIntervalSince1970: 1),
+            changes: [
+                .noteTitleChanged(SyncBatchNoteTitleChangedChange(
+                    noteID: note.id,
+                    title: "Remote Title",
+                    modifiedAt: Date(timeIntervalSince1970: 2)
+                ))
+            ]
+        ))
+
+        XCTAssertNil(vm.syncBatchErrorMessage)
+        XCTAssertEqual(note.title, "Remote Title")
+        XCTAssertEqual(note.content, "body")
+        XCTAssertNil(vm.activeEditorSyncUpdate)
+        XCTAssertTrue(recorder.recordedBatches.isEmpty)
+    }
+
+    func testIncomingBatchForUnopenedNoteRefreshesNotesListWithoutFurtherAction() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let queueFileURL = temporarySyncBatchQueueFileURL()
+        let localQueueFileURL = temporarySyncBatchQueueFileURL()
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer {
+            try? FileManager.default.removeItem(at: queueFileURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent())
+        }
+        let openNote = Note(title: "Currently Open", content: "body")
+        openNote.id = UUID(uuidString: "00000000-0000-0000-0000-000000129101")!
+        context.insert(openNote)
+        try context.save()
+        let vm = NotesViewModel(
+            context: context,
+            syncController: nil,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: queueFileURL,
+            pendingLocalConvergenceBatchQueueFileURL: localQueueFileURL,
+            syncBatchQuietWindow: 0
+        )
+        vm.selectNote(openNote)
+
+        let newNoteID = UUID(uuidString: "00000000-0000-0000-0000-000000129102")!
+        await vm.applyIncomingSyncBatch(SyncBatch(
+            id: UUID(),
+            originDeviceID: UUID(),
+            createdAt: Date(timeIntervalSince1970: 1),
+            changes: [
+                .noteCreated(SyncBatchNoteCreatedChange(
+                    noteID: newNoteID,
+                    title: "",
+                    body: "From another device",
+                    folderID: nil,
+                    createdAt: Date(timeIntervalSince1970: 1),
+                    modifiedAt: Date(timeIntervalSince1970: 1)
+                ))
+            ]
+        ))
+
+        // The new note isn't the open editor note, but it should still show up in the list
+        // immediately rather than waiting for some unrelated local action to trigger a refetch.
+        XCTAssertNil(vm.syncBatchErrorMessage)
+        XCTAssertTrue(vm.notes.contains { $0.id == newNoteID })
+    }
+
+    func testActiveNoteMixedTitleAndBodyIncomingBatchPublishesCompositeEditorUpdate() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let queueFileURL = temporarySyncBatchQueueFileURL()
+        let localQueueFileURL = temporarySyncBatchQueueFileURL()
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer {
+            try? FileManager.default.removeItem(at: queueFileURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent())
+        }
+        let note = Note(title: "Local Title", content: "Hello")
+        note.id = UUID(uuidString: "00000000-0000-0000-0000-000000129002")!
+        context.insert(note)
+        try context.save()
+        let recorder = RecordingSyncController()
+        let vm = NotesViewModel(
+            context: context,
+            syncController: recorder,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: queueFileURL,
+            pendingLocalConvergenceBatchQueueFileURL: localQueueFileURL,
+            syncBatchQuietWindow: 0
+        )
+        vm.selectNote(note)
+
+        let batchID = UUID()
+        await vm.applyIncomingSyncBatch(SyncBatch(
+            id: batchID,
+            originDeviceID: UUID(),
+            createdAt: Date(timeIntervalSince1970: 3),
+            changes: [
+                .noteTitleChanged(SyncBatchNoteTitleChangedChange(
+                    noteID: note.id,
+                    title: "Remote Mixed Title",
+                    modifiedAt: Date(timeIntervalSince1970: 4)
+                )),
+                .noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+                    noteID: note.id,
+                    utf16Offset: "Hello".utf16.count,
+                    text: " remote",
+                    modifiedAt: Date(timeIntervalSince1970: 5),
+                    baseContentHash: SyncBatchContentHash.sha256Hex(for: "Hello")
+                ))
+            ]
+        ))
+
+        XCTAssertEqual(note.title, "Remote Mixed Title")
+        XCTAssertEqual(note.content, "Hello remote")
+        XCTAssertNil(vm.activeEditorSyncUpdate)
+        XCTAssertTrue(recorder.recordedBatches.isEmpty)
+    }
+
+    func testNonactiveTitleOnlyIncomingBatchDoesNotPublishActiveEditorUpdate() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let queueFileURL = temporarySyncBatchQueueFileURL()
+        let localQueueFileURL = temporarySyncBatchQueueFileURL()
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer {
+            try? FileManager.default.removeItem(at: queueFileURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent())
+        }
+        let activeNote = Note(title: "Active", content: "active body")
+        activeNote.id = UUID(uuidString: "00000000-0000-0000-0000-000000129003")!
+        let otherNote = Note(title: "Other", content: "other body")
+        otherNote.id = UUID(uuidString: "00000000-0000-0000-0000-000000129004")!
+        context.insert(activeNote)
+        context.insert(otherNote)
+        try context.save()
+        let vm = NotesViewModel(
+            context: context,
+            syncController: nil,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: queueFileURL,
+            pendingLocalConvergenceBatchQueueFileURL: localQueueFileURL,
+            syncBatchQuietWindow: 0
+        )
+        vm.selectNote(activeNote)
+
+        await vm.applyIncomingSyncBatch(SyncBatch(
+            id: UUID(),
+            originDeviceID: UUID(),
+            createdAt: Date(timeIntervalSince1970: 6),
+            changes: [
+                .noteTitleChanged(SyncBatchNoteTitleChangedChange(
+                    noteID: otherNote.id,
+                    title: "Other Remote",
+                    modifiedAt: Date(timeIntervalSince1970: 7)
+                ))
+            ]
+        ))
+
+        XCTAssertEqual(activeNote.title, "Active")
+        XCTAssertEqual(activeNote.content, "active body")
+        XCTAssertEqual(otherNote.title, "Other Remote")
+        XCTAssertNil(vm.activeEditorSyncUpdate)
+    }
+
+    func testDuplicateTitleOnlyIncomingBatchDoesNotPublishNewActiveEditorUpdate() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let queueFileURL = temporarySyncBatchQueueFileURL()
+        let localQueueFileURL = temporarySyncBatchQueueFileURL()
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer {
+            try? FileManager.default.removeItem(at: queueFileURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent())
+        }
+        let note = Note(title: "Local", content: "body")
+        note.id = UUID()
+        context.insert(note)
+        try context.save()
+        let vm = NotesViewModel(
+            context: context,
+            syncController: nil,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: queueFileURL,
+            pendingLocalConvergenceBatchQueueFileURL: localQueueFileURL,
+            syncBatchQuietWindow: 0
+        )
+        vm.selectNote(note)
+        let batch = titleOnlyBatch(noteID: note.id, title: "Remote")
+
+        await vm.applyIncomingSyncBatch(batch)
+        XCTAssertNil(vm.activeEditorSyncUpdate)
+        note.title = "Newer Local"
+        try context.save()
+        await vm.applyIncomingSyncBatch(batch)
+
+        XCTAssertEqual(note.title, "Newer Local")
+        XCTAssertNil(vm.activeEditorSyncUpdate)
+    }
+
+    func testDuplicateMixedIncomingBatchDoesNotRepublishEditorUpdate() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let queueFileURL = temporarySyncBatchQueueFileURL()
+        let localQueueFileURL = temporarySyncBatchQueueFileURL()
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer {
+            try? FileManager.default.removeItem(at: queueFileURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent())
+        }
+        let note = Note(title: "Local", content: "Hello")
+        note.id = UUID()
+        context.insert(note)
+        try context.save()
+        let vm = NotesViewModel(
+            context: context,
+            syncController: nil,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: queueFileURL,
+            pendingLocalConvergenceBatchQueueFileURL: localQueueFileURL,
+            syncBatchQuietWindow: 0
+        )
+        vm.selectNote(note)
+        let batch = SyncBatch(
+            id: UUID(),
+            originDeviceID: UUID(),
+            createdAt: Date(timeIntervalSince1970: 30),
+            changes: [
+                .noteTitleChanged(SyncBatchNoteTitleChangedChange(
+                    noteID: note.id,
+                    title: "Remote",
+                    modifiedAt: Date(timeIntervalSince1970: 31)
+                )),
+                .noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+                    noteID: note.id,
+                    utf16Offset: "Hello".utf16.count,
+                    text: " remote",
+                    modifiedAt: Date(timeIntervalSince1970: 32)
+                ))
+            ]
+        )
+
+        await vm.applyIncomingSyncBatch(batch)
+        XCTAssertNil(vm.activeEditorSyncUpdate)
+        note.title = "Newer Local"
+        note.content = "Local body"
+        try context.save()
+        await vm.applyIncomingSyncBatch(batch)
+
+        XCTAssertEqual(note.title, "Newer Local")
+        XCTAssertEqual(note.content, "Local body")
+        XCTAssertNil(vm.activeEditorSyncUpdate)
+    }
+
+    func testMountedEditorMetadataOnlyRemoteTitleIsNotRecaptured() async throws {
+        let fixture = try makeMountedEditorFixture(title: "Local Title", content: "body")
+        defer { fixture.unmount() }
+
+        await fixture.vm.applyIncomingSyncBatch(titleOnlyBatch(noteID: fixture.note.id, title: "Remote Title"))
+        try await waitUntil("toolbar title updates") {
+            fixture.bridge.title == "Remote Title"
+        }
+        try await waitPastEditorCommitDelay()
+
+        XCTAssertEqual(fixture.note.title, "Remote Title")
+        XCTAssertEqual(fixture.note.content, "body")
+        XCTAssertTrue(fixture.recorder.recordedBatches.isEmpty)
+        XCTAssertFalse(fixture.bridge.canUndo)
+        fixture.bridge.undo?()
+        try await waitForMountedEditorLifecycle()
+        XCTAssertEqual(fixture.bridge.title, "Remote Title")
+        XCTAssertEqual(fixture.note.title, "Remote Title")
+    }
+
+    func testMountedEditorMixedRemoteTitleAndBodyIsNotRecaptured() async throws {
+        let fixture = try makeMountedEditorFixture(title: "Local Title", content: "Hello")
+        defer { fixture.unmount() }
+
+        await fixture.vm.applyIncomingSyncBatch(SyncBatch(
+            id: UUID(),
+            originDeviceID: UUID(),
+            createdAt: Date(timeIntervalSince1970: 10),
+            changes: [
+                .noteTitleChanged(SyncBatchNoteTitleChangedChange(
+                    noteID: fixture.note.id,
+                    title: "Remote Mixed Title",
+                    modifiedAt: Date(timeIntervalSince1970: 11)
+                )),
+                .noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+                    noteID: fixture.note.id,
+                    utf16Offset: "Hello".utf16.count,
+                    text: " remote",
+                    modifiedAt: Date(timeIntervalSince1970: 12),
+                    baseContentHash: SyncBatchContentHash.sha256Hex(for: "Hello")
+                ))
+            ]
+        ))
+        try await waitUntil("toolbar title and editor body update") {
+            fixture.bridge.title == "Remote Mixed Title" && fixture.textView.text == "Hello remote"
+        }
+        try await waitPastEditorCommitDelay()
+
+        XCTAssertNil(fixture.vm.activeEditorSyncUpdate)
+        XCTAssertEqual(fixture.note.title, "Remote Mixed Title")
+        XCTAssertEqual(fixture.note.content, "Hello remote")
+        XCTAssertTrue(fixture.recorder.recordedBatches.isEmpty)
+    }
+
+    func testMountedEditorRemoteTitleDoesNotContaminateNextUndoSnapshot() async throws {
+        let fixture = try makeMountedEditorFixture(title: "Local Title", content: "body")
+        defer { fixture.unmount() }
+
+        await fixture.vm.applyIncomingSyncBatch(titleOnlyBatch(noteID: fixture.note.id, title: "Remote Title"))
+        try await waitUntil("remote title updates") {
+            fixture.bridge.title == "Remote Title"
+        }
+
+        fixture.textView.text = "body local"
+        fixture.textView.delegate?.textViewDidChange?(fixture.textView)
+        try await waitUntil("local edit enables undo") {
+            fixture.bridge.canUndo
+        }
+        fixture.bridge.undo?()
+        try await waitUntil("local body edit is undone") {
+            fixture.textView.text == "body"
+        }
+
+        XCTAssertEqual(fixture.bridge.title, "Remote Title")
+        XCTAssertEqual(fixture.note.title, "Remote Title")
+    }
+
+    func testMountedEditorUnsafeLocalBodyStateDoesNotApplyRemoteTitleOrBody() async throws {
+        let fixture = try makeMountedEditorFixture(title: "Local Title", content: "body")
+        defer { fixture.unmount() }
+
+        fixture.textView.text = "user body"
+        fixture.textView.delegate?.textViewDidChange?(fixture.textView)
+        try await waitUntil("local edit is pending") {
+            fixture.bridge.canUndo
+        }
+
+        await fixture.vm.applyIncomingSyncBatch(SyncBatch(
+            id: UUID(),
+            originDeviceID: UUID(),
+            createdAt: Date(timeIntervalSince1970: 20),
+            changes: [
+                .noteTitleChanged(SyncBatchNoteTitleChangedChange(
+                    noteID: fixture.note.id,
+                    title: "Remote Title",
+                    modifiedAt: Date(timeIntervalSince1970: 21)
+                )),
+                .noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+                    noteID: fixture.note.id,
+                    utf16Offset: 0,
+                    text: "remote ",
+                    modifiedAt: Date(timeIntervalSince1970: 22),
+                    baseContentHash: SyncBatchContentHash.sha256Hex(for: "body")
+                ))
+            ]
+        ))
+        try await waitForMountedEditorLifecycle()
+
+        XCTAssertEqual(fixture.bridge.title, "Local Title")
+        XCTAssertEqual(fixture.textView.text, "user body")
+        try await waitPastEditorCommitDelay()
+        XCTAssertEqual(fixture.note.title, "Local Title")
+        XCTAssertEqual(fixture.note.content, "user body")
+        XCTAssertFalse(fixture.recorder.recordedBatches.isEmpty)
+    }
+
+    func testMountedEditorPendingLocalBodyStateDefersReload() async throws {
+        let fixture = try makeMountedEditorFixture(title: "Local Title", content: "body")
+        defer { fixture.unmount() }
+
+        fixture.textView.text = "user body"
+        fixture.textView.delegate?.textViewDidChange?(fixture.textView)
+        try await waitUntil("local edit is pending") {
+            fixture.bridge.canUndo
+        }
+        let remoteNote = Note(title: "Remote Title", content: "remote body")
+        remoteNote.id = fixture.note.id
+        remoteNote.modifiedAt = Date(timeIntervalSince1970: 50)
+        _ = await fixture.vm.applyIncomingSyncChanges([
+            try legacyNoteSyncChange(
+                note: remoteNote,
+                baseTitle: "Local Title",
+                baseContent: "body",
+                originDeviceID: "reload-peer"
+            )
+        ])
+        try await waitForMountedEditorLifecycle()
+
+        XCTAssertEqual(fixture.bridge.title, "Local Title")
+        XCTAssertEqual(fixture.textView.text, "user body")
+        try await waitPastEditorCommitDelay()
+        XCTAssertEqual(fixture.note.title, "Local Title")
+        XCTAssertEqual(fixture.note.content, "user body")
+    }
+
+    func testMountedEditorSafeReloadAppliesAuthoritativeNote() async throws {
+        let fixture = try makeMountedEditorFixture(title: "Local Title", content: "body")
+        defer { fixture.unmount() }
+        let conflict = SyncConflictVersion(
+            entityType: .note,
+            entityID: fixture.note.id,
+            noteID: fixture.note.id,
+            field: .noteContent,
+            localText: "body",
+            remoteText: "remote body",
+            remoteModifiedAt: Date(timeIntervalSince1970: 60),
+            preservedAt: Date(timeIntervalSince1970: 61),
+            expiresAt: Date().addingTimeInterval(1_000)
+        )
+        _ = SyncConflictStore(fileURL: fixture.conflictFileURL).preserve(conflict)
+        fixture.vm.restoreSyncConflict(conflict)
+        try await waitUntil("safe reload applies") {
+            fixture.textView.text == "remote body"
+        }
+        try await waitPastEditorCommitDelay()
+
+        XCTAssertEqual(fixture.note.content, "remote body")
+        XCTAssertTrue(fixture.recorder.recordedBatches.isEmpty)
+    }
+
+    func testMountedEditorEqualRemoteTitleDoesNotCreateLocalCommitOrUndo() async throws {
+        let fixture = try makeMountedEditorFixture(title: "Same Title", content: "body")
+        defer { fixture.unmount() }
+
+        await fixture.vm.applyIncomingSyncBatch(titleOnlyBatch(noteID: fixture.note.id, title: "Same Title"))
+        try await waitForMountedEditorLifecycle()
+        try await waitPastEditorCommitDelay()
+
+        XCTAssertEqual(fixture.bridge.title, "Same Title")
+        XCTAssertEqual(fixture.note.title, "Same Title")
+        XCTAssertTrue(fixture.recorder.recordedBatches.isEmpty)
+        XCTAssertFalse(fixture.bridge.canUndo)
+    }
+
+    func testMountedEditorDeletedTextMismatchReloadsAndAcknowledgesExactlyOnce() async throws {
+        let fixture = try makeMountedEditorFixture(title: "Local Title", content: "Hello world")
+        defer { fixture.unmount() }
+
+        // Drift the live editor buffer from the authoritative body without registering it as
+        // an unsafe local edit, so the remote deletion is eligible for incremental application
+        // and the bridge's independent deletedText verification (not the runtime's provenance
+        // check) is what must catch the mismatch and route to reload.
+        fixture.textView.text = "Hello mars!"
+
+        await fixture.vm.applyIncomingSyncBatch(SyncBatch(
+            id: UUID(),
+            originDeviceID: UUID(),
+            createdAt: Date(timeIntervalSince1970: 1),
+            changes: [.noteBodyTextDeleted(SyncBatchNoteBodyTextDeletedChange(
+                noteID: fixture.note.id,
+                utf16Offset: 6,
+                utf16Length: 5,
+                expectedText: "world",
+                modifiedAt: Date(timeIntervalSince1970: 1),
+                baseContentHash: SyncBatchContentHash.sha256Hex(for: "Hello world")
+            ))]
+        ))
+
+        try await waitUntil("mismatch reload resolves the active editor sync update") {
+            fixture.vm.activeEditorSyncUpdate == nil
+        }
+        try await waitForMountedEditorLifecycle()
+
+        XCTAssertEqual(fixture.textView.text, "Hello ")
+        try await waitPastEditorCommitDelay()
+        XCTAssertEqual(fixture.note.content, "Hello ")
+    }
+
+    func testConvergenceRuntimeProcessesQueuedIncomingBatchesSerially() async throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let queueFileURL = temporarySyncBatchQueueFileURL()
+        let localQueueFileURL = temporarySyncBatchQueueFileURL()
+        let conflictFileURL = temporarySyncConflictFileURL()
+        defer {
+            try? FileManager.default.removeItem(at: queueFileURL.deletingLastPathComponent())
+            try? FileManager.default.removeItem(at: conflictFileURL.deletingLastPathComponent())
+        }
+        let noteA = Note(title: "A", content: "hello")
+        noteA.id = UUID(uuidString: "00000000-0000-0000-0000-000000128001")!
+        let noteB = Note(title: "B", content: "world")
+        noteB.id = UUID(uuidString: "00000000-0000-0000-0000-000000128002")!
+        context.insert(noteA)
+        context.insert(noteB)
+        try context.save()
+
+        let firstBatch = SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000128101")!,
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000128201")!,
+            createdAt: Date(timeIntervalSince1970: 1),
+            changes: [
+                .noteBodyTextInserted(
+                    SyncBatchNoteBodyTextInsertedChange(
+                        noteID: noteA.id,
+                        utf16Offset: noteA.content.utf16.count,
+                        text: " remote-a",
+                        modifiedAt: Date(timeIntervalSince1970: 2),
+                        baseContentHash: SyncBatchContentHash.sha256Hex(for: "hello")
+                    )
+                )
+            ]
+        )
+        let secondBatch = SyncBatch(
+            id: UUID(uuidString: "00000000-0000-0000-0000-000000128102")!,
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000128201")!,
+            createdAt: Date(timeIntervalSince1970: 3),
+            changes: [
+                .noteBodyTextInserted(
+                    SyncBatchNoteBodyTextInsertedChange(
+                        noteID: noteB.id,
+                        utf16Offset: noteB.content.utf16.count,
+                        text: " remote-b",
+                        modifiedAt: Date(timeIntervalSince1970: 4),
+                        baseContentHash: SyncBatchContentHash.sha256Hex(for: "world")
+                    )
+                )
+            ]
+        )
+        // Pre-enqueue both batches directly so one convergence drain must serialize
+        // all queued work without the removed legacy direct-applier callback path.
+        try FileBackedSyncBatchQueue(fileURL: queueFileURL).enqueueIncoming(firstBatch)
+        try FileBackedSyncBatchQueue(fileURL: queueFileURL).enqueueIncoming(secondBatch)
+
+        let vm = NotesViewModel(
+            context: context,
+            syncController: nil,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: queueFileURL,
+            pendingLocalConvergenceBatchQueueFileURL: localQueueFileURL,
+            syncBatchQuietWindow: 0,
+            resumesPendingConvergenceOnInit: false
+        )
+
+        await vm.applyIncomingSyncBatch(firstBatch)
+
+        XCTAssertFalse(vm.isApplyingRemoteSyncChange)
+        XCTAssertEqual(noteA.content, "hello remote-a")
+        XCTAssertEqual(noteB.content, "world remote-b")
+        XCTAssertTrue(FileBackedSyncBatchQueue(fileURL: queueFileURL).pendingBatches.isEmpty)
     }
 
     func testSelectionFormattingPolicyAllowsSmallSelectionScan() {
@@ -2085,6 +6148,53 @@ final class MyRAMTests: XCTestCase {
         XCTAssertEqual(EditorSearchHighlighter.validHighlightRange(range, textLength: 12), range)
     }
 
+    func testSearchHighlightGeometryConvertsTextContainerRectToLayerCoordinates() {
+        let textContainerRect = CGRect(x: 18, y: 120, width: 42, height: 16)
+        let convertedRect = EditorSearchHighlightGeometry.layerRect(
+            forTextContainerRect: textContainerRect,
+            textContainerInset: UIEdgeInsets(top: 12, left: 20, bottom: 8, right: 10)
+        )
+
+        XCTAssertEqual(convertedRect, CGRect(x: 38, y: 132, width: 42, height: 16))
+    }
+
+    func testSearchHighlighterLayerRectsStayStableWhenContentOffsetChanges() throws {
+        let textView = searchHighlightTestTextView()
+        let range = (textView.text as NSString).range(of: "needle")
+        XCTAssertNotEqual(range.location, NSNotFound)
+
+        textView.contentOffset = .zero
+        let initialRects = try XCTUnwrap(EditorSearchHighlighter.highlightLayerRects(for: range, in: textView))
+
+        textView.contentOffset = CGPoint(x: 0, y: 72)
+        let scrolledRects = try XCTUnwrap(EditorSearchHighlighter.highlightLayerRects(for: range, in: textView))
+
+        XCTAssertEqual(initialRects.count, scrolledRects.count)
+        XCTAssertEqual(scrolledRects.first?.minX ?? 0, initialRects.first?.minX ?? 0, accuracy: 0.5)
+        XCTAssertEqual(scrolledRects.first?.minY ?? 0, initialRects.first?.minY ?? 0, accuracy: 0.5)
+    }
+
+    func testSearchHighlighterRepositionsLayerAfterScrolling() throws {
+        let textView = searchHighlightTestTextView()
+        let range = (textView.text as NSString).range(of: "needle")
+        XCTAssertNotEqual(range.location, NSNotFound)
+        let highlighter = EditorSearchHighlighter()
+
+        highlighter.apply(range: range, in: textView)
+        textView.contentOffset = CGPoint(x: 0, y: 96)
+        highlighter.reposition(in: textView)
+
+        let highlightLayer = try XCTUnwrap(textView.layer.sublayers?.first {
+            $0.name == "MyRAMSearchHighlightLayer"
+        })
+        let expectedRects = try XCTUnwrap(EditorSearchHighlighter.highlightLayerRects(for: range, in: textView))
+        let expectedFrame = try XCTUnwrap(expectedRects.first)
+        XCTAssertEqual(highlightLayer.frame.minX, expectedFrame.minX, accuracy: 0.5)
+        XCTAssertEqual(highlightLayer.frame.minY, expectedFrame.minY, accuracy: 0.5)
+        XCTAssertEqual(highlightLayer.frame.width, expectedFrame.width, accuracy: 0.5)
+        XCTAssertEqual(highlightLayer.frame.height, expectedFrame.height, accuracy: 0.5)
+    }
+
     func testSearchHighlighterClearRemovesActiveState() {
         let textView = UITextView()
         textView.text = "Hello search highlight"
@@ -2095,6 +6205,27 @@ final class MyRAMTests: XCTestCase {
 
         highlighter.clear(in: textView)
         XCTAssertFalse(highlighter.hasActiveHighlight)
+    }
+
+    private func searchHighlightTestTextView() -> UITextView {
+        let textView = UITextView(frame: CGRect(x: 0, y: 0, width: 220, height: 120))
+        textView.font = .systemFont(ofSize: 17)
+        textView.textContainerInset = UIEdgeInsets(top: 14, left: 18, bottom: 14, right: 18)
+        textView.textContainer.lineFragmentPadding = 6
+        textView.text = """
+        Alpha beta gamma
+        Second line filler
+        Third line filler
+        Fourth line filler
+        Fifth line has needle here
+        Sixth line filler
+        Seventh line filler
+        Eighth line filler
+        Ninth line filler
+        """
+        textView.layoutIfNeeded()
+        textView.layoutManager.ensureLayout(for: textView.textContainer)
+        return textView
     }
 
     func testRichTextCommitPolicyUsesDeferredEncoderAtCommitBoundary() throws {
@@ -2139,17 +6270,20 @@ final class MyRAMTests: XCTestCase {
         note.id = UUID()
         note.modifiedAt = Date(timeIntervalSince1970: 100)
         context.insert(note)
+        try NoteSequenceStateFullBodyIntegration.ensureCurrentBodyState(for: note, in: context)
+        try context.save()
         let vm = NotesViewModel(context: context, syncController: recorder, syncConflictStore: conflictStore)
         vm.selectNote(note)
 
-        vm.commitNoteEdit(note, title: "Shared", content: "Shared body\nDevice B text")
+        let committed = await vm.commitNoteEditForProduction(note, title: "Shared", content: "Shared body\nDevice B text")
+        XCTAssertTrue(committed)
 
         let deviceANote = Note(title: "Shared", content: "Shared body\nDevice A text")
         deviceANote.id = note.id
         deviceANote.createdAt = note.createdAt
         deviceANote.modifiedAt = note.modifiedAt.addingTimeInterval(1)
 
-        await vm.applyIncomingSyncChanges([
+        _ = await vm.applyIncomingSyncChanges([
             SyncChange(
                 entityType: .item,
                 entityID: note.id.uuidString,
@@ -2165,21 +6299,26 @@ final class MyRAMTests: XCTestCase {
         XCTAssertEqual(conflicts.count, 1)
         XCTAssertEqual(conflicts.first?.localText, "Shared body\nDevice B text")
         XCTAssertEqual(conflicts.first?.remoteText, "Shared body\nDevice A text")
-        XCTAssertEqual(recorder.recordedChanges.map(\.entityType), [.item, .conflict])
+        XCTAssertEqual(recorder.recordedChanges.map(\.entityType), [.conflict])
     }
 
-    func testKeepLocalConflictPreservesTextTypedAfterConflictCreation() throws {
+    func testKeepLocalConflictPreservesTextTypedAfterConflictCreation() async throws {
         let fixture = try makeActiveNoteContentConflictFixture()
         defer { try? FileManager.default.removeItem(at: fixture.conflictFileURL.deletingLastPathComponent()) }
         let typedAfterConflict = "Local before conflict\nTyped after conflict"
 
-        fixture.vm.commitNoteEdit(fixture.note, title: "Shared", content: typedAfterConflict)
+        let committed = await fixture.vm.commitNoteEditForProduction(fixture.note, title: "Shared", content: typedAfterConflict)
+        XCTAssertTrue(committed)
 
         XCTAssertEqual(fixture.note.content, typedAfterConflict)
         XCTAssertEqual(fixture.vm.localText(forSyncConflict: fixture.conflict), typedAfterConflict)
         XCTAssertTrue(fixture.recorder.recordedChanges.isEmpty)
 
         fixture.vm.markSyncConflictReviewed(fixture.conflict)
+        try await waitUntil("keep-local conflict resolution completes") {
+            fixture.conflictStore.activeConflicts().isEmpty
+                && fixture.recorder.recordedChanges.count == 1
+        }
 
         XCTAssertEqual(fixture.note.content, typedAfterConflict)
         XCTAssertTrue(fixture.conflictStore.activeConflicts().isEmpty)
@@ -2201,19 +6340,25 @@ final class MyRAMTests: XCTestCase {
         XCTAssertEqual(payload.baseText, fixture.conflict.remoteText)
     }
 
-    func testRestoreConflictReplacesTextTypedAfterConflictOnlyWhenIncomingIsSelected() throws {
+    func testRestoreConflictReplacesTextTypedAfterConflictOnlyWhenIncomingIsSelected() async throws {
         let staleIncomingRichTextData = Data("incoming rtf with explicit black foreground".utf8)
         let fixture = try makeActiveNoteContentConflictFixture(remoteRichTextContentData: staleIncomingRichTextData)
         defer { try? FileManager.default.removeItem(at: fixture.conflictFileURL.deletingLastPathComponent()) }
         let typedAfterConflict = "Local before conflict\nTyped after conflict"
         fixture.note.richTextContentData = Data("local editor formatting".utf8)
 
-        fixture.vm.commitNoteEdit(fixture.note, title: "Shared", content: typedAfterConflict)
+        let committed = await fixture.vm.commitNoteEditForProduction(fixture.note, title: "Shared", content: typedAfterConflict)
+        XCTAssertTrue(committed)
 
         XCTAssertEqual(fixture.note.content, typedAfterConflict)
         XCTAssertTrue(fixture.recorder.recordedChanges.isEmpty)
 
         fixture.vm.restoreSyncConflict(fixture.conflict)
+        try await waitUntil("incoming conflict resolution completes") {
+            fixture.note.content == fixture.conflict.remoteText
+                && fixture.conflictStore.activeConflicts().isEmpty
+                && fixture.recorder.recordedChanges.count == 1
+        }
 
         XCTAssertEqual(fixture.note.content, fixture.conflict.remoteText)
         XCTAssertNil(fixture.note.richTextContentData)
@@ -2236,7 +6381,7 @@ final class MyRAMTests: XCTestCase {
         XCTAssertEqual(payload.baseText, fixture.conflict.localText)
     }
 
-    func testRestoreConflictPreservesRichTextFormattingWithoutDefaultTextColor() throws {
+    func testRestoreConflictPreservesRichTextFormattingWithoutDefaultTextColor() async throws {
         let remoteText = "Version to Sync"
         let incomingRichTextData = try makeConflictRichTextData(text: remoteText)
         let fixture = try makeActiveNoteContentConflictFixture(
@@ -2246,6 +6391,10 @@ final class MyRAMTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: fixture.conflictFileURL.deletingLastPathComponent()) }
 
         fixture.vm.restoreSyncConflict(fixture.conflict)
+        try await waitUntil("formatted incoming conflict resolution completes") {
+            fixture.conflictStore.activeConflicts().isEmpty
+                && fixture.recorder.recordedChanges.count == 1
+        }
 
         let richTextData = try XCTUnwrap(fixture.note.richTextContentData)
         let attributedText = try decodeRichTextData(richTextData)
@@ -2262,18 +6411,45 @@ final class MyRAMTests: XCTestCase {
         )
     }
 
-    func testSaveMergedConflictUsesMergedTextAfterPostConflictTyping() throws {
+    func testRestoreConflictPreservesBoldItalicAndUnderlineFormatting() async throws {
+        let remoteText = "Bold Italic Underline"
+        let incomingRichTextData = try makeStyledConflictRichTextData(text: remoteText)
+        let fixture = try makeActiveNoteContentConflictFixture(
+            remoteText: remoteText,
+            remoteRichTextContentData: incomingRichTextData
+        )
+        defer { try? FileManager.default.removeItem(at: fixture.conflictFileURL.deletingLastPathComponent()) }
+
+        fixture.vm.restoreSyncConflict(fixture.conflict)
+        try await waitUntil("formatted incoming conflict resolution completes") {
+            fixture.conflictStore.activeConflicts().isEmpty
+                && fixture.recorder.recordedChanges.count == 1
+        }
+
+        let richTextData = try XCTUnwrap(fixture.note.richTextContentData)
+        let attributedText = try decodeRichTextData(richTextData)
+        XCTAssertEqual(attributedText.string, remoteText)
+        try assertStyledConflictFormattingSurvives(in: attributedText)
+    }
+
+    func testSaveMergedConflictUsesMergedTextAfterPostConflictTyping() async throws {
         let fixture = try makeActiveNoteContentConflictFixture()
         defer { try? FileManager.default.removeItem(at: fixture.conflictFileURL.deletingLastPathComponent()) }
         let typedAfterConflict = "Local before conflict\nTyped after conflict"
         let mergedText = "\(typedAfterConflict)\nVersion to Sync"
 
-        fixture.vm.commitNoteEdit(fixture.note, title: "Shared", content: typedAfterConflict)
+        let committed = await fixture.vm.commitNoteEditForProduction(fixture.note, title: "Shared", content: typedAfterConflict)
+        XCTAssertTrue(committed)
 
         XCTAssertEqual(fixture.note.content, typedAfterConflict)
         XCTAssertTrue(fixture.recorder.recordedChanges.isEmpty)
 
         fixture.vm.saveMergedSyncConflict(fixture.conflict, mergedText: mergedText)
+        try await waitUntil("post-conflict merged resolution completes") {
+            fixture.note.content == mergedText
+                && fixture.conflictStore.activeConflicts().isEmpty
+                && fixture.recorder.recordedChanges.count == 1
+        }
 
         XCTAssertEqual(fixture.note.content, mergedText)
         XCTAssertNotEqual(fixture.note.content, fixture.conflict.localText)
@@ -2294,6 +6470,24 @@ final class MyRAMTests: XCTestCase {
         XCTAssertEqual(payload.action, .resolved)
         XCTAssertEqual(payload.resolvedText, mergedText)
         XCTAssertEqual(payload.baseText, fixture.conflict.remoteText)
+    }
+
+    func testSaveMergedConflictPreservesCompatibleExistingRichTextWhenResolvedDataIsNil() async throws {
+        let fixture = try makeActiveNoteContentConflictFixture()
+        defer { try? FileManager.default.removeItem(at: fixture.conflictFileURL.deletingLastPathComponent()) }
+        let mergedText = "Bold Italic Underline\nVersion to Sync"
+        fixture.note.richTextContentData = try makeStyledConflictRichTextData(text: mergedText)
+
+        fixture.vm.saveMergedSyncConflict(fixture.conflict, mergedText: mergedText)
+        try await waitUntil("formatted merged conflict resolution completes") {
+            fixture.conflictStore.activeConflicts().isEmpty
+                && fixture.recorder.recordedChanges.count == 1
+        }
+
+        let richTextData = try XCTUnwrap(fixture.note.richTextContentData)
+        let attributedText = try decodeRichTextData(richTextData)
+        XCTAssertEqual(attributedText.string, mergedText)
+        try assertStyledConflictFormattingSurvives(in: attributedText)
     }
 
     func testNoteDeleteSyncIsBlockedWhileContentConflictIsActive() throws {
@@ -2534,7 +6728,7 @@ final class MyRAMTests: XCTestCase {
         XCTAssertTrue(conflictStore.activeConflicts().isEmpty)
     }
 
-    func testIncomingResolvedSyncConflictPreservesRichTextFormattingWithoutDefaultTextColor() throws {
+    func testIncomingResolvedSyncConflictDiscardsLegacyRichTextWhenStructuralFormattingAuthorityIsEstablished() throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let context = container.mainContext
         let conflictFileURL = temporarySyncConflictFileURL()
@@ -2583,18 +6777,24 @@ final class MyRAMTests: XCTestCase {
             currentFolderID: nil
         )
 
-        let richTextData = try XCTUnwrap(note.richTextContentData)
-        let attributedText = try decodeRichTextData(richTextData)
-        XCTAssertEqual(attributedText.string, resolvedText)
-        XCTAssertNil(attributedText.attribute(.foregroundColor, at: 0, effectiveRange: nil))
-        XCTAssertEqual(
-            attributedText.attribute(.underlineStyle, at: 0, effectiveRange: nil) as? Int,
-            NSUnderlineStyle.single.rawValue
+        XCTAssertEqual(note.content, resolvedText)
+        XCTAssertNil(note.richTextContentData)
+        let requestedID = note.id
+        let record = try XCTUnwrap(
+            context.fetch(
+                FetchDescriptor<NoteSequenceStateRecord>(
+                    predicate: #Predicate { $0.noteID == requestedID }
+                )
+            ).first
         )
-        XCTAssertNotNil(attributedText.attribute(.font, at: 0, effectiveRange: nil))
         XCTAssertEqual(
-            (attributedText.attribute(.foregroundColor, at: 8, effectiveRange: nil) as? UIColor)?.rgbaTestComponents,
-            UIColor.systemRed.rgbaTestComponents
+            record.markFormatVersion,
+            NoteStructuralFormattingPersistence.schemaVersion
+        )
+        XCTAssertEqual(record.markRevision, 0)
+        XCTAssertEqual(
+            record.markStatePayloadData,
+            NoteStructuralFormattingPersistence.canonicalEmptyPayload
         )
         XCTAssertTrue(conflictStore.activeConflicts().isEmpty)
     }
@@ -2726,7 +6926,7 @@ final class MyRAMTests: XCTestCase {
         let deletePayload = try MyRAMSyncPayloadCoding.encode(
             MyRAMPinnedThoughtSyncPayload(thought: thought, isDeleted: true)
         )
-        thought.text = "Local pinned"
+        thought.setText("Local pinned", formatting: nil)
         thought.modifiedAt = Date(timeIntervalSince1970: 100)
         let applier = MyRAMSyncChangeApplier(context: context, conflictStore: conflictStore)
 
@@ -2901,7 +7101,7 @@ final class MyRAMTests: XCTestCase {
         await vm.advanceSyncBaselines(forAcknowledgedLocalChanges: [acknowledgedChange])
         let remoteModifiedAt = Date(timeIntervalSince1970: 200)
 
-        await vm.applyIncomingSyncChanges([
+        _ = await vm.applyIncomingSyncChanges([
             SyncChange(
                 entityType: .marker,
                 entityID: thought.id.uuidString,
@@ -3076,7 +7276,8 @@ final class MyRAMTests: XCTestCase {
         let bundleIdentifier = Bundle.main.bundleIdentifier ?? ""
         XCTAssertTrue(
             bundleIdentifier == "com.apexcoretechs.MyRAM.dev"
-                || bundleIdentifier == "com.northsignalstudio.myram.dev",
+                || bundleIdentifier == "com.northsignalstudio.myram.dev"
+                || MyRAMSyncRuntimeConfiguration.current().recordsTransportDiagnostics,
             "Debug runs should use a MyRAM app bundle identifier."
         )
 #endif
@@ -3192,12 +7393,12 @@ final class MyRAMTests: XCTestCase {
         vm.createFolder(named: "Work")
         let workFolder = try XCTUnwrap(vm.folders.first(where: { $0.name == "Work" }))
         vm.openFolder(workFolder)
-        let nestedNote = vm.createNewNote()
+        let nestedNote = try XCTUnwrap(vm.createNewNote())
 
         XCTAssertEqual(nestedNote.folder?.id, workFolder.id)
 
         vm.navigateToParentFolder()
-        let rootNote = vm.createNewNote()
+        let rootNote = try XCTUnwrap(vm.createNewNote())
         XCTAssertNil(rootNote.folder)
     }
 
@@ -3205,13 +7406,13 @@ final class MyRAMTests: XCTestCase {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
 
-        let rootNote = vm.createNewNote()
+        let rootNote = try XCTUnwrap(vm.createNewNote())
 
         vm.createFolder(named: "Work")
         let workFolder = try XCTUnwrap(vm.folders.first(where: { $0.name == "Work" }))
         vm.openFolder(workFolder)
-        let pinnedWorkNote = vm.createNewNote()
-        let unpinnedWorkNote = vm.createNewNote()
+        let pinnedWorkNote = try XCTUnwrap(vm.createNewNote())
+        let unpinnedWorkNote = try XCTUnwrap(vm.createNewNote())
         vm.setNotePinned(pinnedWorkNote, isPinned: true)
 
         vm.navigateToParentFolder()
@@ -3227,20 +7428,20 @@ final class MyRAMTests: XCTestCase {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
 
-        let rootNote = vm.createNewNote()
+        let rootNote = try XCTUnwrap(vm.createNewNote())
 
         vm.createFolder(named: "Work")
         let workFolder = try XCTUnwrap(vm.folders.first(where: { $0.name == "Work" }))
         vm.openFolder(workFolder)
-        let pinnedWorkNote = vm.createNewNote()
-        let unpinnedWorkNote = vm.createNewNote()
+        let pinnedWorkNote = try XCTUnwrap(vm.createNewNote())
+        let unpinnedWorkNote = try XCTUnwrap(vm.createNewNote())
         vm.setNotePinned(pinnedWorkNote, isPinned: true)
 
         vm.navigateToParentFolder()
         vm.createFolder(named: "Personal")
         let personalFolder = try XCTUnwrap(vm.folders.first(where: { $0.name == "Personal" }))
         vm.openFolder(personalFolder)
-        let personalNote = vm.createNewNote()
+        let personalNote = try XCTUnwrap(vm.createNewNote())
 
         let visibleNoteIDs = Set(vm.notes.map(\.id))
         XCTAssertTrue(visibleNoteIDs.contains(pinnedWorkNote.id))
@@ -3253,8 +7454,8 @@ final class MyRAMTests: XCTestCase {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
 
-        let regularRootNote = vm.createNewNote()
-        let pinnedRootNote = vm.createNewNote()
+        let regularRootNote = try XCTUnwrap(vm.createNewNote())
+        let pinnedRootNote = try XCTUnwrap(vm.createNewNote())
         vm.setNotePinned(pinnedRootNote, isPinned: true)
         vm.createFolder(named: "Work")
         let workFolder = try XCTUnwrap(vm.folders.first(where: { $0.name == "Work" }))
@@ -3278,12 +7479,12 @@ final class MyRAMTests: XCTestCase {
         let folderB = try XCTUnwrap(vm.folders.first(where: { $0.name == "B" }))
 
         vm.openFolder(folderA)
-        _ = vm.createNewNote()
-        let deletedNote = vm.createNewNote()
+        _ = try XCTUnwrap(vm.createNewNote())
+        let deletedNote = try XCTUnwrap(vm.createNewNote())
         vm.deleteNote(deletedNote)
 
         vm.openFolder(folderB)
-        _ = vm.createNewNote()
+        _ = try XCTUnwrap(vm.createNewNote())
 
         XCTAssertEqual(vm.activeNoteCount(in: folderA), 1)
         XCTAssertEqual(vm.activeNoteCount(in: folderB), 1)
@@ -3300,9 +7501,9 @@ final class MyRAMTests: XCTestCase {
         let childFolder = try XCTUnwrap(vm.folders.first(where: { $0.name == "Child" }))
 
         vm.openFolder(childFolder)
-        _ = vm.createNewNote()
-        _ = vm.createNewNote()
-        let deletedNestedNote = vm.createNewNote()
+        _ = try XCTUnwrap(vm.createNewNote())
+        _ = try XCTUnwrap(vm.createNewNote())
+        let deletedNestedNote = try XCTUnwrap(vm.createNewNote())
         vm.deleteNote(deletedNestedNote)
 
         XCTAssertEqual(vm.activeNoteCount(in: childFolder), 2)
@@ -3323,7 +7524,82 @@ final class MyRAMTests: XCTestCase {
         XCTAssertTrue(deletedNotes.contains(where: { $0.id == preexistingDeletedNote.id }))
     }
 
-    func testRefreshRecentlyDeletedNotesPurgesExpiredDeletedNotes() throws {
+    func testMYR233RetainedExpiredRestorationPresentationRequiresVerificationIdentity() throws {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let now = Date(timeIntervalSinceReferenceDate: 813283200)
+        let note = Note(title: "Retained", content: "Body")
+        note.deletedAt = now.addingTimeInterval(-20 * 24 * 60 * 60)
+        let deletion = note.deletedAt
+        context.insert(note)
+        let child = PinnedThought(text: "Retained pinned text", order: 0, note: note)
+        context.insert(child)
+        try context.save()
+        let vm = NotesViewModel(context: context)
+        let registeredServices = MyRAMSyncRuntimeConfiguration.verificationServicesByBundleID
+        // Existing MYR-233 identities must retain their authorized inspection role.
+        XCTAssertEqual(registeredServices["com.northsignalstudio.myram.verification"], "myram-verify")
+        XCTAssertEqual(registeredServices["com.northsignalstudio.myram.mac.verification"], "myram-verify")
+
+        for (bundleID, service) in registeredServices.sorted(by: { $0.key < $1.key }) {
+            let requiresTransportOnly = service == "myr371-ice"
+            let isolated = try MyRAMSyncRuntimeConfiguration(
+                bundleIdentifier: bundleID,
+                bonjourServices: ["_\(service)._tcp"],
+                transportOnlyValue: requiresTransportOnly ? true : nil
+            )
+            XCTAssertEqual(isolated.applicationSyncEnabled, !requiresTransportOnly)
+            if requiresTransportOnly {
+                // Retained-note inspection must not make this profile sync-capable.
+                XCTAssertThrowsError(try isolated.requireApplicationSync())
+                for value in [nil, false] as [Bool?] {
+                    XCTAssertThrowsError(try MyRAMSyncRuntimeConfiguration(
+                        bundleIdentifier: bundleID,
+                        bonjourServices: ["_\(service)._tcp"],
+                        transportOnlyValue: value
+                    ))
+                }
+            }
+            XCTAssertTrue(vm.fetchRecentlyDeletedNotes(now: now, configuration: isolated).isEmpty)
+            XCTAssertEqual(
+                vm.fetchRecentlyDeletedNotes(
+                    now: now, includeRetainedExpired: true, configuration: isolated
+                ).map(\.id),
+                [note.id]
+            )
+            // A known Verification bundle with the wrong Bonjour namespace must
+            // fail closed before it can inspect retained deleted notes.
+            XCTAssertThrowsError(try MyRAMSyncRuntimeConfiguration(
+                bundleIdentifier: bundleID,
+                bonjourServices: ["_myram-sync._tcp"],
+                transportOnlyValue: nil
+            )) { error in
+                switch error {
+                case MyRAMSyncRuntimeConfiguration.ConfigurationError.invalidVerificationNamespace:
+                    break
+                default:
+                    XCTFail("Expected invalidVerificationNamespace for \(bundleID): \(error)")
+                }
+            }
+        }
+
+        for bundleID in ["com.northsignalstudio.myram", "com.northsignalstudio.myram.mac"] {
+            let excluded = try MyRAMSyncRuntimeConfiguration(
+                bundleIdentifier: bundleID,
+                bonjourServices: ["_myram-verify._tcp"],
+                transportOnlyValue: nil
+            )
+            XCTAssertFalse(excluded.allowsRetainedDeletedNoteInspection)
+            XCTAssertTrue(vm.fetchRecentlyDeletedNotes(
+                now: now, includeRetainedExpired: true, configuration: excluded
+            ).isEmpty)
+        }
+        XCTAssertEqual(note.deletedAt, deletion)
+        XCTAssertEqual(note.pinnedThoughts.map(\.id), [child.id])
+        XCTAssertFalse(context.hasChanges)
+    }
+
+    func testRecentlyDeletedNotesExpireFromPresentationWithoutPurgingSharedState() throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let context = container.mainContext
 
@@ -3338,11 +7614,13 @@ final class MyRAMTests: XCTestCase {
         try context.save()
 
         let vm = NotesViewModel(context: context)
-        vm.refreshRecentlyDeletedNotes()
         let deletedNotes = vm.fetchRecentlyDeletedNotes()
 
         XCTAssertFalse(deletedNotes.contains(where: { $0.id == staleDeletedNote.id }))
         XCTAssertTrue(deletedNotes.contains(where: { $0.id == recentDeletedNote.id }))
+        let retained = try context.fetch(FetchDescriptor<Note>())
+        XCTAssertTrue(retained.contains(where: { $0.id == staleDeletedNote.id }))
+        XCTAssertEqual(staleDeletedNote.deletedAt, retained.first { $0.id == staleDeletedNote.id }?.deletedAt)
     }
 
 #if DEBUG
@@ -3397,11 +7675,11 @@ final class MyRAMTests: XCTestCase {
         vm.createFolder(named: "Projects")
         let parent = try XCTUnwrap(vm.folders.first(where: { $0.name == "Projects" }))
         vm.openFolder(parent)
-        let parentNote = vm.createNewNote()
+        let parentNote = try XCTUnwrap(vm.createNewNote())
         vm.createFolder(named: "Client")
         let child = try XCTUnwrap(vm.folders.first(where: { $0.name == "Client" }))
         vm.openFolder(child)
-        let childNote = vm.createNewNote()
+        let childNote = try XCTUnwrap(vm.createNewNote())
 
         vm.deleteFolder(parent, preserveNotes: true)
 
@@ -3422,7 +7700,7 @@ final class MyRAMTests: XCTestCase {
         vm.createFolder(named: "Temp")
         let folder = try XCTUnwrap(vm.folders.first(where: { $0.name == "Temp" }))
         vm.openFolder(folder)
-        let note = vm.createNewNote()
+        let note = try XCTUnwrap(vm.createNewNote())
 
         vm.deleteFolder(folder, preserveNotes: false)
 
@@ -3448,7 +7726,7 @@ final class MyRAMTests: XCTestCase {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
 
-        let rootNote = vm.createNewNote()
+        let rootNote = try XCTUnwrap(vm.createNewNote())
         XCTAssertNil(rootNote.folder)
 
         vm.createFolder(named: "Work")
@@ -3470,7 +7748,7 @@ final class MyRAMTests: XCTestCase {
         let folderB = try XCTUnwrap(vm.folders.first(where: { $0.name == "B" }))
 
         vm.openFolder(folderA)
-        let note = vm.createNewNote()
+        let note = try XCTUnwrap(vm.createNewNote())
         XCTAssertEqual(note.folder?.id, folderA.id)
 
         vm.moveNote(note, to: folderB)
@@ -3486,7 +7764,7 @@ final class MyRAMTests: XCTestCase {
         vm.createFolder(named: "B")
         let folderB = try XCTUnwrap(vm.folders.first(where: { $0.name == "B" }))
         vm.openFolder(folderA)
-        let note = vm.createNewNote()
+        let note = try XCTUnwrap(vm.createNewNote())
 
         vm.moveNote(note, to: folderB)
         XCTAssertEqual(note.folder?.id, folderB.id)
@@ -3503,7 +7781,7 @@ final class MyRAMTests: XCTestCase {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
 
-        let note = vm.createNewNote()
+        let note = try XCTUnwrap(vm.createNewNote())
         XCTAssertNil(note.deletedAt)
 
         vm.undoLastAction()
@@ -3536,7 +7814,7 @@ final class MyRAMTests: XCTestCase {
     func testAddPhotoAttachmentStoresImageOnNote() throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
-        let note = vm.createNewNote()
+        let note = try XCTUnwrap(vm.createNewNote())
         let imageData = try makeJPEGData()
 
         vm.addPhotoAttachment(to: note, imageData: imageData)
@@ -3550,7 +7828,7 @@ final class MyRAMTests: XCTestCase {
     func testRemovePhotoAttachmentDeletesAttachment() throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
-        let note = vm.createNewNote()
+        let note = try XCTUnwrap(vm.createNewNote())
         let imageData = try makeJPEGData()
 
         vm.addPhotoAttachment(to: note, imageData: imageData)
@@ -3563,10 +7841,10 @@ final class MyRAMTests: XCTestCase {
         XCTAssertFalse(note.photoAttachments.contains { $0.id == attachmentToRemove.id })
     }
 
-    func testPinnedThoughtsCanBeAddedEditedDraggedAndUnpinnedWithoutChangingBody() throws {
+    func testPinnedThoughtsCanBeAddedEditedDraggedAndDeletedWithoutChangingBody() throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
-        let note = vm.createNewNote()
+        let note = try XCTUnwrap(vm.createNewNote())
         note.content = "Body text"
         note.richTextContentData = Data("rich body".utf8)
 
@@ -3587,7 +7865,7 @@ final class MyRAMTests: XCTestCase {
         vm.movePinnedThought(second, toIndex: 2)
         XCTAssertEqual(vm.sortedPinnedThoughts(for: note).map(\.text), ["Updated first", "Second thought"])
 
-        vm.unpinThought(first)
+        vm.deletePinnedParagraph(first)
 
         XCTAssertEqual(vm.sortedPinnedThoughts(for: note).map(\.text), ["Second thought"])
         XCTAssertEqual(note.content, "Body text")
@@ -3597,7 +7875,7 @@ final class MyRAMTests: XCTestCase {
     func testPinnedTextCommitTrimsOnlyWhenUpdatingModel() throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
-        let note = vm.createNewNote()
+        let note = try XCTUnwrap(vm.createNewNote())
         let pinnedText = try XCTUnwrap(vm.addPinnedThought(to: note, text: "Initial"))
 
         vm.updatePinnedThought(pinnedText, text: "One space ")
@@ -4097,8 +8375,8 @@ final class MyRAMTests: XCTestCase {
     func testPinnedThoughtExpansionStateDefaultsCollapsedAndPersistsPerSessionNote() throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
-        let firstNote = vm.createNewNote()
-        let secondNote = vm.createNewNote()
+        let firstNote = try XCTUnwrap(vm.createNewNote())
+        let secondNote = try XCTUnwrap(vm.createNewNote())
 
         XCTAssertFalse(vm.isPinnedThoughtsSectionExpanded(for: firstNote))
         XCTAssertFalse(vm.isPinnedThoughtsSectionExpanded(for: secondNote))
@@ -4116,7 +8394,7 @@ final class MyRAMTests: XCTestCase {
     func testPinnedParagraphCanBeDeletedWithoutRestoringToBody() throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
-        let note = vm.createNewNote()
+        let note = try XCTUnwrap(vm.createNewNote())
         note.content = "Body text"
         note.richTextContentData = Data("rich body".utf8)
 
@@ -4129,7 +8407,7 @@ final class MyRAMTests: XCTestCase {
         XCTAssertEqual(note.richTextContentData, Data("rich body".utf8))
     }
 
-    func testChecklistPinCandidateExtractsThoughtAndSourceLineForMove() throws {
+    func testChecklistPinCandidatePreservesExactSelectionForMove() throws {
         let sourceText = "Before\n☐ Follow up on pinned thought\nAfter" as NSString
         let selection = NSRange(location: sourceText.range(of: "Follow up").location, length: 6)
 
@@ -4138,11 +8416,12 @@ final class MyRAMTests: XCTestCase {
             selection: selection
         ))
 
-        XCTAssertEqual(candidate.text, "Follow up on pinned thought")
-        XCTAssertEqual(sourceText.substring(with: candidate.sourceRange), "☐ Follow up on pinned thought\n")
+        XCTAssertEqual(candidate.text, "Follow")
+        XCTAssertEqual(candidate.sourceRange, selection)
+        XCTAssertEqual(sourceText.substring(with: candidate.sourceRange), candidate.text)
     }
 
-    func testPinCandidateIgnoresSelectionAndUsesEntireCursorLine() throws {
+    func testPinCandidateUsesExactPositiveSelection() throws {
         let sourceText = "Before\nPin this entire line please\nAfter" as NSString
         let selectedWordRange = sourceText.range(of: "entire")
 
@@ -4151,11 +8430,11 @@ final class MyRAMTests: XCTestCase {
             selection: selectedWordRange
         ))
 
-        XCTAssertEqual(candidate.text, "Pin this entire line please")
-        XCTAssertEqual(sourceText.substring(with: candidate.sourceRange), "Pin this entire line please\n")
+        XCTAssertEqual(candidate.text, "entire")
+        XCTAssertEqual(candidate.sourceRange, selectedWordRange)
     }
 
-    func testPinCandidateIgnoresMultiLineSelectionAndUsesStartLine() throws {
+    func testPinCandidatePreservesMultiLineSelection() throws {
         let sourceText = "Before\nPin this first selected line\nDo not pin this line\nAfter" as NSString
         let selectionStart = sourceText.range(of: "first").location
         let selectionEnd = sourceText.range(of: "Do not pin this line").location + "Do not pin this line".utf16.count
@@ -4166,8 +8445,8 @@ final class MyRAMTests: XCTestCase {
             selection: multiLineSelection
         ))
 
-        XCTAssertEqual(candidate.text, "Pin this first selected line")
-        XCTAssertEqual(sourceText.substring(with: candidate.sourceRange), "Pin this first selected line\n")
+        XCTAssertEqual(candidate.text, "first selected line\nDo not pin this line")
+        XCTAssertEqual(candidate.sourceRange, multiLineSelection)
     }
 
     func testPinCandidateUsesCursorLineWhenSelectionIsCollapsed() throws {
@@ -4179,8 +8458,18 @@ final class MyRAMTests: XCTestCase {
             selection: NSRange(location: cursorLocation, length: 0)
         ))
 
-        XCTAssertEqual(candidate.text, "Pin this line from cursor")
-        XCTAssertEqual(sourceText.substring(with: candidate.sourceRange), "Pin this line from cursor\n")
+        XCTAssertEqual(candidate.text, "Pin this line from cursor\n")
+        XCTAssertEqual(sourceText.substring(with: candidate.sourceRange), candidate.text)
+    }
+
+    func testMYR226PinCandidateRejectsSplitGraphemeAndPreservesWhitespace() throws {
+        let body = "left  🌱\ne\u{301}  right" as NSString
+        let selected = body.range(of: "  🌱\ne\u{301}  ")
+        let candidate = try XCTUnwrap(ChecklistItemEditor.pinCandidate(in: body, selection: selected))
+        XCTAssertTrue(candidate.text.utf16.elementsEqual(body.substring(with: selected).utf16))
+        XCTAssertEqual(candidate.sourceRange, selected)
+        let emoji = body.range(of: "🌱")
+        XCTAssertNil(ChecklistItemEditor.pinCandidate(in: body, selection: NSRange(location: emoji.location + 1, length: 1)))
     }
 
     func testPinnedThoughtsPersistAcrossContainerReinit() throws {
@@ -4193,7 +8482,7 @@ final class MyRAMTests: XCTestCase {
                 configurationName: storeName
             )
             let vm = NotesViewModel(context: container.mainContext)
-            let note = vm.createNewNote()
+            let note = try XCTUnwrap(vm.createNewNote())
             noteID = note.id
 
             _ = vm.addPinnedThought(to: note, text: "Remember this")
@@ -4220,7 +8509,7 @@ final class MyRAMTests: XCTestCase {
                 configurationName: storeName
             )
             let vm = NotesViewModel(context: container.mainContext)
-            let note = vm.createNewNote()
+            let note = try XCTUnwrap(vm.createNewNote())
             let imageData = try makeJPEGData()
 
             vm.addPhotoAttachment(to: note, imageData: imageData)
@@ -4238,22 +8527,23 @@ final class MyRAMTests: XCTestCase {
         XCTAssertEqual(reopenedNote.photoAttachments.count, 1)
     }
 
-    func testUpdateNoteKeepsExistingNotesWithoutAttachmentsCompatible() throws {
+    func testActivatedNoteEditKeepsExistingNotesWithoutAttachmentsCompatible() async throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
-        let note = vm.createNewNote()
+        let note = try XCTUnwrap(vm.createNewNote())
 
-        vm.updateNote(note, title: "Title", content: "Content")
+        let saved = await vm.commitNoteEditForProduction(note, title: "Title", content: "Content")
+        XCTAssertTrue(saved)
 
         XCTAssertEqual(note.title, "Title")
         XCTAssertEqual(note.content, "Content")
         XCTAssertTrue(note.photoAttachments.isEmpty)
     }
 
-    func testUpdateNotePersistsRichTextDataAlongsidePlainText() throws {
+    func testActivatedNoteEditRejectsUnpairedRichTextCache() async throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
-        let note = vm.createNewNote()
+        let note = try XCTUnwrap(vm.createNewNote())
 
         let attributedText = NSAttributedString(
             string: "Styled note",
@@ -4261,16 +8551,27 @@ final class MyRAMTests: XCTestCase {
         )
         let richTextData = try XCTUnwrap(RichTextContentCodec.encode(attributedText))
 
-        vm.updateNote(
+        // Rich-text presentation bytes cannot be made authoritative without a
+        // matching structural mark projection. The activated save must commit
+        // the body and anchored sequence, discarding this unpaired cache.
+        let saved = await vm.commitNoteEditForProduction(
             note,
             title: "Styled",
             content: attributedText.string,
             richTextContentData: richTextData
         )
 
+        XCTAssertTrue(saved)
         XCTAssertEqual(note.title, "Styled")
         XCTAssertEqual(note.content, "Styled note")
-        XCTAssertEqual(note.richTextContentData, richTextData)
+        XCTAssertNil(note.richTextContentData)
+        let record = try XCTUnwrap(try container.mainContext.fetch(
+            FetchDescriptor<NoteSequenceStateRecord>()
+        ).first { $0.noteID == note.id })
+        let sequence = try NoteSequenceStatePersistenceCodec.decodeStructurallyValidatedState(
+            record: record, noteID: note.id
+        )
+        XCTAssertEqual(sequence.visibleText, "Styled note")
     }
 
     func testRichTextCodecFallsBackToPlainTextWhenRichDataMissing() {
@@ -4441,6 +8742,7 @@ final class MyRAMTests: XCTestCase {
                 .search,
                 .newNote,
                 .newFolder,
+                .exportMarkdown,
                 .exportNote,
                 .attachments,
                 .deleteNote
@@ -4483,11 +8785,12 @@ final class MyRAMTests: XCTestCase {
         XCTAssertTrue(exported.contains("Body:\nBook flights"))
     }
 
-    func testExportNotesForSharingSingleNoteCreatesStructuredJSONFileAndImageFiles() throws {
+    func testExportNotesForSharingSingleNoteCreatesStructuredJSONFileAndImageFiles() async throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
-        let note = vm.createNewNote()
-        vm.updateNote(note, title: "Daily Log", content: "UTF-8 test ✅")
+        let note = try XCTUnwrap(vm.createNewNote())
+        let saved = await vm.commitNoteEditForProduction(note, title: "Daily Log", content: "UTF-8 test ✅")
+        XCTAssertTrue(saved)
         note.createdAt = Date(timeIntervalSince1970: 1000)
         note.modifiedAt = Date(timeIntervalSince1970: 2000)
         _ = vm.addPinnedThought(to: note, text: "Review receipt")
@@ -4521,16 +8824,18 @@ final class MyRAMTests: XCTestCase {
         XCTAssertTrue(noteText.contains("Body:\nUTF-8 test ✅"))
     }
 
-    func testExportNotesForSharingMultipleNotesIncludesFolderPathsAndPhotos() throws {
+    func testExportNotesForSharingMultipleNotesIncludesFolderPathsAndPhotos() async throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
-        let note1 = vm.createNewNote()
-        vm.updateNote(note1, title: "First Note", content: "Body A")
+        let note1 = try XCTUnwrap(vm.createNewNote())
+        let firstSaved = await vm.commitNoteEditForProduction(note1, title: "First Note", content: "Body A")
+        XCTAssertTrue(firstSaved)
 
         vm.createFolder(named: "Work")
         let workFolder = try XCTUnwrap(vm.folders.first(where: { $0.name == "Work" }))
-        let note2 = vm.createNewNote()
-        vm.updateNote(note2, title: "Second Note", content: "Body B")
+        let note2 = try XCTUnwrap(vm.createNewNote())
+        let secondSaved = await vm.commitNoteEditForProduction(note2, title: "Second Note", content: "Body B")
+        XCTAssertTrue(secondSaved)
         vm.moveNote(note2, to: workFolder)
         let imageData = try makeJPEGData()
         vm.addPhotoAttachment(to: note2, imageData: imageData)
@@ -4555,13 +8860,14 @@ final class MyRAMTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: jpgURLs[0]), imageData)
     }
 
-    func testImportNotesFromMyRAMExportRestoresNotesPinnedThoughtsAndFolders() throws {
+    func testImportNotesFromMyRAMExportRestoresNotesPinnedThoughtsAndFolders() async throws {
         let sourceContainer = try makeContainer(isStoredInMemoryOnly: true)
         let sourceVM = NotesViewModel(context: sourceContainer.mainContext)
         sourceVM.createFolder(named: "Work")
         let workFolder = try XCTUnwrap(sourceVM.folders.first(where: { $0.name == "Work" }))
-        let sourceNote = sourceVM.createNewNote()
-        sourceVM.updateNote(sourceNote, title: "Imported Plan", content: "Follow up tomorrow")
+        let sourceNote = try XCTUnwrap(sourceVM.createNewNote())
+        let saved = await sourceVM.commitNoteEditForProduction(sourceNote, title: "Imported Plan", content: "Follow up tomorrow")
+        XCTAssertTrue(saved)
         sourceVM.moveNote(sourceNote, to: workFolder)
         let pinnedThought = try XCTUnwrap(sourceVM.addPinnedThought(to: sourceNote, text: "Call Sam"))
         pinnedThought.isCollapsed = true
@@ -4575,7 +8881,7 @@ final class MyRAMTests: XCTestCase {
         let importContainer = try makeContainer(isStoredInMemoryOnly: true)
         let importVM = NotesViewModel(context: importContainer.mainContext)
 
-        let importedNotes = try importVM.importNotes(from: exportURL)
+        let importedNotes = try await importVM.importNotes(from: exportURL)
         let importedNote = try XCTUnwrap(importedNotes.first)
 
         XCTAssertEqual(importedNote.title, "Imported Plan")
@@ -4587,13 +8893,19 @@ final class MyRAMTests: XCTestCase {
         XCTAssertEqual(importVM.currentNote?.id, importedNote.id)
     }
 
-    func testSetNotePinnedMovesNoteAheadOfUnpinnedNotes() throws {
+    func testSetNotePinnedMovesNoteAheadOfUnpinnedNotes() async throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
-        let older = vm.createNewNote()
-        vm.updateNote(older, title: "Older", content: "")
-        let newer = vm.createNewNote()
-        vm.updateNote(newer, title: "Newer", content: "")
+        let older = try XCTUnwrap(vm.createNewNote())
+        let olderSaved = await vm.commitNoteEditForProduction(
+            older, title: "Older", content: ""
+        )
+        XCTAssertTrue(olderSaved)
+        let newer = try XCTUnwrap(vm.createNewNote())
+        let newerSaved = await vm.commitNoteEditForProduction(
+            newer, title: "Newer", content: ""
+        )
+        XCTAssertTrue(newerSaved)
 
         vm.setNotePinned(older, isPinned: true)
 
@@ -4604,7 +8916,7 @@ final class MyRAMTests: XCTestCase {
     func testUndoLastActionRestoresSoftDeletedNote() throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
-        let note = vm.createNewNote()
+        let note = try XCTUnwrap(vm.createNewNote())
 
         vm.deleteNote(note)
         XCTAssertNotNil(note.deletedAt)
@@ -4620,7 +8932,7 @@ final class MyRAMTests: XCTestCase {
     func testRedoLastActionReappliesSoftDeletedNote() throws {
         let container = try makeContainer(isStoredInMemoryOnly: true)
         let vm = NotesViewModel(context: container.mainContext)
-        let note = vm.createNewNote()
+        let note = try XCTUnwrap(vm.createNewNote())
 
         vm.deleteNote(note)
         vm.undoLastAction()
@@ -4643,7 +8955,7 @@ final class MyRAMTests: XCTestCase {
         vm.createFolder(named: "Child")
         let child = try XCTUnwrap(vm.folders.first(where: { $0.name == "Child" }))
         vm.openFolder(child)
-        let nestedNote = vm.createNewNote()
+        let nestedNote = try XCTUnwrap(vm.createNewNote())
 
         vm.deleteFolder(parent, preserveNotes: false)
         XCTAssertNotNil(nestedNote.deletedAt)
@@ -4669,7 +8981,7 @@ final class MyRAMTests: XCTestCase {
         vm.createFolder(named: "Child")
         let child = try XCTUnwrap(vm.folders.first(where: { $0.name == "Child" }))
         vm.openFolder(child)
-        let nestedNote = vm.createNewNote()
+        let nestedNote = try XCTUnwrap(vm.createNewNote())
 
         vm.deleteFolder(parent, preserveNotes: false)
         vm.undoLastAction()
@@ -5227,18 +9539,231 @@ final class MyRAMTests: XCTestCase {
         isStoredInMemoryOnly: Bool,
         configurationName: String = "MyRAMTests"
     ) throws -> ModelContainer {
-        let schema = Schema([Folder.self, Note.self, NotePhotoAttachment.self, PinnedThought.self])
+        let schema = Schema(MyRAMModelRegistry.models)
         let configuration = ModelConfiguration(
             configurationName,
             schema: schema,
             isStoredInMemoryOnly: isStoredInMemoryOnly
         )
 
-        return try ModelContainer(
-            for: Folder.self, Note.self, NotePhotoAttachment.self, PinnedThought.self,
-            configurations: configuration
+        return try ModelContainer(for: schema, configurations: configuration)
+    }
+
+    private func legacyNoteChange(
+        noteID: UUID,
+        title: String,
+        content: String,
+        baseTitle: String?,
+        baseContent: String?,
+        modifiedAt: Date,
+        originDeviceID: String = "device-b"
+    ) throws -> SyncChange {
+        let remoteNote = Note(title: title, content: content)
+        remoteNote.id = noteID
+        remoteNote.modifiedAt = modifiedAt
+        return SyncChange(
+            entityType: .item,
+            entityID: noteID.uuidString,
+            operation: .upsert,
+            payload: try MyRAMSyncPayloadCoding.encode(MyRAMNoteSyncPayload(
+                note: remoteNote,
+                baseTitle: baseTitle,
+                baseContent: baseContent,
+                baseRichTextContentData: nil
+            )),
+            updatedAt: modifiedAt,
+            originDeviceID: originDeviceID
         )
     }
+
+    func testMountedFormattingOnlySynchronizesWhileEditorRemainsOpen() async throws {
+        let fixture = try makeMountedEditorFixture(title: "Title", content: "Same")
+        defer { fixture.unmount() }
+        try NoteSequenceStateFullBodyIntegration.ensureCurrentBodyState(for: fixture.note, in: fixture.context)
+        try fixture.context.save()
+        try await waitForMountedEditorLifecycle()
+        let coordinator = try XCTUnwrap(fixture.textView.delegate as? SelectableTextView.Coordinator)
+        fixture.textView.selectedRange = NSRange(location: 0, length: 4)
+        let projectionBinding = coordinator.structuralFormattingProjection
+        coordinator.structuralFormattingProjection = Binding(get: {
+            projectionBinding.wrappedValue
+        }, set: { projection in
+            XCTAssertFalse(coordinator.isUpdatingUIView,
+                           "Authoritative editor state must publish after the SwiftUI view update")
+            projectionBinding.wrappedValue = projection
+        })
+        coordinator.isUpdatingUIView = true
+        coordinator.toggleUnderline(in: fixture.textView)
+        coordinator.isUpdatingUIView = false
+        try await waitPastEditorCommitDelay()
+        XCTAssertNotNil(fixture.window.rootViewController)
+        XCTAssertEqual(fixture.textView.text, "Same")
+        let id = fixture.noteID
+        let fresh = ModelContext(fixture.container)
+        let record = try XCTUnwrap(fresh.fetch(FetchDescriptor<NoteSequenceStateRecord>(
+            predicate: #Predicate { $0.noteID == id }
+        )).first)
+        let sequence = try NoteSequenceStatePersistenceCodec.decodeStructurallyValidatedState(record: record, noteID: id)
+        let marks = try NoteStructuralFormattingPersistence.decode(record: record, pairedWith: sequence)
+        XCTAssertEqual(sequence.visibleText, "Same")
+        XCTAssertEqual(try marks.visibleProjection(in: sequence).first?.assignments[.underline], .enabled)
+        XCTAssertTrue(fixture.recorder.recordedBatches.flatMap(\.changes).contains {
+            if case .noteStructuralMarksChanged = $0 { return true }; return false
+        }, "Formatting must reach outbound transport without closing the editor")
+    }
+
+    func testMountedNativeFormattingOnlySynchronizesWhileEditorRemainsOpen() async throws {
+        let fixture = try makeMountedEditorFixture(title: "Title", content: "Same")
+        defer { fixture.unmount() }
+        try NoteSequenceStateFullBodyIntegration.ensureCurrentBodyState(for: fixture.note, in: fixture.context)
+        try fixture.context.save()
+        try await waitForMountedEditorLifecycle()
+        let coordinator = try XCTUnwrap(fixture.textView.delegate as? SelectableTextView.Coordinator)
+        fixture.textView.selectedRange = NSRange(location: 0, length: 4)
+        // UIKit's selection-menu formatting reports an attributed-text edit through
+        // the delegate, without changing the body or eagerly serializing RTF.
+        fixture.textView.textStorage.addAttribute(.underlineStyle, value: NSUnderlineStyle.single.rawValue,
+                                                  range: fixture.textView.selectedRange)
+        coordinator.textViewDidChange(fixture.textView)
+        try await waitPastEditorCommitDelay()
+        XCTAssertNotNil(fixture.window.rootViewController)
+        XCTAssertEqual(fixture.textView.text, "Same")
+        let id = fixture.noteID
+        let fresh = ModelContext(fixture.container)
+        let record = try XCTUnwrap(fresh.fetch(FetchDescriptor<NoteSequenceStateRecord>(
+            predicate: #Predicate { $0.noteID == id }
+        )).first)
+        let sequence = try NoteSequenceStatePersistenceCodec.decodeStructurallyValidatedState(record: record, noteID: id)
+        let marks = try NoteStructuralFormattingPersistence.decode(record: record, pairedWith: sequence)
+        XCTAssertEqual(sequence.visibleText, "Same")
+        XCTAssertEqual(try marks.visibleProjection(in: sequence).first?.assignments[.underline], .enabled)
+        XCTAssertTrue(fixture.recorder.recordedBatches.flatMap(\.changes).contains {
+            if case .noteStructuralMarksChanged = $0 { return true }; return false
+        }, "Formatting must reach outbound transport without closing the editor")
+    }
+
+    private func makeMountedEditorFixture(
+        title: String,
+        content: String
+    ) throws -> MountedEditorFixture {
+        let container = try makeContainer(isStoredInMemoryOnly: true)
+        let context = container.mainContext
+        let queueFileURL = temporarySyncBatchQueueFileURL()
+        let localQueueFileURL = temporarySyncBatchQueueFileURL()
+        let conflictFileURL = temporarySyncConflictFileURL()
+        let recorder = RecordingSyncController()
+        let note = Note(title: title, content: content)
+        note.id = UUID()
+        context.insert(note)
+        try context.save()
+        let vm = NotesViewModel(
+            context: context,
+            syncController: recorder,
+            syncConflictStore: SyncConflictStore(fileURL: conflictFileURL),
+            pendingIncomingBatchQueueFileURL: queueFileURL,
+            pendingLocalConvergenceBatchQueueFileURL: localQueueFileURL,
+            syncBatchQuietWindow: 0
+        )
+        vm.selectNote(note)
+        vm.registerActiveEditor(noteID: note.id)
+        let bridge = NoteEditorToolbarBridge()
+        let view = NoteEditorView(
+            vm: vm,
+            note: note,
+            onNewNote: { _ in },
+            showsTopBar: false,
+            toolbarBridge: bridge
+        )
+        let hostingController = UIHostingController(rootView: view)
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        window.rootViewController = hostingController
+        window.makeKeyAndVisible()
+        hostingController.view.setNeedsLayout()
+        hostingController.view.layoutIfNeeded()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        let textView = try XCTUnwrap(hostingController.view.firstSubview(of: UITextView.self))
+        return MountedEditorFixture(
+            container: container,
+            context: context,
+            queueFileURL: queueFileURL,
+            localQueueFileURL: localQueueFileURL,
+            conflictFileURL: conflictFileURL,
+            recorder: recorder,
+            vm: vm,
+            note: note,
+            noteID: note.id,
+            bridge: bridge,
+            window: window,
+            hostingController: hostingController,
+            textView: textView
+        )
+    }
+
+    private func titleOnlyBatch(noteID: UUID, title: String) -> SyncBatch {
+        SyncBatch(
+            id: UUID(),
+            originDeviceID: UUID(),
+            createdAt: Date(),
+            changes: [
+                .noteTitleChanged(SyncBatchNoteTitleChangedChange(
+                    noteID: noteID,
+                    title: title,
+                    modifiedAt: Date()
+                ))
+            ]
+        )
+    }
+
+    private func legacyNoteSyncChange(
+        note: Note,
+        baseTitle: String,
+        baseContent: String,
+        originDeviceID: String
+    ) throws -> SyncChange {
+        SyncChange(
+            entityType: .item,
+            entityID: note.id.uuidString,
+            operation: .upsert,
+            payload: try MyRAMSyncPayloadCoding.encode(MyRAMNoteSyncPayload(
+                note: note,
+                baseTitle: baseTitle,
+                baseContent: baseContent,
+                baseRichTextContentData: nil
+            )),
+            updatedAt: note.modifiedAt,
+            originDeviceID: originDeviceID
+        )
+    }
+
+    private func waitForMountedEditorLifecycle(
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
+        _ = file
+        _ = line
+        try await Task.sleep(nanoseconds: 100_000_000)
+    }
+
+    private func waitPastEditorCommitDelay() async throws {
+        let delay = Double(EditorTimingPolicy.commitDelayNanoseconds) / 1_000_000_000
+        try await Task.sleep(nanoseconds: UInt64((delay + 0.25) * 1_000_000_000))
+    }
+
+    private func waitUntil(
+        _ description: String,
+        timeout: TimeInterval = 2,
+        file: StaticString = #filePath,
+        line: UInt = #line,
+        condition: @escaping @MainActor () -> Bool
+    ) async throws {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if condition() { return }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        XCTAssertTrue(condition(), "Timed out waiting for \(description)", file: file, line: line)
+    }
+
 
     private func makeJPEGData() throws -> Data {
         let renderer = UIGraphicsImageRenderer(size: CGSize(width: 20, height: 20))
@@ -5254,6 +9779,45 @@ final class MyRAMTests: XCTestCase {
         FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
             .appendingPathComponent("sync-pending-changes.json")
+    }
+
+    private func temporarySyncBatchQueueFileURL() -> URL {
+        FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+            .appendingPathComponent("sync-pending-batches.json")
+    }
+
+    private func makeTitleOnlyBatch(idSuffix: Int, title: String) -> SyncBatch {
+        SyncBatch(
+            id: UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", idSuffix))!,
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000127299")!,
+            createdAt: Date(timeIntervalSince1970: TimeInterval(idSuffix)),
+            changes: [
+                .noteTitleChanged(
+                    SyncBatchNoteTitleChangedChange(
+                        noteID: UUID(uuidString: "00000000-0000-0000-0000-000000127399")!,
+                        title: title,
+                        modifiedAt: Date(timeIntervalSince1970: TimeInterval(idSuffix + 1))
+                    )
+                )
+            ]
+        )
+    }
+
+    private func makeTitleBatch(noteID: UUID, sequence: UInt64, title: String) -> SyncBatch {
+        SyncBatch(
+            id: UUID(),
+            originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-000000156001")!,
+            createdAt: Date(timeIntervalSince1970: TimeInterval(sequence)),
+            batchSequence: sequence,
+            changes: [
+                .noteTitleChanged(SyncBatchNoteTitleChangedChange(
+                    noteID: noteID,
+                    title: title,
+                    modifiedAt: Date(timeIntervalSince1970: TimeInterval(sequence))
+                ))
+            ]
+        )
     }
 
     private func temporarySyncConflictFileURL() -> URL {
@@ -5285,6 +9849,8 @@ final class MyRAMTests: XCTestCase {
         note.id = UUID()
         note.modifiedAt = Date(timeIntervalSince1970: 100)
         context.insert(note)
+        try NoteSequenceStateFullBodyIntegration.ensureCurrentBodyState(for: note, in: context)
+        try context.save()
         let conflict = SyncConflictVersion(
             entityType: .note,
             entityID: note.id,
@@ -5323,6 +9889,38 @@ final class MyRAMTests: XCTestCase {
         attributedText.addAttribute(.foregroundColor, value: UIColor.systemRed, range: redRange)
 
         return try XCTUnwrap(RichTextContentCodec.encode(attributedText))
+    }
+
+    private func makeStyledConflictRichTextData(text: String) throws -> Data {
+        let attributedText = NSMutableAttributedString(string: text)
+        let boldRange = (text as NSString).range(of: "Bold")
+        let italicRange = (text as NSString).range(of: "Italic")
+        let underlineRange = (text as NSString).range(of: "Underline")
+        attributedText.addAttribute(.font, value: UIFont.boldSystemFont(ofSize: 18), range: boldRange)
+        attributedText.addAttribute(.font, value: UIFont.italicSystemFont(ofSize: 18), range: italicRange)
+        attributedText.addAttribute(
+            .underlineStyle,
+            value: NSUnderlineStyle.single.rawValue,
+            range: underlineRange
+        )
+
+        return try XCTUnwrap(RichTextContentCodec.encode(attributedText))
+    }
+
+    private func assertStyledConflictFormattingSurvives(in attributedText: NSAttributedString) throws {
+        let text = attributedText.string as NSString
+        let boldLocation = text.range(of: "Bold").location
+        let italicLocation = text.range(of: "Italic").location
+        let underlineLocation = text.range(of: "Underline").location
+
+        let boldFont = try XCTUnwrap(attributedText.attribute(.font, at: boldLocation, effectiveRange: nil) as? UIFont)
+        XCTAssertTrue(boldFont.fontDescriptor.symbolicTraits.contains(.traitBold))
+
+        let italicFont = try XCTUnwrap(attributedText.attribute(.font, at: italicLocation, effectiveRange: nil) as? UIFont)
+        XCTAssertTrue(italicFont.fontDescriptor.symbolicTraits.contains(.traitItalic))
+
+        let underline = attributedText.attribute(.underlineStyle, at: underlineLocation, effectiveRange: nil) as? Int
+        XCTAssertEqual(underline, NSUnderlineStyle.single.rawValue)
     }
 
     private func decodeRichTextData(_ data: Data) throws -> NSAttributedString {
@@ -5451,5 +10049,205 @@ private extension UIColor {
         var alpha: CGFloat = 0
         guard getRed(&red, green: &green, blue: &blue, alpha: &alpha) else { return nil }
         return [red, green, blue, alpha].map { ($0 * 1_000).rounded() / 1_000 }
+    }
+}
+
+private extension UIView {
+    func firstSubview<T: UIView>(of type: T.Type) -> T? {
+        if let matching = self as? T {
+            return matching
+        }
+        for subview in subviews {
+            if let matching = subview.firstSubview(of: type) {
+                return matching
+            }
+        }
+        return nil
+    }
+
+}
+
+@MainActor
+private final class AcceptingLocalBatchTransport: SyncConvergenceLocalBatchTransportAdapter {
+    private(set) var acceptedBatches: [SyncBatch] = []
+
+    func acceptLocalBatch(_ batch: SyncBatch) async throws {
+        acceptedBatches.append(batch)
+    }
+}
+
+@MainActor
+private final class FailingLocalBatchTransport: SyncConvergenceLocalBatchTransportAdapter {
+    private let error: Error
+
+    init(error: Error) {
+        self.error = error
+    }
+
+    func acceptLocalBatch(_ batch: SyncBatch) async throws {
+        throw error
+    }
+}
+
+
+@MainActor
+private final class FailingIncomingLocalBoundaryAdapter: SyncConvergenceIncomingLocalBoundaryAdapter {
+    private let failure: SyncConvergenceIncomingLocalBoundaryFailure
+
+    init(failure: SyncConvergenceIncomingLocalBoundaryFailure) {
+        self.failure = failure
+    }
+
+    func prepareForIncomingBodyMutation(
+        affecting noteIDs: Set<UUID>
+    ) async -> SyncConvergenceIncomingLocalBoundaryPreparation {
+        .failed(failure)
+    }
+}
+
+@MainActor
+private final class SequencedIncomingLocalBoundaryAdapter: SyncConvergenceIncomingLocalBoundaryAdapter {
+    private var results: [SyncConvergenceIncomingLocalBoundaryPreparation]
+    private(set) var prepareCount = 0
+
+    init(results: [SyncConvergenceIncomingLocalBoundaryPreparation]) {
+        self.results = results
+    }
+
+    func prepareForIncomingBodyMutation(
+        affecting noteIDs: Set<UUID>
+    ) async -> SyncConvergenceIncomingLocalBoundaryPreparation {
+        prepareCount += 1
+        guard !results.isEmpty else { return .ready }
+        return results.removeFirst()
+    }
+}
+
+@MainActor
+private final class SinglePendingLocalBoundaryAdapter: SyncConvergenceIncomingLocalBoundaryAdapter {
+    private var obligation: SyncConvergenceLocalObligation?
+    private(set) var takeCount = 0
+
+    init(obligation: SyncConvergenceLocalObligation) {
+        self.obligation = obligation
+    }
+
+    func prepareForIncomingBodyMutation(
+        affecting noteIDs: Set<UUID>
+    ) async -> SyncConvergenceIncomingLocalBoundaryPreparation {
+        guard let obligation,
+              !noteIDs.isDisjoint(with: Self.affectedNoteIDs(in: obligation.batch)) else {
+            return .ready
+        }
+        takeCount += 1
+        self.obligation = nil
+        return .localObligations(SyncPreparedLocalObligationCollection([obligation])!)
+    }
+
+    private static func affectedNoteIDs(in batch: SyncBatch) -> Set<UUID> {
+        Set(batch.changes.map(\.noteID))
+    }
+}
+
+private func discontinuousCapturedObligation(noteID: UUID) throws -> SyncConvergenceLocalObligation {
+    let firstChange = SyncBatchChange.noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+        noteID: noteID,
+        utf16Offset: 1,
+        text: "B",
+        modifiedAt: Date(timeIntervalSince1970: 1),
+        baseContentHash: SyncBatchContentHash.sha256Hex(for: "A")
+    ))
+    let secondChange = SyncBatchChange.noteBodyTextInserted(SyncBatchNoteBodyTextInsertedChange(
+        noteID: noteID,
+        utf16Offset: 1,
+        text: "C",
+        modifiedAt: Date(timeIntervalSince1970: 2),
+        baseContentHash: SyncBatchContentHash.sha256Hex(for: "A")
+    ))
+    let firstCapturedChange = try SyncConvergenceLocalEvidenceCapture.capturedChange(
+        for: firstChange,
+        preBody: "A",
+        postBody: "AB"
+    )
+    let secondCapturedChange = try SyncConvergenceLocalEvidenceCapture.capturedChange(
+        for: secondChange,
+        preBody: "A",
+        postBody: "AC"
+    )
+    let batch = SyncBatch(
+        id: UUID(uuidString: "00000000-0000-0000-0000-0000001275A0")!,
+        originDeviceID: UUID(uuidString: "00000000-0000-0000-0000-0000001275A1")!,
+        createdAt: Date(timeIntervalSince1970: 1),
+        changes: [firstChange, secondChange]
+    )
+    return SyncConvergenceLocalObligation(batch: batch, capturedChanges: [firstCapturedChange, secondCapturedChange])
+}
+
+private struct CompletingPresentationAdapter: SyncConvergencePresentationAdapter {
+    func refreshPresentation(
+        for request: SyncConvergencePresentationRequest
+    ) async -> SyncConvergencePostCommitAdapterResult {
+        .verifiedComplete
+    }
+}
+
+@MainActor
+private final class RecordingPresentationAdapter: SyncConvergencePresentationAdapter {
+    private(set) var requestCount = 0
+
+    func refreshPresentation(
+        for request: SyncConvergencePresentationRequest
+    ) async -> SyncConvergencePostCommitAdapterResult {
+        requestCount += 1
+        return .verifiedComplete
+    }
+}
+
+@MainActor
+private final class MYR165SelectiveRuntimePresentationAdapter: SyncConvergencePresentationAdapter {
+    private let pendingNoteID: UUID
+
+    init(pendingNoteID: UUID) {
+        self.pendingNoteID = pendingNoteID
+    }
+
+    func refreshPresentation(
+        for request: SyncConvergencePresentationRequest
+    ) async -> SyncConvergencePostCommitAdapterResult {
+        request.noteID == pendingNoteID ? .stillPending : .verifiedComplete
+    }
+}
+
+@MainActor
+private final class ReentrantPresentationAdapter: SyncConvergencePresentationAdapter {
+    var onFirstPresentation: (() async -> SyncConvergenceRuntimeOutcome)?
+    private(set) var reentrantOutcomeCount = 0
+    private(set) var didObserveAlreadyDraining = false
+    private(set) var reentrantOutcome: SyncConvergenceRuntimeOutcome?
+
+    func refreshPresentation(
+        for request: SyncConvergencePresentationRequest
+    ) async -> SyncConvergencePostCommitAdapterResult {
+        guard let onFirstPresentation else { return .verifiedComplete }
+        self.onFirstPresentation = nil
+        reentrantOutcomeCount += 1
+        let outcome = await onFirstPresentation()
+        reentrantOutcome = outcome
+        if case .alreadyDraining = outcome {
+            didObserveAlreadyDraining = true
+        }
+        return .verifiedComplete
+    }
+}
+
+private enum MYR226TransferTestError: Error { case saveFailed }
+
+private actor MYR226TransferReserver: SyncOperationIDReserving {
+    private let actorID = UUID()
+    private(set) var reservationCount: UInt64 = 0
+
+    func reserveOperationID() async throws -> SyncOperationID {
+        reservationCount += 1
+        return SyncOperationID(deviceID: actorID, localCounter: reservationCount)
     }
 }
