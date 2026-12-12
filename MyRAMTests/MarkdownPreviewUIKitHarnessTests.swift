@@ -757,7 +757,8 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         }
     }
 
-    private func submitName(_ name: String, placeholder: String, previous: String = "") async throws {
+    private func submitName(_ name: String, placeholder: String, previous: String = "",
+                            keyboardShown: XCTestExpectation? = nil) async throws {
         let field = try await awaitOwnedView(UITextField.self) {
             $0.placeholder == placeholder && $0.isEnabled && $0.window?.isKeyWindow == true
         }
@@ -770,14 +771,19 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         try await waitUntil { !alert.isBeingPresented && alert.transitionCoordinator == nil }
         if !field.isFirstResponder { XCTAssertTrue(field.becomeFirstResponder()) }
         XCTAssertTrue(field.isFirstResponder)
+        if let keyboardShown { await fulfillment(of: [keyboardShown], timeout: 8) }
         XCTAssertEqual(field.text, previous)
         field.selectAll(nil)
         field.insertText(name)
         XCTAssertEqual(field.text, name)
         let action = try XCTUnwrap(alert.actions.first { $0.title == (creating ? "Create" : "Save") })
         try await waitUntil { action.isEnabled && !alert.isBeingPresented }
+        let hidden = keyboardShown.map { _ in
+            expectation(forNotification: UIResponder.keyboardDidHideNotification, object: nil)
+        }
         field.insertText("\n")
         try await waitUntil { alert.presentingViewController == nil && field.window == nil }
+        if let hidden { await fulfillment(of: [hidden], timeout: 8) }
     }
 
     func testInstalledNewNoteAndTitles() async throws {
@@ -788,8 +794,12 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
         XCTAssertNil(ownedElement("note-attachments", in: surface))
         var previous = "Untitled"
         for title in ["Native title verification", "Native title renamed"] {
+            // The alert may detach before its keyboard finishes dismissing. A second
+            // presentation must start after the previous input session has ended.
+            let shown = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil)
             try await press("edit-note-title", label: previous)
-            try await submitName(title, placeholder: "Title", previous: previous == "Untitled" ? "" : previous)
+            try await submitName(title, placeholder: "Title", previous: previous == "Untitled" ? "" : previous,
+                                 keyboardShown: shown)
             _ = try await awaitOwnedView(UIButton.self) {
                 $0.accessibilityIdentifier == "edit-note-title" && $0.accessibilityLabel == title
             }
