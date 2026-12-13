@@ -81,7 +81,7 @@ for store in ("offline", "captured"):
 PYCONFIG
 cp "$unit_config" "$products/offline.xctestrun" "$products/captured.xctestrun" "$run/raw/"
 if xcrun simctl get_app_container "$device" "$bundle" app > "$run/raw/preinstall.log" 2>&1; then exit 1; fi
-rg -qi 'No such file or directory' "$run/raw/preinstall.log"
+/usr/bin/grep -Fqi 'No such file or directory' "$run/raw/preinstall.log"
 [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = "$bundle" ]
 identity() {
   (cd "$1" && shasum -a 256 Info.plist MyRAM PlugIns/MyRAMTests.xctest/MyRAMTests)
