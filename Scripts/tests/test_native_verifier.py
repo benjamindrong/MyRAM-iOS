@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "verify.py"
@@ -207,6 +208,17 @@ class NativeVerifierTests(unittest.TestCase):
         self.assertEqual(v.parse_args(["all"]).suite, "all")
         self.assertEqual(v.parse_args(["ios", "--only", "MyRAMTests/A/B"]).only,
                          ["MyRAMTests/A/B"])
+
+    def test_ui_suite_is_an_enabled_test_target_in_the_shared_scheme(self):
+        project = SCRIPT.parents[1] / "MyRAM.xcodeproj"
+        scheme = ET.parse(project / "xcshareddata/xcschemes/MyRAM.xcscheme")
+        target = v.SUITE_TARGETS["ui"]
+        refs = scheme.findall("./TestAction/Testables/TestableReference[@skipped='NO']/BuildableReference")
+        ids = [ref.attrib["BlueprintIdentifier"] for ref in refs if ref.get("BlueprintName") == target]
+        self.assertEqual(len(ids), 1)
+        pbx = (project / "project.pbxproj").read_text()
+        self.assertIn(f"{ids[0]} /* {target} */ = {{", pbx)
+        self.assertIn(f"{ids[0]} /* {target} */,", pbx)
 
     def test_ui_coverage_follows_installed_gate(self):
         self.assertEqual(v.xcode_suites("all"), ["mac", "ios", "ui"])

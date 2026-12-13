@@ -57,7 +57,7 @@ python3 Scripts/configure-myram-verification.py --root "$work/source" --profile 
   --manifest-output "$run/manifests/verification-identity.json" > "$run/raw/configuration.log" 2>&1
 git diff --binary > "$run/raw/identity-overlay.patch"
 derived="$work/derived"
-xcodebuild -project MyRAM.xcodeproj -scheme MyRAM -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$derived" -resultBundlePath "$run/raw/build.xcresult" -disableAutomaticPackageResolution -skipPackageUpdates CODE_SIGNING_ALLOWED=NO 'OTHER_SWIFT_FLAGS=$(inherited) -D MYRAM_INSTALLED_VERIFICATION' build-for-testing > "$run/raw/build.log" 2>&1
+xcodebuild -project MyRAM.xcodeproj -scheme MyRAM -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$derived" -resultBundlePath "$run/raw/build.xcresult" -disableAutomaticPackageResolution -skipPackageUpdates -only-testing:MyRAMTests CODE_SIGNING_ALLOWED=NO 'OTHER_SWIFT_FLAGS=$(inherited) -D MYRAM_INSTALLED_VERIFICATION' build-for-testing > "$run/raw/build.log" 2>&1
 app="$derived/Build/Products/Debug-iphonesimulator/MyRAM.app"
 products="$derived/Build/Products"
 unit_config="$products/OwnedEditorOnly.xctestrun"
