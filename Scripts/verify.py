@@ -3,7 +3,7 @@
 
 Examples:
   python3 Scripts/verify.py                     # iOS UI suite
-  python3 Scripts/verify.py ui --only MyRAMUITests/MyRAMUITests/testNewNoteOpensWithoutAttachments
+  python3 Scripts/verify.py ui
   python3 Scripts/verify.py ios --only MyRAMTests/EditorFormattingMutationApplierTests
   python3 Scripts/verify.py mac
   python3 Scripts/verify.py all
@@ -1016,6 +1016,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--evidence-authority", metavar="ABSOLUTE-PATH",
                         help="The workspace's existing canonical Evidence directory, when this checkout "
                              "is not a direct child of that workspace (default: <checkout parent>/Evidence)")
+    parser.add_argument("--plan-push", action="store_true", help="Verify exact Git pre-push scope")
     return parser.parse_args(argv)
 
 
@@ -1036,6 +1037,17 @@ def main(argv: list[str] | None = None) -> int:
         require(not args.iphone_udid, "--iphone-udid requires the physical suite")
         validate_only(args.suite, args.only)
     repo = Path(__file__).resolve().parent.parent
+    if args.suite not in PHYSICAL_SUITES:
+        require(not args.plan_push or args.suite == "ui", "Push scope requires the UI gate")
+        require(args.suite != "ui" or not args.only, "Installed UI verification requires its complete selected scope")
+        native = [sys.executable, "-B", "tools/native-ui/verify_native.py"]
+        if args.plan_push:
+            native.append("--plan-push")
+        if args.simulator:
+            native.extend(["--simulator", args.simulator])
+        code = subprocess.run(native, cwd=repo).returncode
+        if code or args.suite == "ui":
+            return code
     evidence: Evidence | None = None
     status = "FAIL"
     reason = None
@@ -1134,7 +1146,7 @@ def main(argv: list[str] | None = None) -> int:
                         else:
                             physical_phase(evidence, ios_worktree, scratch, iphone, env)
                     suites = ([] if args.suite in PHYSICAL_SUITES else
-                              (["mac", "ios", "ui"] if args.suite == "all" else [args.suite]))
+                              (["mac", "ios"] if args.suite == "all" else [args.suite]))
                     for suite in suites:
                         require(run_output("git", "-C", str(ios_worktree), "rev-parse", "HEAD") == sha,
                                 "Candidate SHA drift during verification")
