@@ -3,7 +3,7 @@
 
 Examples:
   python3 Scripts/verify.py                     # iOS UI suite
-  python3 Scripts/verify.py ui
+  python3 Scripts/verify.py ui --only MyRAMUITests/MyRAMUITests/testNewNoteOpensWithoutAttachments
   python3 Scripts/verify.py ios --only MyRAMTests/EditorFormattingMutationApplierTests
   python3 Scripts/verify.py mac
   python3 Scripts/verify.py all
@@ -1029,8 +1029,16 @@ def evidence_authority(repo: Path, explicit: str | None) -> Path:
     return authority
 
 
+def xcode_suites(suite: str) -> list[str]:
+    if suite in PHYSICAL_SUITES:
+        return []
+    return ["mac", "ios", "ui"] if suite == "all" else [suite]
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
+    require(not args.plan_push or (args.suite == "ui" and not args.only),
+            "Push planning requires the complete installed UI gate")
     if args.suite in PHYSICAL_SUITES:
         require(not args.only and not args.simulator, "Physical modes use dedicated native tests; --only/--simulator are forbidden")
     else:
@@ -1038,15 +1046,15 @@ def main(argv: list[str] | None = None) -> int:
         validate_only(args.suite, args.only)
     repo = Path(__file__).resolve().parent.parent
     if args.suite not in PHYSICAL_SUITES:
-        require(not args.plan_push or args.suite == "ui", "Push scope requires the UI gate")
-        require(args.suite != "ui" or not args.only, "Installed UI verification requires its complete selected scope")
         native = [sys.executable, "-B", "tools/native-ui/verify_native.py"]
         if args.plan_push:
             native.append("--plan-push")
         if args.simulator:
             native.extend(["--simulator", args.simulator])
         code = subprocess.run(native, cwd=repo).returncode
-        if code or args.suite == "ui":
+        # Only the Git hook requests a plan alone. Normal UI commands also
+        # exercise the original XCUITest target with its own exact selectors.
+        if code or args.plan_push:
             return code
     evidence: Evidence | None = None
     status = "FAIL"
@@ -1145,9 +1153,7 @@ def main(argv: list[str] | None = None) -> int:
                             physical_pin_sync_phase(evidence, ios_worktree, scratch, iphone, env)
                         else:
                             physical_phase(evidence, ios_worktree, scratch, iphone, env)
-                    suites = ([] if args.suite in PHYSICAL_SUITES else
-                              (["mac", "ios"] if args.suite == "all" else [args.suite]))
-                    for suite in suites:
+                    for suite in xcode_suites(args.suite):
                         require(run_output("git", "-C", str(ios_worktree), "rev-parse", "HEAD") == sha,
                                 "Candidate SHA drift during verification")
                         if suite != "mac":

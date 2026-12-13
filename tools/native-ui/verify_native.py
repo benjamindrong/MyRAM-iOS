@@ -1,7 +1,7 @@
 """Use the reviewed Runline native verification implementation, independent of checkout state."""
 import subprocess
 
-REVISION = "c2af038171fa277ac25b9358580e18ac1486009a"
+REVISION = "70f582cc79779478c6f27c08e1af3bb778109cb0"
 SOURCE = REVISION + ":tools/native-ui/verify_native.py"
 
 
