@@ -57,7 +57,7 @@ python3 Scripts/configure-myram-verification.py --root "$work/source" --profile 
   --manifest-output "$run/manifests/verification-identity.json" > "$run/raw/configuration.log" 2>&1
 git diff --binary > "$run/raw/identity-overlay.patch"
 derived="$work/derived"
-xcodebuild -project MyRAM.xcodeproj -scheme MyRAM -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$derived" -resultBundlePath "$run/raw/build.xcresult" -disableAutomaticPackageResolution -skipPackageUpdates -only-testing:MyRAMTests CODE_SIGNING_ALLOWED=NO 'OTHER_SWIFT_FLAGS=$(inherited) -D MYRAM_INSTALLED_VERIFICATION' build-for-testing > "$run/raw/build.log" 2>&1
+xcodebuild -project MyRAM.xcodeproj -scheme MyRAMInstalledEditor -destination "platform=iOS Simulator,id=$device" -derivedDataPath "$derived" -resultBundlePath "$run/raw/build.xcresult" -disableAutomaticPackageResolution -skipPackageUpdates CODE_SIGNING_ALLOWED=NO 'OTHER_SWIFT_FLAGS=$(inherited) -D MYRAM_INSTALLED_VERIFICATION' build-for-testing > "$run/raw/build.log" 2>&1
 app="$derived/Build/Products/Debug-iphonesimulator/MyRAM.app"
 products="$derived/Build/Products"
 unit_config="$products/OwnedEditorOnly.xctestrun"
@@ -65,7 +65,7 @@ python3 - "$products" "$unit_config" "$bundle" <<'PYCONFIG'
 import plistlib, sys
 from pathlib import Path
 products, destination = map(Path, sys.argv[1:3])
-configs = [plistlib.loads(path.read_bytes()) for path in products.glob('MyRAM_*.xctestrun')]
+configs = [plistlib.loads(path.read_bytes()) for path in products.glob('MyRAMInstalledEditor_*.xctestrun')]
 matches = [config for config in configs if config.get('MyRAMTests', {}).get('TestHostBundleIdentifier') == sys.argv[3]]
 assert len(matches) == 1
 data = matches[0]

@@ -220,6 +220,16 @@ class NativeVerifierTests(unittest.TestCase):
         self.assertIn(f"{ids[0]} /* {target} */ = {{", pbx)
         self.assertIn(f"{ids[0]} /* {target} */,", pbx)
 
+    def test_installed_editor_scheme_contains_only_the_hosted_unit_target(self):
+        name = "MyRAMInstalledEditor"
+        project = SCRIPT.parents[1] / "MyRAM.xcodeproj"
+        scheme = ET.parse(project / "xcshareddata/xcschemes" / (name + ".xcscheme"))
+        refs = scheme.findall("./TestAction/Testables/TestableReference/BuildableReference")
+        self.assertEqual([ref.get("BlueprintName") for ref in refs], ["MyRAMTests"])
+        worker = SCRIPT.with_name("run-installed-session.sh").read_text()
+        self.assertIn("-scheme " + name + " ", worker)
+        self.assertIn(name + "_*.xctestrun", worker)
+
     def test_ui_coverage_follows_installed_gate(self):
         self.assertEqual(v.xcode_suites("all"), ["mac", "ios", "ui"])
         self.assertEqual(v.xcode_suites("ui"), ["ui"])
