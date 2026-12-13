@@ -7,6 +7,10 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		A12210000000000000000001 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A12200000000000000000001 /* MyRAM PrivacyInfo.xcprivacy */; };
+		A12210000000000000000002 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A12200000000000000000002 /* MyRAMMac PrivacyInfo.xcprivacy */; };
+		A12210000000000000000003 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A12200000000000000000003 /* MyRAMWidgetExtension PrivacyInfo.xcprivacy */; };
+		A12210000000000000000004 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A12200000000000000000004 /* MyRAMMacWidgetExtension PrivacyInfo.xcprivacy */; };
         F23311000000000000000001 /* MyRAMSyncRuntimeConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = F23312000000000000000001 /* MyRAMSyncRuntimeConfiguration.swift */; };
         F23311000000000000000002 /* MyRAMSyncRuntimeConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = F23312000000000000000001 /* MyRAMSyncRuntimeConfiguration.swift */; };
         F23301000000000000000001 /* MyRAMSyncDeviceIdentityStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F23302000000000000000001 /* MyRAMSyncDeviceIdentityStore.swift */; };
@@ -434,6 +438,10 @@
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
+		A12200000000000000000001 /* MyRAM PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; name = PrivacyInfo.xcprivacy; path = PrivacyManifests/MyRAM/PrivacyInfo.xcprivacy; sourceTree = SOURCE_ROOT; };
+		A12200000000000000000002 /* MyRAMMac PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; name = PrivacyInfo.xcprivacy; path = PrivacyManifests/MyRAMMac/PrivacyInfo.xcprivacy; sourceTree = SOURCE_ROOT; };
+		A12200000000000000000003 /* MyRAMWidgetExtension PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; name = PrivacyInfo.xcprivacy; path = PrivacyManifests/MyRAMWidgetExtension/PrivacyInfo.xcprivacy; sourceTree = SOURCE_ROOT; };
+		A12200000000000000000004 /* MyRAMMacWidgetExtension PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; name = PrivacyInfo.xcprivacy; path = PrivacyManifests/MyRAMMacWidgetExtension/PrivacyInfo.xcprivacy; sourceTree = SOURCE_ROOT; };
         F23312000000000000000001 /* MyRAMSyncRuntimeConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyRAMSyncRuntimeConfiguration.swift; sourceTree = "<group>"; };
         F23302000000000000000001 /* MyRAMSyncDeviceIdentityStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyRAMSyncDeviceIdentityStore.swift; sourceTree = "<group>"; };
 		BC24E3032FDF8F94004694D1 /* SyncConflictStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncConflictStore.swift; sourceTree = "<group>"; };
@@ -806,6 +814,10 @@
 		BC9F1BA32EA47D2E0045FD72 = {
 			isa = PBXGroup;
 			children = (
+				A12200000000000000000001 /* MyRAM PrivacyInfo.xcprivacy */,
+				A12200000000000000000002 /* MyRAMMac PrivacyInfo.xcprivacy */,
+				A12200000000000000000003 /* MyRAMWidgetExtension PrivacyInfo.xcprivacy */,
+				A12200000000000000000004 /* MyRAMMacWidgetExtension PrivacyInfo.xcprivacy */,
 				BC4CB50D301F65790062C4D6 /* MyRAMMacWidgetExtension.entitlements */,
 				BC4CB50C301F65720062C4D6 /* MyRAMWidgetExtension.entitlements */,
 				BC4CB50B301F65610062C4D6 /* MyRAMMac.entitlements */,
@@ -1495,6 +1507,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A12210000000000000000003 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1502,6 +1515,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A12210000000000000000004 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -1509,6 +1523,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A12210000000000000000001 /* PrivacyInfo.xcprivacy in Resources */,
 				BC9F1BB92EA47D300045FD72 /* Preview Assets.xcassets in Resources */,
 				BCE65D202EA57BCC00F2D0AA /* .gitignore in Resources */,
 				BC9F1BB62EA47D300045FD72 /* Assets.xcassets in Resources */,
@@ -1534,6 +1549,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A12210000000000000000002 /* PrivacyInfo.xcprivacy in Resources */,
 				BCA105010000000000000004 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
