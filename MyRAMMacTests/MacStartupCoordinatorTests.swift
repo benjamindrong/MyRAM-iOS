@@ -132,6 +132,7 @@ final class MacStartupCoordinatorTests: XCTestCase {
             environment: [:],
             isXCTestRuntimeLoaded: false,
             hostedRoot: { AnyView(EmptyView()) },
+            storageAdmission: { .success(URL(fileURLWithPath: "/unused-fixture.store")) },
             productionRoot: {
                 constructedProductionRoot = true
                 return AnyView(EmptyView())
@@ -139,6 +140,56 @@ final class MacStartupCoordinatorTests: XCTestCase {
         )
 
         XCTAssertTrue(constructedProductionRoot)
+    }
+
+    func testStorageAdmissionRejectsMissingDatabaseWithoutConstructingProductionRoot() throws {
+        let group = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let support = group.appendingPathComponent("Library/Application Support")
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: group) }
+        let wal = support.appendingPathComponent("fixture.store-wal")
+        let data = Data([1, 2, 3])
+        try data.write(to: wal)
+        var constructed = false
+        _ = MyRAMMacAppRootFactory.makeRoot(
+            environment: [:],
+            isXCTestRuntimeLoaded: false,
+            storageAdmission: {
+                Result { try MacStorageAdmission.resolve(
+                    groupURL: group, storeName: "fixture", hasPriorIdentity: false
+                ) }
+            },
+            productionRoot: {
+                constructed = true
+                return AnyView(EmptyView())
+            }
+        )
+        XCTAssertFalse(constructed)
+        XCTAssertEqual(try Data(contentsOf: wal), data)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: support.appendingPathComponent("fixture.store").path))
+    }
+
+    func testStorageAdmissionPreservesExistingStoreAndRejectsAmbiguousFreshStart() throws {
+        let group = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let support = group.appendingPathComponent("Library/Application Support")
+        try FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: group) }
+        let store = support.appendingPathComponent("fixture.store")
+        XCTAssertEqual(try MacStorageAdmission.resolve(
+            groupURL: group, storeName: "fixture", hasPriorIdentity: false
+        ).path, store.path)
+        XCTAssertThrowsError(try MacStorageAdmission.resolve(
+            groupURL: group, storeName: "fixture", hasPriorIdentity: true
+        ))
+        XCTAssertThrowsError(try MacStorageAdmission.resolve(
+            groupURL: nil, storeName: "fixture", hasPriorIdentity: false
+        ))
+        let bytes = Data([9, 8, 7])
+        try bytes.write(to: store)
+        XCTAssertEqual(try MacStorageAdmission.resolve(
+            groupURL: group, storeName: "fixture", hasPriorIdentity: true
+        ).path, store.path)
+        XCTAssertEqual(try Data(contentsOf: store), bytes)
     }
 
     func testMacStartupNetworkingPolicyExplicitDisableWinsWithUnrelatedEnvironment() {

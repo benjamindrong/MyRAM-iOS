@@ -69,15 +69,18 @@ final class MyRAMMacApplicationDelegate: NSObject, NSApplicationDelegate {
             environment: ProcessInfo.processInfo.environment,
             isXCTestRuntimeLoaded: NSClassFromString("XCTestCase") != nil
         ) else { return }
+        guard case .success = MacStorageAdmission.current else { return }
         MyRAMMacProcessSyncCompositionRoot.syncController.stopNetworking()
     }
 }
 
+@MainActor
 enum MyRAMMacAppRootFactory {
     static func makeRoot(
         environment: [String: String],
         isXCTestRuntimeLoaded: Bool,
         hostedRoot: () -> AnyView = { AnyView(MyRAMMacHostedTestRoot()) },
+        storageAdmission: () -> Result<URL, Error> = { MacStorageAdmission.current },
         productionRoot: () -> AnyView = { AnyView(MyRAMMacProductionRoot()) }
     ) -> AnyView {
         if MacStartupNetworkingPolicy.isHostedTest(
@@ -86,7 +89,17 @@ enum MyRAMMacAppRootFactory {
         ) {
             return hostedRoot()
         }
-        return productionRoot()
+        switch storageAdmission() {
+        case .success:
+            return productionRoot()
+        case .failure(let error):
+            return AnyView(VStack(spacing: 12) {
+                Text("MyRAM storage unavailable").font(.headline)
+                Text(error.localizedDescription)
+                Text("Your existing data has not been replaced. Quit MyRAM and recover access to its storage before reopening it.")
+                Button("Quit MyRAM") { NSApplication.shared.terminate(nil) }
+            }.padding(24).frame(maxWidth: 440))
+        }
     }
 }
 
