@@ -289,3 +289,76 @@ private final class MacStartupTestGate {
 private enum MacStartupTestError: Error {
     case injected
 }
+
+extension MacStartupCoordinatorTests {
+    func testSandboxFreshAdmissionAndExistingDatabaseRequiresMigration() throws {
+        let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: fixture) }
+        let root = fixture.appendingPathComponent("sync")
+        let store = fixture.appendingPathComponent("fixture.store")
+        let id = "com.example.fixture"
+        try Data([1]).write(to: store)
+        XCTAssertThrowsError(try MacSandboxAdmission.admit(
+            root: root, storeURL: store, bundleID: id, identity: nil,
+            peerArchive: nil, trustArchive: nil, hasPriorIdentity: false
+        ))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+        XCTAssertEqual(try Data(contentsOf: store), Data([1]))
+        try FileManager.default.removeItem(at: store)
+        try MacSandboxAdmission.admit(
+            root: root, storeURL: store, bundleID: id, identity: nil,
+            peerArchive: nil, trustArchive: nil, hasPriorIdentity: false
+        )
+        XCTAssertTrue(FileManager.default.fileExists(atPath: root.appendingPathComponent(MacSandboxAdmission.markerName).path))
+        XCTAssertThrowsError(try MacSandboxAdmission.admit(
+            root: root, storeURL: store, bundleID: "com.example.debug", identity: nil,
+            peerArchive: nil, trustArchive: nil, hasPriorIdentity: false
+        ))
+    }
+
+    func testSandboxMigrationValidatesBytesIdentityAndResumesAfterRename() throws {
+        let fm = FileManager.default
+        let fixture = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let support = fixture.appendingPathComponent("support")
+        let db = fixture.appendingPathComponent("database")
+        let stage = support.appendingPathComponent(MacSandboxAdmission.migrationName)
+        let root = support.appendingPathComponent("sync")
+        try fm.createDirectory(at: stage, withIntermediateDirectories: true)
+        try fm.createDirectory(at: db, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: fixture) }
+        let store = db.appendingPathComponent("fixture.store")
+        let storeBytes = Data([10, 20])
+        let pendingBytes = Data([30, 40])
+        let peer = Data([50, 60])
+        let id = UUID().uuidString
+        let bundleID = "com.example.release"
+        try storeBytes.write(to: store)
+        try pendingBytes.write(to: stage.appendingPathComponent("pending.json"))
+        let receipt = MacSandboxAdmission.Receipt(
+            version: 1, bundle_identifier: bundleID, device_id: id,
+            peer_archive_sha256: MacSandboxAdmission.hash(peer), trust_archive_sha256: nil,
+            entries: try MacSandboxAdmission.inventory(stage),
+            store_entries: try MacSandboxAdmission.inventory(db)
+        )
+        try JSONEncoder().encode(receipt).write(to: stage.appendingPathComponent(MacSandboxAdmission.receiptName))
+        func admit(_ bundle: String) throws {
+            try MacSandboxAdmission.admit(
+                root: root, storeURL: store, bundleID: bundle, identity: id,
+                peerArchive: peer, trustArchive: nil, hasPriorIdentity: true
+            )
+        }
+        XCTAssertThrowsError(try admit("com.example.debug"))
+        try Data([99]).write(to: stage.appendingPathComponent("pending.json"))
+        XCTAssertThrowsError(try admit(bundleID))
+        XCTAssertFalse(fm.fileExists(atPath: root.path))
+        try pendingBytes.write(to: stage.appendingPathComponent("pending.json"))
+        // Simulate interruption after the atomic rename but before admission.
+        try fm.moveItem(at: stage, to: root)
+        try admit(bundleID)
+        XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("pending.json")), pendingBytes)
+        XCTAssertEqual(try Data(contentsOf: store), storeBytes)
+        try admit(bundleID)
+        XCTAssertThrowsError(try admit("com.example.debug"))
+    }
+}

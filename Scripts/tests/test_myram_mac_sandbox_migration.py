@@ -98,5 +98,63 @@ class MigrationTests(unittest.TestCase):
         self.assertEqual(self.report()["decision"],"unattributed_legacy_state")
 
 
+    def test_release_continuation_copies_shared_state_once_not_to_debug(self):
+        debug = "00000000-0000-4000-8000-000000000001"
+        release = "00000000-0000-4000-8000-000000000002"
+        self.profile("debug", debug)
+        self.profile("release", release)
+        (self.shared / "mac-unsent-batch-queue.json").write_text(json.dumps({
+            "version": 2, "batches": [{"originDeviceID": release}]}))
+        actor = self.shared / "AnchoredSequenceActor"
+        actor.mkdir()
+        (actor / "actor-state.json").write_bytes(b"retained actor")
+        original = m.snapshot_index(self.shared)
+        release_parent = self.staging / m.PROFILES["release"][0]
+        release_parent.mkdir()
+        debug_parent = self.staging / m.PROFILES["debug"][0]
+        debug_parent.mkdir()
+        with self.assertRaises(m.MigrationBlocked):
+            m.stage_release_continuation(self.home, debug_parent, approved_digest=original[0])
+        package = m.stage_release_continuation(self.home, release_parent, approved_digest=original[0])
+        self.assertEqual(package.name, "MyRAMMigration")
+        receipt = json.loads((package / ".myram-migration-receipt.json").read_text())
+        self.assertEqual(receipt["bundle_identifier"], m.PROFILES["release"][0])
+        self.assertEqual(receipt["device_id"], release)
+        self.assertEqual(receipt["entries"], original[1])
+        self.assertEqual((package / "AnchoredSequenceActor/actor-state.json").read_bytes(), b"retained actor")
+        self.assertEqual(m.snapshot_index(self.shared), original)
+        self.assertEqual(list(debug_parent.iterdir()), [])
+        with self.assertRaises(m.MigrationBlocked):
+            m.stage_release_continuation(self.home, release_parent, approved_digest=original[0])
+
+    def test_release_continuation_rejects_debug_outgoing_or_changed_snapshot(self):
+        debug = "00000000-0000-4000-8000-000000000001"
+        release = "00000000-0000-4000-8000-000000000002"
+        self.profile("debug", debug)
+        self.profile("release", release)
+        queue = self.shared / "mac-unsent-batch-queue.json"
+        queue.write_text(json.dumps({"version": 2, "batches": [{"originDeviceID": debug}]}))
+        parent = self.staging / m.PROFILES["release"][0]
+        parent.mkdir()
+        with self.assertRaises(m.MigrationBlocked):
+            m.stage_release_continuation(self.home, parent, approved_digest=m.snapshot_index(self.shared)[0])
+        queue.write_text(json.dumps({"version": 2, "batches": [{"originDeviceID": release}]}))
+        with self.assertRaises(m.MigrationBlocked):
+            m.stage_release_continuation(self.home, parent, approved_digest="0" * 64)
+        self.assertEqual(list(parent.iterdir()), [])
+
+    def test_release_continuation_does_not_publish_failed_copy(self):
+        self.profile("release", "00000000-0000-4000-8000-000000000002")
+        (self.shared / "sync.json").write_bytes(b"original")
+        parent = self.staging / m.PROFILES["release"][0]
+        parent.mkdir()
+        original = m.snapshot_index(self.shared)
+        with patch.object(m.shutil, "copytree", side_effect=OSError("injected")):
+            with self.assertRaises(OSError):
+                m.stage_release_continuation(self.home, parent, approved_digest=original[0])
+        self.assertEqual(list(parent.iterdir()), [])
+        self.assertEqual(m.snapshot_index(self.shared), original)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@
 		A12210000000000000000002 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A12200000000000000000002 /* MyRAMMac PrivacyInfo.xcprivacy */; };
 		A12210000000000000000003 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A12200000000000000000003 /* MyRAMWidgetExtension PrivacyInfo.xcprivacy */; };
 		A12210000000000000000004 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = A12200000000000000000004 /* MyRAMMacWidgetExtension PrivacyInfo.xcprivacy */; };
+		A12210000000000000000005 /* container-migration.plist in Resources */ = {isa = PBXBuildFile; fileRef = A12200000000000000000005 /* container-migration.plist */; };
         F23311000000000000000001 /* MyRAMSyncRuntimeConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = F23312000000000000000001 /* MyRAMSyncRuntimeConfiguration.swift */; };
         F23311000000000000000002 /* MyRAMSyncRuntimeConfiguration.swift in Sources */ = {isa = PBXBuildFile; fileRef = F23312000000000000000001 /* MyRAMSyncRuntimeConfiguration.swift */; };
         F23301000000000000000001 /* MyRAMSyncDeviceIdentityStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F23302000000000000000001 /* MyRAMSyncDeviceIdentityStore.swift */; };
@@ -442,6 +443,7 @@
 		A12200000000000000000002 /* MyRAMMac PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; name = PrivacyInfo.xcprivacy; path = PrivacyManifests/MyRAMMac/PrivacyInfo.xcprivacy; sourceTree = SOURCE_ROOT; };
 		A12200000000000000000003 /* MyRAMWidgetExtension PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; name = PrivacyInfo.xcprivacy; path = PrivacyManifests/MyRAMWidgetExtension/PrivacyInfo.xcprivacy; sourceTree = SOURCE_ROOT; };
 		A12200000000000000000004 /* MyRAMMacWidgetExtension PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text.xml; name = PrivacyInfo.xcprivacy; path = PrivacyManifests/MyRAMMacWidgetExtension/PrivacyInfo.xcprivacy; sourceTree = SOURCE_ROOT; };
+		A12200000000000000000005 /* container-migration.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = MyRAM/Mac/container-migration.plist; sourceTree = SOURCE_ROOT; };
         F23312000000000000000001 /* MyRAMSyncRuntimeConfiguration.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyRAMSyncRuntimeConfiguration.swift; sourceTree = "<group>"; };
         F23302000000000000000001 /* MyRAMSyncDeviceIdentityStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyRAMSyncDeviceIdentityStore.swift; sourceTree = "<group>"; };
 		BC24E3032FDF8F94004694D1 /* SyncConflictStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncConflictStore.swift; sourceTree = "<group>"; };
@@ -818,6 +820,7 @@
 				A12200000000000000000002 /* MyRAMMac PrivacyInfo.xcprivacy */,
 				A12200000000000000000003 /* MyRAMWidgetExtension PrivacyInfo.xcprivacy */,
 				A12200000000000000000004 /* MyRAMMacWidgetExtension PrivacyInfo.xcprivacy */,
+				A12200000000000000000005 /* container-migration.plist */,
 				BC4CB50D301F65790062C4D6 /* MyRAMMacWidgetExtension.entitlements */,
 				BC4CB50C301F65720062C4D6 /* MyRAMWidgetExtension.entitlements */,
 				BC4CB50B301F65610062C4D6 /* MyRAMMac.entitlements */,
@@ -1550,6 +1553,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				A12210000000000000000002 /* PrivacyInfo.xcprivacy in Resources */,
+				A12210000000000000000005 /* container-migration.plist in Resources */,
 				BCA105010000000000000004 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -2389,6 +2393,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = MyRAMMac.entitlements;
+				ENABLE_APP_SANDBOX = YES;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = 5FF5MBB334;
@@ -2422,6 +2427,7 @@
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = MyRAMMac.entitlements;
+				ENABLE_APP_SANDBOX = YES;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
 				DEVELOPMENT_TEAM = 5FF5MBB334;

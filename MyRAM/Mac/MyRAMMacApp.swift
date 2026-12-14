@@ -93,13 +93,38 @@ enum MyRAMMacAppRootFactory {
         case .success:
             return productionRoot()
         case .failure(let error):
-            return AnyView(VStack(spacing: 12) {
-                Text("MyRAM storage unavailable").font(.headline)
-                Text(error.localizedDescription)
-                Text("Your existing data has not been replaced. Quit MyRAM and recover access to its storage before reopening it.")
-                Button("Quit MyRAM") { NSApplication.shared.terminate(nil) }
-            }.padding(24).frame(maxWidth: 440))
+            return AnyView(MyRAMMacStorageRecoveryView(error: error))
         }
+    }
+}
+
+@MainActor
+private struct MyRAMMacStorageRecoveryView: View {
+    let error: Error
+    @State private var status: String?
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text("MyRAM storage unavailable").font(.headline)
+            Text(status ?? error.localizedDescription)
+            Text("Your existing data has not been replaced.")
+            Button("Choose verified migration package…") {
+                let panel = NSOpenPanel()
+                panel.canChooseDirectories = true
+                panel.canChooseFiles = false
+                panel.allowsMultipleSelection = false
+                guard panel.runModal() == .OK, let url = panel.url else { return }
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    try MacStorageAdmission.recover(from: url)
+                    status = "Migration verified. Quit and reopen MyRAM to continue."
+                } catch {
+                    status = error.localizedDescription
+                }
+            }
+            Button("Quit MyRAM") { NSApplication.shared.terminate(nil) }
+        }.padding(24).frame(maxWidth: 440)
     }
 }
 

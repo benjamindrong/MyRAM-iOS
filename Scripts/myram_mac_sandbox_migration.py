@@ -220,3 +220,96 @@ def stage_reviewed_snapshot(source, staging_parent, *, owner_report, approved_ow
     except BaseException:
         shutil.rmtree(stage)
         raise
+
+
+# The release is the sole continuation of the old shared store. The backup is
+# never split or assigned to Debug, and its contents are never overwritten.
+# Stage only from a quiescent, explicitly reviewed backup, not a live home.
+RELEASE_MIGRATION_NAME = "MyRAMMigration"
+MIGRATION_RECEIPT = ".myram-migration-receipt.json"
+ADMISSION_MARKER = ".myram-sandbox-admission.json"
+
+
+def stage_release_continuation(backup_home, staging_parent, *, approved_digest):
+    """Produce the package Apple may copy into the Release sandbox at launch.
+
+    backup_home mirrors the old Library and must remain offline/immutable.
+    The complete historical shared root has exactly one successor (Release),
+    not two inferred historical owners. Reject any non-Release outgoing batch.
+    No live database, preference, or sandbox directory is modified here.
+    """
+    backup_home, staging_parent = Path(backup_home), Path(staging_parent)
+    bundle, group = PROFILES["release"]
+    if backup_home.resolve() == Path.home().resolve():
+        raise MigrationBlocked("An offline backup is required, not the live home directory")
+    report = inspect_legacy(backup_home)
+    info = report["profiles"]["release"]
+    if (not info["database_present"] or not info["device_identity_valid"]
+            or not info["transport_archive_present"] or info["sandbox_sync_present"]
+            or info["sandbox_preferences_present"] or set(report["outgoing_batches"]) - {"release"}):
+        raise MigrationBlocked("Release continuation is not supported by the reviewed backup")
+    if entry_kind(staging_parent) != "directory" or staging_parent.name != bundle:
+        raise MigrationBlocked("Use the exact Release-specific staging parent")
+    if staging_parent.resolve().is_relative_to(backup_home.resolve()) or backup_home.resolve().is_relative_to(staging_parent.resolve()):
+        raise MigrationBlocked("Backup and staging roots must be separate")
+    source = backup_home / "Library/Application Support/MyRAM"
+    digest, entries = snapshot_index(source)
+    if digest != approved_digest or not entries or any(e["path"].split("/")[0] in {MIGRATION_RECEIPT, MIGRATION_RECEIPT + ".pending", ADMISSION_MARKER} for e in entries):
+        raise MigrationBlocked("Unapproved or reserved migration contents")
+    prefs_path = backup_home / "Library/Preferences" / (bundle + ".plist")
+    prefs_bytes = stable_bytes(prefs_path)
+    prefs = plistlib.loads(prefs_bytes)
+    if not uuid_value(prefs.get(DEVICE_KEY)) or not isinstance(prefs.get(PEER_KEY), bytes) or not prefs[PEER_KEY]:
+        raise MigrationBlocked("Release identity changed during staging")
+    if TRUST_KEY in prefs and not isinstance(prefs[TRUST_KEY], bytes):
+        raise MigrationBlocked("Unrecognized trust archive format")
+    store_support = backup_home / "Library/Group Containers" / group / "Library/Application Support"
+    store_digest, store_entries = snapshot_index(store_support)
+    # Bind only the database family; the widget snapshot may be refreshed by
+    # the extension and is already stored in the same preserved app group.
+    store_entries = [e for e in store_entries if e["path"].split("/")[0] in {
+        "MyRAM_Main.store", "MyRAM_Main.store-wal", "MyRAM_Main.store-shm", ".MyRAM_Main_SUPPORT"}]
+    destination = staging_parent / RELEASE_MIGRATION_NAME
+    if entry_kind(destination) != "absent":
+        raise MigrationBlocked("Release migration package already exists")
+    # Claim the final name exclusively. The receipt is published last; an
+    # interrupted package without a receipt cannot be admitted.
+    destination.mkdir(mode=0o700, exist_ok=False)
+    payload = destination
+    try:
+        shutil.copytree(source, payload, symlinks=True, dirs_exist_ok=True)
+        if snapshot_index(payload) != (digest, entries) or snapshot_index(source) != (digest, entries):
+            raise MigrationBlocked("Migration snapshot changed during copy")
+        if (snapshot_index(store_support)[0] != store_digest or stable_bytes(prefs_path) != prefs_bytes
+                or inspect_legacy(backup_home) != report):
+            raise MigrationBlocked("Backup database or identity changed during staging")
+        receipt = {
+            "version": 1, "bundle_identifier": bundle,
+            "device_id": uuid_value(prefs[DEVICE_KEY]),
+            "peer_archive_sha256": hashlib.sha256(prefs[PEER_KEY]).hexdigest(),
+            "trust_archive_sha256": hashlib.sha256(prefs[TRUST_KEY]).hexdigest() if isinstance(prefs.get(TRUST_KEY), bytes) else None,
+            "entries": entries, "store_entries": store_entries,
+        }
+        for entry in entries:
+            if entry["kind"] == "file":
+                with (payload / entry["path"]).open("rb") as f:
+                    os.fsync(f.fileno())
+        with (payload / (MIGRATION_RECEIPT + ".pending")).open("x", encoding="utf-8") as f:
+            json.dump(receipt, f, sort_keys=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.rename(payload / (MIGRATION_RECEIPT + ".pending"), payload / MIGRATION_RECEIPT)
+        return destination
+    except BaseException:
+        shutil.rmtree(destination)
+        raise
+
+
+if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="Prepare a reviewed Release migration package from an offline backup")
+    parser.add_argument("backup_home", type=Path)
+    parser.add_argument("staging_parent", type=Path)
+    parser.add_argument("--approved-digest", required=True)
+    args = parser.parse_args()
+    print(stage_release_continuation(args.backup_home, args.staging_parent, approved_digest=args.approved_digest))
