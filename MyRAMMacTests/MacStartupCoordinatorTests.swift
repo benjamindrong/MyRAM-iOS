@@ -291,6 +291,19 @@ private enum MacStartupTestError: Error {
 }
 
 extension MacStartupCoordinatorTests {
+    func testTrustAlonePreventsFreshAdmission() throws {
+        let fm = FileManager.default
+        let fixture = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: fixture) }
+        let root = fixture.appendingPathComponent("sync")
+        XCTAssertThrowsError(try MacSandboxAdmission.admit(
+            root: root, storeURL: fixture.appendingPathComponent("missing.store"),
+            bundleID: "com.example.release", identity: nil, peerArchive: nil,
+            trustArchive: Data([1]), hasPriorIdentity: false
+        ))
+        XCTAssertFalse(fm.fileExists(atPath: root.path))
+    }
+
     func testSandboxFreshAdmissionAndExistingDatabaseRequiresMigration() throws {
         let fixture = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: true)

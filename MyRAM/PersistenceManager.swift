@@ -78,7 +78,8 @@ struct MacStorageAdmission {
         let defaults = UserDefaults.standard
         let hasPriorIdentity = [
             MyRAMSyncDeviceIdentityStore.deviceIDKey,
-            MyRAMSyncDeviceIdentityStore.transportPeerIDKey
+            MyRAMSyncDeviceIdentityStore.transportPeerIDKey,
+            "myram.sync.trustedPeers"
         ].contains { defaults.object(forKey: $0) != nil }
         let storeURL = try resolve(
             groupURL: MyRAMWidgetRuntimeConfiguration()?.containerURL(),
@@ -342,7 +343,7 @@ struct MacSandboxAdmission {
                 .write(to: root.appendingPathComponent(markerName), options: .atomic)
             return
         }
-        guard !existingStore, !hasPriorIdentity,
+        guard !existingStore, !hasPriorIdentity, identity == nil, peerArchive == nil, trustArchive == nil,
               rootNames.isEmpty else { throw Failure.recoveryRequired }
         if !hasRoot { try fm.createDirectory(at: root, withIntermediateDirectories: false) }
         try JSONEncoder().encode(Marker(version: 1, bundleIdentifier: bundleID, migratedDeviceID: nil))
