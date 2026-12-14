@@ -622,6 +622,10 @@ def audit(root: Path, identity: dict[str, Any], source_sha: str, fixture: dict[s
     }
     expected_changed_files = (FIXED_CHANGED_FILES | EXPECTED_STORAGE_ROOT_FILES
                               | EXPECTED_TEST_STORAGE_ROOT_FILES)
+    if profile == "ram22sandbox":
+        expected_changed_files |= {"MyRAM/Mac/MyRAMMacRootView.swift",
+                                   "MyRAM/Sync/MyRAMSyncRuntimeConfiguration.swift",
+                                   "MyRAMUITests/MyRAMUITests.swift"}
     if changed_files != expected_changed_files:
         fail(
             "Generated change surface drifted. "
