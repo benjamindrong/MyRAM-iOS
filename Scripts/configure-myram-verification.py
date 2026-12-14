@@ -18,6 +18,7 @@ VERIFICATION_PROFILES = {
     "myr227test": "myr227-test-verification-identities.json",
     "myr371": "myr371-physical-verification-identities.json",
     "automated": "myram-automated-test-identities.json",
+    "ram22sandbox": "ram22-sandbox-verification-identities.json",
 }
 
 PRODUCTION = {
@@ -157,7 +158,7 @@ def load_identity(root: Path, profile: str = "default") -> dict[str, Any]:
 
     test_ids = {ios.get("test_bundle_identifier"), ios.get("ui_test_bundle_identifier"),
                 macos.get("test_bundle_identifier")} - {None}
-    if profile in ("myr227test", "automated", "myr371") and len(test_ids) != 3:
+    if profile in ("myr227test", "automated", "myr371", "ram22sandbox") and len(test_ids) != 3:
         fail("Dedicated test profile requires distinct iOS test, UI test, and Mac test bundle IDs.")
 
     production_values = {
@@ -330,7 +331,15 @@ def configure_project(root: Path, identity: dict[str, Any]) -> None:
         ])
 
     for old, new in replacements:
+        if "debug_service" in identity and ".dev" in old:
+            new = new.replace(".sandbox.verification", ".sandbox.debug.verification")
         replace_required(project, old, new)
+
+    if "debug_service" in identity:
+        for setting, service in (("dwarf", identity["debug_service"]),
+                                 ('"dwarf-with-dsym"', identity["multipeer_service_type"])):
+            key = f"DEBUG_INFORMATION_FORMAT = {setting};"
+            replace_required(project, key, key + f"\n\t\t\t\tMYRAM_DISCOVERY = {service};")
 
     replace_required(
         project,
@@ -342,6 +351,10 @@ def configure_project(root: Path, identity: dict[str, Any]) -> None:
         "INFOPLIST_KEY_CFBundleDisplayName = MyRAMMac;",
         f'INFOPLIST_KEY_CFBundleDisplayName = "{identity["display_name"]}";',
     )
+
+
+def bonjour_registration(identity):
+    return "_$(MYRAM_DISCOVERY)._tcp" if "debug_service" in identity else identity["bonjour_service"]
 
 
 def configure_plists(root: Path, identity: dict[str, Any], fixture: dict[str, Any] | None = None, transport_only: bool = False, candidate: str | None = None) -> None:
@@ -364,7 +377,7 @@ def configure_plists(root: Path, identity: dict[str, Any], fixture: dict[str, An
     if candidate:
         ios_plist["MyRAMVerificationCandidateSHA"] = candidate
     ios_plist["CFBundleDisplayName"] = identity["display_name"]
-    ios_plist["NSBonjourServices"] = [identity["bonjour_service"]]
+    ios_plist["NSBonjourServices"] = [bonjour_registration(identity)]
     url_types[0]["CFBundleURLSchemes"] = [ios["url_scheme"]]
 
     exported = ios_plist.get("UTExportedTypeDeclarations")
@@ -408,7 +421,7 @@ def configure_plists(root: Path, identity: dict[str, Any], fixture: dict[str, An
     if candidate:
         mac_plist["MyRAMVerificationCandidateSHA"] = candidate
     mac_plist["CFBundleDisplayName"] = identity["display_name"]
-    mac_plist["NSBonjourServices"] = [identity["bonjour_service"]]
+    mac_plist["NSBonjourServices"] = [bonjour_registration(identity)]
     mac_url_types[0]["CFBundleURLSchemes"] = [macos["url_scheme"]]
 
     with mac_path.open("wb") as handle:
@@ -540,7 +553,7 @@ def audit(root: Path, identity: dict[str, Any], source_sha: str, fixture: dict[s
         ios_plist = plistlib.load(handle)
     if ios_plist.get("CFBundleDisplayName") != identity["display_name"]:
         fail("iOS Verification display name audit failed.")
-    if ios_plist.get("NSBonjourServices") != [identity["bonjour_service"]]:
+    if ios_plist.get("NSBonjourServices") != [bonjour_registration(identity)]:
         fail("iOS Verification Bonjour namespace audit failed.")
     if ios_plist["CFBundleURLTypes"][0]["CFBundleURLSchemes"] != [ios["url_scheme"]]:
         fail("iOS Verification URL scheme audit failed.")
@@ -549,7 +562,7 @@ def audit(root: Path, identity: dict[str, Any], source_sha: str, fixture: dict[s
         mac_plist = plistlib.load(handle)
     if mac_plist.get("CFBundleDisplayName") != identity["display_name"]:
         fail("macOS Verification display name audit failed.")
-    if mac_plist.get("NSBonjourServices") != [identity["bonjour_service"]]:
+    if mac_plist.get("NSBonjourServices") != [bonjour_registration(identity)]:
         fail("macOS Verification Bonjour namespace audit failed.")
     if mac_plist["CFBundleURLTypes"][0]["CFBundleURLSchemes"] != [macos["url_scheme"]]:
         fail("macOS Verification URL scheme audit failed.")
@@ -557,7 +570,7 @@ def audit(root: Path, identity: dict[str, Any], source_sha: str, fixture: dict[s
     for platform, values in (("iphone", ios_plist), ("mac", mac_plist)):
         if values.get("MyRAMVerificationTransportOnly", False) is not transport_only:
             fail(f"{platform}: Verification transport mode audit failed.")
-        expected_candidate = source_sha if profile == "myr227test" else None
+        expected_candidate = source_sha if profile in ("myr227test", "ram22sandbox") else None
         if values.get("MyRAMVerificationCandidateSHA") != expected_candidate:
             fail(f"{platform}: Verification candidate identity audit failed.")
         expected_fixture_id = fixture[platform] if fixture else None
@@ -652,7 +665,7 @@ def main() -> int:
         fixture = load_fixture_identity(args.fixture_manifest)
         configure_project(root, identity)
         configure_plists(root, identity, fixture, args.transport_only,
-                         source_sha if args.profile == "myr227test" else None)
+                         source_sha if args.profile in ("myr227test", "ram22sandbox") else None)
         configure_storage_roots(root, identity)
         configure_runtime_identities(root, identity)
         report = audit(root, identity, source_sha, fixture, args.transport_only, args.profile)

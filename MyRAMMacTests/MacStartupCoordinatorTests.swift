@@ -5,6 +5,279 @@ import XCTest
 
 @MainActor
 final class MacStartupCoordinatorTests: XCTestCase {
+    private func requireSandboxCandidate() throws {
+        let candidate = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: MyRAMSyncRuntimeConfiguration.candidateKey) as? String)
+        let expected = try XCTUnwrap(ProcessInfo.processInfo.environment["MYRAM_CANDIDATE_SHA"])
+        let config = MyRAMSyncRuntimeConfiguration.current()
+        guard expected.count == 40, candidate == expected, config.applicationSyncEnabled,
+              config.verificationServiceType == "ram22-sandbox",
+              MyRAMWidgetRuntimeConfiguration()?.appGroupIdentifier == "group.com.northsignalstudio.myram.mac.ram22.sandbox.verification.widget"
+        else { throw CocoaError(.fileReadCorruptFile) }
+        print("Signed RAM-22 host \(candidate) pid=\(ProcessInfo.processInfo.processIdentifier)")
+    }
+
+    func testSignedSandboxFreshStoreAdmission() throws {
+        let bundle = try XCTUnwrap(Bundle.main.bundleIdentifier)
+        guard bundle == "com.northsignalstudio.myram.mac.ram22.sandbox.verification" else {
+            throw XCTSkip("Requires the signed isolated host")
+        }
+        try requireSandboxCandidate()
+        let fm = FileManager.default
+        let group = try XCTUnwrap(MyRAMWidgetRuntimeConfiguration()?.containerURL())
+        let sync = try XCTUnwrap(SyncBatchQueueFileLocation.pendingIncoming(for: .nativeMac)?.deletingLastPathComponent())
+        try MacSandboxAdmission.requirePrivateContainer(syncRoot: sync, bundleID: bundle)
+        let name = "NewInstall-" + UUID().uuidString
+        let shared = group.appendingPathComponent(name, isDirectory: true)
+        try fm.createDirectory(at: sync.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let local = sync.deletingLastPathComponent().appendingPathComponent(name, isDirectory: true)
+        try fm.createDirectory(at: shared, withIntermediateDirectories: false)
+        defer { XCTAssertNoThrow(try fm.removeItem(at: shared)) }
+        try fm.createDirectory(at: local, withIntermediateDirectories: false)
+        defer { XCTAssertNoThrow(try fm.removeItem(at: local)) }
+        let store = try MacStorageAdmission.resolve(groupURL: shared, storeName: name, hasPriorIdentity: false)
+        XCTAssertFalse(fm.fileExists(atPath: store.path))
+        let root = local.appendingPathComponent("Sync")
+        try MacSandboxAdmission.admit(root: root, storeURL: store, bundleID: bundle,
+                                      identity: nil, peerArchive: nil, trustArchive: nil, hasPriorIdentity: false)
+        let marker = try JSONDecoder().decode(MacSandboxAdmission.Marker.self, from:
+            Data(contentsOf: root.appendingPathComponent(MacSandboxAdmission.markerName)))
+        XCTAssertEqual(marker.bundleIdentifier, bundle)
+        XCTAssertNil(marker.migratedDeviceID)
+        try fm.createDirectory(at: store.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let schema = Schema(MyRAMModelRegistry.models)
+        let config = ModelConfiguration(name, schema: schema, url: store, cloudKitDatabase: .none)
+        let noteID = try autoreleasepool {
+            let db = try ModelContainer(for: schema, configurations: config)
+            let adapter = MacNotePersistenceAdapter(context: db.mainContext)
+            XCTAssertTrue(try adapter.loadNotes().isEmpty)
+            return try adapter.createNote(title: name, body: "First saved entry").id
+        }
+        XCTAssertEqual(try MacStorageAdmission.resolve(groupURL: shared, storeName: name, hasPriorIdentity: true), store)
+        let reopened = try ModelContainer(for: schema, configurations: config)
+        let adapter = MacNotePersistenceAdapter(context: reopened.mainContext)
+        XCTAssertEqual(try adapter.loadNote(id: noteID)?.content, "First saved entry")
+    }
+
+    /// Explicit, interactive acceptance only. A second launch must obtain its own
+    /// open-panel grant, independent of the writer's save-panel grant.
+    func testSignedSandboxMarkdownPanels() async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let token = environment["MYRAM_MARKDOWN_PANEL_RUN"] else {
+            throw XCTSkip("Requires interactive signed verification")
+        }
+        let id = try XCTUnwrap(UUID(uuidString: token))
+        guard Bundle.main.bundleIdentifier == "com.northsignalstudio.myram.mac.ram22.sandbox.verification" else {
+            return XCTFail("Requires the isolated host")
+        }
+        try requireSandboxCandidate()
+        let title = "MyRAM-" + id.uuidString
+        let source = "# " + title + "\n\nSandbox round trip — **edited**\n"
+        let directory = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent(title, isDirectory: true)
+        func isFixture(_ url: URL) -> Bool {
+            print("Panel selected \(url.path)")
+            return url.isFileURL && url.lastPathComponent == title + ".md" &&
+                url.deletingLastPathComponent().resolvingSymlinksInPath().path == directory.resolvingSymlinksInPath().path
+        }
+        let coordinator = MacMarkdownFileOperationCoordinator()
+        NSApplication.shared.activate()
+        switch environment["MYRAM_MARKDOWN_PANEL_PHASE"] {
+        case "export":
+            let exported = try await coordinator.performExport(
+                flush: { true },
+                loadSource: { .init(title: title, source: source) },
+                selectDestination: { filename in
+                    let panel = NSSavePanel()
+                    panel.title = "Export Markdown"
+                    panel.allowedContentTypes = [MarkdownFileClassifier.markdownContentType]
+                    panel.directoryURL = directory
+                    panel.nameFieldStringValue = filename
+                    return panel.runModal() == .OK ? panel.url : nil
+                },
+                write: { body, url in
+                    guard isFixture(url) else {
+                        return XCTFail("Unexpected export path")
+                    }
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    guard !FileManager.default.fileExists(atPath: url.path) else {
+                        return XCTFail("Never replace an existing file")
+                    }
+                    try MarkdownFileWriter().write(source: body, to: url)
+                    XCTAssertEqual(try Data(contentsOf: url), Data(source.utf8))
+                }
+            )
+            XCTAssertTrue(exported)
+        case "import":
+            let result = try await coordinator.performImport(
+                flush: { true },
+                selectSource: {
+                    let panel = NSOpenPanel()
+                    panel.title = "Import Markdown"
+                    panel.directoryURL = directory
+                    panel.allowedContentTypes = [MarkdownFileClassifier.markdownContentType]
+                    panel.allowsMultipleSelection = false
+                    panel.canChooseDirectories = false
+                    return panel.runModal() == .OK ? panel.url : nil
+                },
+                consume: { url in
+                    guard isFixture(url) else {
+                        throw MarkdownFileIOError.fileUnavailable
+                    }
+                    let access = url.startAccessingSecurityScopedResource()
+                    defer { if access { url.stopAccessingSecurityScopedResource() } }
+                    XCTAssertEqual(MarkdownFileClassifier().kind(for: url), .markdown)
+                    let document = try MarkdownFileReader().read(from: url)
+                    return Note(title: document.suggestedTitle, content: document.source)
+                },
+                publish: { _ in }, present: { _ in }
+            )
+            guard case .importedAndPresented(let note) = result else { return XCTFail("Import cancelled") }
+            XCTAssertEqual(note.title, title)
+            XCTAssertEqual(note.content, source)
+        default:
+            XCTFail("Expected export or import")
+        }
+    }
+
+    /// The signed verification host owns both UUID-scoped directories. Pass the same
+    /// MYRAM_MIGRATION_RUN UUID on separate "prepare" and "reopen" host launches.
+    func testSignedSandboxMigrationAcrossLaunches() async throws {
+        let process = ProcessInfo.processInfo
+        guard let token = process.environment["MYRAM_MIGRATION_RUN"] else {
+            throw XCTSkip("Requires a signed isolated verification host and two launches")
+        }
+        let id = try XCTUnwrap(UUID(uuidString: token))
+        let phase = try XCTUnwrap(process.environment["MYRAM_MIGRATION_PHASE"])
+        let bundle = try XCTUnwrap(Bundle.main.bundleIdentifier)
+        let runtime = try XCTUnwrap(MyRAMWidgetRuntimeConfiguration())
+        guard bundle == "com.northsignalstudio.myram.mac.ram22.sandbox.verification",
+              runtime.appGroupIdentifier == "group." + bundle + ".widget",
+              ["prepare", "reopen"].contains(phase) else {
+            return XCTFail("Refusing an unregistered fixture host or phase")
+        }
+        try requireSandboxCandidate()
+        let fm = FileManager.default
+        let group = try XCTUnwrap(runtime.containerURL())
+        let sync = try XCTUnwrap(SyncBatchQueueFileLocation.pendingIncoming(for: .nativeMac)?.deletingLastPathComponent())
+        try MacSandboxAdmission.requirePrivateContainer(syncRoot: sync, bundleID: bundle)
+        let name = "MigrationFixture-" + id.uuidString
+        let privateRoot = sync.deletingLastPathComponent().appendingPathComponent(name, isDirectory: true)
+        let sharedRoot = group.appendingPathComponent(name, isDirectory: true)
+        let roots = [privateRoot, sharedRoot]
+        var owned: [URL] = []
+        var handoff = false
+        defer {
+            if !handoff {
+                for url in owned {
+                    XCTAssertNoThrow(try fm.removeItem(at: url))
+                    XCTAssertFalse(fm.fileExists(atPath: url.path))
+                }
+            }
+        }
+        for url in roots {
+            let owner = url.appendingPathComponent("owner")
+            if phase == "prepare" {
+                try fm.createDirectory(at: url, withIntermediateDirectories: false)
+                owned.append(url)
+                try Data(name.utf8).write(to: owner, options: .withoutOverwriting)
+            } else {
+                let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+                guard values.isDirectory == true, values.isSymbolicLink == false,
+                      try MacSandboxAdmission.regularData(owner) == Data(name.utf8) else {
+                    return XCTFail("Unknown fixture ownership")
+                }
+            }
+        }
+        if phase == "reopen" { owned = roots }
+        let store = try MacStorageAdmission.resolve(
+            groupURL: sharedRoot, storeName: "Fixture", hasPriorIdentity: phase == "reopen"
+        )
+        let schema = Schema(MyRAMModelRegistry.models)
+        let config = ModelConfiguration("Fixture", schema: schema, url: store, cloudKitDatabase: .none)
+        let root = privateRoot.appendingPathComponent("Sync")
+        let package = privateRoot.appendingPathComponent("Backup")
+        let peer = Data(id.uuidString.utf8)
+        let payload = Data(repeating: 0x3c, count: 2_000_000)
+        let pending = Data("unclassified pending bytes \(id.uuidString)".utf8)
+        let original = "Predecessor body"
+        let edited = original + " — edited"
+        let widget = MyRAMWidgetSnapshotStore(containerURLProvider: { sharedRoot })
+        let output = privateRoot.appendingPathComponent("Export.md")
+        let pidFile = privateRoot.appendingPathComponent("writer")
+        if phase == "prepare" {
+            try fm.createDirectory(at: store.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try autoreleasepool {
+                let container = try ModelContainer(for: schema, configurations: config)
+                let context = container.mainContext
+                let note = try MacNotePersistenceAdapter(context: context).createNote(title: name, body: original)
+                context.insert(NotePhotoAttachment(imageData: payload, note: note))
+                try context.save()
+            }
+            try fm.createDirectory(at: package, withIntermediateDirectories: false)
+            try pending.write(to: package.appendingPathComponent("pending.bin"))
+            // A migration receipt covers the SQLite family and external blobs,
+            // not unrelated metadata SwiftData can add beside the store.
+            let family: Set<String> = ["Fixture.store", "Fixture.store-wal", "Fixture.store-shm", ".Fixture_SUPPORT"]
+            let files = try MacSandboxAdmission.inventory(store.deletingLastPathComponent())
+            let database = files.filter { family.contains(String($0.path.prefix { $0 != "/" })) }
+            print("Fixture store entries=\(files.map(\.path))")
+            XCTAssertTrue(database.contains { $0.path == "Fixture.store" })
+            XCTAssertTrue(database.contains { $0.sha256 == MacSandboxAdmission.hash(payload) })
+            let receipt = MacSandboxAdmission.Receipt(
+                version: 1, bundle_identifier: bundle, device_id: id.uuidString,
+                peer_archive_sha256: MacSandboxAdmission.hash(peer), trust_archive_sha256: nil,
+                entries: try MacSandboxAdmission.inventory(package),
+                store_entries: database
+            )
+            try JSONEncoder().encode(receipt).write(to: package.appendingPathComponent(MacSandboxAdmission.receiptName))
+            try MacSandboxAdmission.importPackage(package, root: root, storeURL: store, bundleID: bundle,
+                                                  identity: id.uuidString, peerArchive: peer, trustArchive: nil)
+        } else {
+            let writer = try String(contentsOf: pidFile, encoding: .utf8)
+            XCTAssertNotEqual(writer, String(process.processIdentifier))
+        }
+        try MacSandboxAdmission.admit(root: root, storeURL: store, bundleID: bundle, identity: id.uuidString,
+                                      peerArchive: peer, trustArchive: nil, hasPriorIdentity: true)
+        for folder in [root, package] {
+            XCTAssertEqual(try Data(contentsOf: folder.appendingPathComponent("pending.bin")), pending)
+        }
+        let container = try ModelContainer(for: schema, configurations: config)
+        let adapter = MacNotePersistenceAdapter(context: container.mainContext)
+        let notes = try adapter.loadNotes()
+        XCTAssertEqual(notes.count, 1)
+        let note = try XCTUnwrap(notes.first)
+        XCTAssertEqual(note.title, name)
+        XCTAssertEqual(note.photoAttachments.first?.imageData, payload)
+        let snapshot = MyRAMWidgetSnapshotBounds.makeNoteSnapshot(
+            id: note.id, title: name, orderedPinnedTexts: [], bodyPreviewSource: edited
+        )
+        if phase == "prepare" {
+            XCTAssertEqual(note.content, original)
+            let allocator = MyRAMSyncOperationIDAllocator(transactionStore:
+                FileBackedSyncOperationIDReservationStore(applicationSupportDirectoryProvider: { privateRoot }))
+            let edit = try await adapter.prepareLocalNoteEditCore(
+                noteID: note.id, proposedAttributedContent: NSAttributedString(string: edited),
+                activationEnabled: SyncBatchAnchoredPayloadCapability.isEnabled, operationIDReserver: allocator
+            )
+            try adapter.persistPreparedLocalNoteEdit(edit)
+            XCTAssertEqual(note.content, edited)
+            try MarkdownFileWriter().write(source: note.content, to: output)
+            XCTAssertEqual(widget.publish(.init(generatedAt: .now, note: snapshot)), .published)
+            try String(process.processIdentifier).write(to: pidFile, atomically: true, encoding: .utf8)
+            handoff = testRun?.failureCount == 0
+        } else {
+            XCTAssertEqual(note.content, edited)
+            guard case .snapshot(let envelope) = widget.read() else { return XCTFail("Missing shared snapshot") }
+            XCTAssertEqual(envelope.note, snapshot)
+            let document = try MarkdownFileReader().read(from: output)
+            XCTAssertEqual(document.source, edited)
+            let imported = try adapter.createNote(title: document.suggestedTitle, body: document.source)
+            XCTAssertNotEqual(imported.id, note.id)
+            XCTAssertEqual(try adapter.loadNote(id: imported.id)?.content, edited)
+        }
+    }
+
     func testMacStartupMigrationPrecedesLoadCreationConvergenceNetworkingAndEditorExposure() async {
         let coordinator = MacStartupCoordinator(startsNetworking: true)
         var events: [String] = []

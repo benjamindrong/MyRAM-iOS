@@ -118,6 +118,25 @@ class VerificationFixtureIdentityTests(unittest.TestCase):
         self.assertNotEqual(automated["multipeer_service_type"], ordinary["multipeer_service_type"])
         self.generate(with_fixture=False, profile="automated")
 
+    def test_ram22_sandbox_profile_is_distinct_from_every_existing_identity(self):
+        profile = module.load_identity(ROOT, "ram22sandbox")
+        self.assertEqual(profile["multipeer_service_type"], "ram22-sandbox")
+        self.assertEqual(profile["macos"]["app_bundle_identifier"],
+                         "com.northsignalstudio.myram.mac.ram22.sandbox.verification")
+        for name in module.VERIFICATION_PROFILES:
+            if name == "ram22sandbox":
+                continue
+            other = module.load_identity(ROOT, name)
+            for key in ("storage_root_name", "swiftdata_store_name", "multipeer_service_type"):
+                self.assertNotEqual(profile[key], other[key])
+            for platform in ("ios", "macos"):
+                for key in ("app_bundle_identifier", "widget_bundle_identifier",
+                            "widget_app_group_identifier", "url_scheme"):
+                    self.assertNotEqual(profile[platform][key], other[platform][key])
+
+    def test_ram22_sandbox_profile_configures_disposable_checkout(self):
+        self.generate(with_fixture=False, profile="ram22sandbox")
+
     def test_runtime_transport_allowlist_matches_every_registered_profile(self):
         swift = (ROOT / "MyRAM/Sync/MyRAMSyncRuntimeConfiguration.swift").read_text()
         declaration = swift.split("static let verificationServicesByBundleID: [String: String] = [", 1)
@@ -134,6 +153,8 @@ class VerificationFixtureIdentityTests(unittest.TestCase):
                 bundle_id = identity[platform]["app_bundle_identifier"]
                 self.assertNotIn(bundle_id, expected)
                 expected[bundle_id] = identity["multipeer_service_type"]
+                if profile == "ram22sandbox":
+                    expected[bundle_id.replace(".sandbox.", ".sandbox.debug.")] = identity["debug_service"]
         self.assertEqual(actual, expected,
                          "Every registered Verification identity must match its runtime MPC service")
 
@@ -165,7 +186,7 @@ class VerificationFixtureIdentityTests(unittest.TestCase):
                 manifest = json.loads((worktree / "MYR-221-VERIFICATION-IDENTITY.json").read_text())
                 self.assertEqual(manifest["source_candidate_sha"], sha)
                 self.assertEqual(manifest["profile"], profile)
-                if profile in ("myr227test", "automated", "myr371"):
+                if profile in ("myr227test", "automated", "myr371", "ram22sandbox"):
                     project_text = (worktree / "MyRAM.xcodeproj" / "project.pbxproj").read_text()
                     expected = module.load_identity(ROOT, profile)
                     for name in (expected["ios"]["test_bundle_identifier"],
@@ -181,6 +202,11 @@ class VerificationFixtureIdentityTests(unittest.TestCase):
                 for platform, relative in [("iphone", "MyRAM/Info.plist"), ("mac", "MyRAM/Mac/Info.plist")]:
                     values = plistlib.loads((worktree / relative).read_bytes())
                     self.assertEqual(values.get("MyRAMVerificationTransportOnly", False), transport_only)
+                    if profile == "ram22sandbox":
+                        self.assertEqual(values["MyRAMVerificationCandidateSHA"], sha)
+                        for key in ("app_bundle_identifier", "widget_bundle_identifier", "widget_app_group_identifier"):
+                            value = expected["ios" if platform == "iphone" else "macos"][key]
+                            self.assertIn(" = " + value.replace(".sandbox.", ".sandbox.debug.") + ";", project_text)
                     if with_fixture:
                         self.assertEqual(values["MyRAMVerificationFixtureDeviceID"], manifest["fixture_identity"][platform])
                     else:
