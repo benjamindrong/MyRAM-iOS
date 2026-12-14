@@ -6,7 +6,7 @@ import XCTest
 @MainActor
 final class MacStartupCoordinatorTests: XCTestCase {
     private func requireSandboxCandidate() throws {
-        let candidate = try XCTUnwrap(Bundle.main.object(forInfoDictionaryKey: MyRAMSyncRuntimeConfiguration.candidateKey) as? String)
+        let candidate = try XCTUnwrap(MyRAMSyncRuntimeConfiguration.current().testHostCandidate())
         let expected = try XCTUnwrap(ProcessInfo.processInfo.environment["MYRAM_CANDIDATE_SHA"])
         let config = MyRAMSyncRuntimeConfiguration.current()
         guard expected.count == 40, candidate == expected, config.applicationSyncEnabled,

@@ -113,6 +113,14 @@ def run_git(root: Path, *args: str, check: bool = True) -> str:
     return result.stdout.strip()
 
 
+def debug_identities(identity):
+    return {identity["debug_service"]} | {
+        identity[platform][key].replace(".sandbox.verification", ".sandbox.debug.verification")
+        for platform in ("ios", "macos")
+        for key in ("app_bundle_identifier", "widget_bundle_identifier", "widget_app_group_identifier")
+    }
+
+
 def load_identity(root: Path, profile: str = "default") -> dict[str, Any]:
     if profile not in VERIFICATION_PROFILES:
         fail(f"Unknown Verification profile: {profile}")
@@ -190,6 +198,18 @@ def load_identity(root: Path, profile: str = "default") -> dict[str, Any]:
         macos["url_scheme"],
         *test_ids,
     }
+    if profile == "ram22sandbox":
+        if identity.get("debug_service") != "ram22-debug" or service != "ram22-sandbox":
+            fail("RAM-22 requires separate registered Debug and Release services.")
+        for platform in (ios, macos):
+            app = platform["app_bundle_identifier"]
+            if (not app.endswith(".ram22.sandbox.verification")
+                    or platform["widget_bundle_identifier"] != app + ".widget"
+                    or platform["widget_app_group_identifier"] != "group." + app + ".widget"):
+                fail("Invalid RAM-22 app, widget or group identity.")
+        verification_values.update(debug_identities(identity))
+    elif "debug_service" in identity:
+        fail("Unregistered Debug verification service.")
     overlap = production_values & verification_values
     if overlap:
         fail(f"Verification identities collide with Production: {sorted(overlap)}")
@@ -221,6 +241,8 @@ def load_identity(root: Path, profile: str = "default") -> dict[str, Any]:
             } - {None}
         except (OSError, KeyError, TypeError, json.JSONDecodeError) as error:
             fail(f"Invalid {other_profile} Verification profile: {error}")
+        if other_profile == "ram22sandbox":
+            other_values.update(debug_identities(other))
         collisions = selected_values & other_values
         if collisions:
             fail(f"Verification profiles {profile} and {other_profile} collide: {sorted(collisions)}")
@@ -453,6 +475,17 @@ def configure_storage_roots(root: Path, identity: dict[str, Any]) -> None:
 
 
 def configure_runtime_identities(root: Path, identity: dict[str, Any]) -> None:
+    if "debug_service" in identity:
+        # Rebind the existing physical test pair only in this isolated checkout.
+        original = load_identity(root, "myr227test")
+        for platform, relative in (("ios", "MyRAMUITests/MyRAMUITests.swift"),
+                                   ("macos", "MyRAM/Mac/MyRAMMacRootView.swift")):
+            replace_required(root / relative, original[platform]["app_bundle_identifier"],
+                             identity[platform]["app_bundle_identifier"])
+        replace_required(root / "MyRAM/Sync/MyRAMSyncRuntimeConfiguration.swift",
+                         f'guard verificationServiceType == "{original["multipeer_service_type"]}"',
+                         f'guard verificationServiceType == "{identity["multipeer_service_type"]}"')
+
     deep_link = root / "MyRAM" / "WidgetShared" / "MyRAMWidgetDeepLink.swift"
     replace_required(
         deep_link,
@@ -501,6 +534,11 @@ def audit(root: Path, identity: dict[str, Any], source_sha: str, fixture: dict[s
     ):
         if value not in project_text:
             fail(f"Generated project is missing Verification identity {value}.")
+
+    if profile == "ram22sandbox":
+        for value in debug_identities(identity):
+            if f" = {value};" not in project_text:
+                fail(f"Missing isolated Debug identity {value}.")
 
     if "test_bundle_identifier" in ios:
         for value in (ios["test_bundle_identifier"], ios["ui_test_bundle_identifier"],

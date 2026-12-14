@@ -329,7 +329,8 @@ final class MacSyncDeviceIdentityTests: XCTestCase {
     func testMYR227VerificationNamespaceDoesNotOverlapMYR233() throws {
         let registrations = MyRAMSyncRuntimeConfiguration.verificationServicesByBundleID
         XCTAssertEqual(Set(registrations.values), Set([
-            "myram-verify", "myr227-sync", "myr227-test", "myr371-ice", "myram-autotest"
+            "myram-verify", "myr227-sync", "myr227-test", "myr371-ice", "myram-autotest",
+            "ram22-sandbox", "ram22-debug"
         ]))
         for id in ["com.northsignalstudio.myram.myr227.verification",
                    "com.northsignalstudio.myram.mac.myr227.verification"] {
