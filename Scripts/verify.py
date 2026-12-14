@@ -1016,6 +1016,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--evidence-authority", metavar="ABSOLUTE-PATH",
                         help="The workspace's existing canonical Evidence directory, when this checkout "
                              "is not a direct child of that workspace (default: <checkout parent>/Evidence)")
+    parser.add_argument("--plan-push", action="store_true", help="Verify exact Git pre-push scope")
     return parser.parse_args(argv)
 
 
@@ -1028,14 +1029,33 @@ def evidence_authority(repo: Path, explicit: str | None) -> Path:
     return authority
 
 
+def xcode_suites(suite: str) -> list[str]:
+    if suite in PHYSICAL_SUITES:
+        return []
+    return ["mac", "ios", "ui"] if suite == "all" else [suite]
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
+    require(not args.plan_push or (args.suite == "ui" and not args.only),
+            "Push planning requires the complete installed UI gate")
     if args.suite in PHYSICAL_SUITES:
         require(not args.only and not args.simulator, "Physical modes use dedicated native tests; --only/--simulator are forbidden")
     else:
         require(not args.iphone_udid, "--iphone-udid requires the physical suite")
         validate_only(args.suite, args.only)
     repo = Path(__file__).resolve().parent.parent
+    if args.suite not in PHYSICAL_SUITES:
+        native = [sys.executable, "-B", "tools/native-ui/verify_native.py"]
+        if args.plan_push:
+            native.append("--plan-push")
+        if args.simulator:
+            native.extend(["--simulator", args.simulator])
+        code = subprocess.run(native, cwd=repo).returncode
+        # Only the Git hook requests a plan alone. Normal UI commands also
+        # exercise the original XCUITest target with its own exact selectors.
+        if code or args.plan_push:
+            return code
     evidence: Evidence | None = None
     status = "FAIL"
     reason = None
@@ -1133,9 +1153,7 @@ def main(argv: list[str] | None = None) -> int:
                             physical_pin_sync_phase(evidence, ios_worktree, scratch, iphone, env)
                         else:
                             physical_phase(evidence, ios_worktree, scratch, iphone, env)
-                    suites = ([] if args.suite in PHYSICAL_SUITES else
-                              (["mac", "ios", "ui"] if args.suite == "all" else [args.suite]))
-                    for suite in suites:
+                    for suite in xcode_suites(args.suite):
                         require(run_output("git", "-C", str(ios_worktree), "rev-parse", "HEAD") == sha,
                                 "Candidate SHA drift during verification")
                         if suite != "mac":

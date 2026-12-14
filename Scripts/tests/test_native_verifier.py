@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+import xml.etree.ElementTree as ET
 from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "verify.py"
@@ -207,6 +208,53 @@ class NativeVerifierTests(unittest.TestCase):
         self.assertEqual(v.parse_args(["all"]).suite, "all")
         self.assertEqual(v.parse_args(["ios", "--only", "MyRAMTests/A/B"]).only,
                          ["MyRAMTests/A/B"])
+
+    def test_ui_suite_is_an_enabled_test_target_in_the_shared_scheme(self):
+        project = SCRIPT.parents[1] / "MyRAM.xcodeproj"
+        scheme = ET.parse(project / "xcshareddata/xcschemes/MyRAM.xcscheme")
+        target = v.SUITE_TARGETS["ui"]
+        refs = scheme.findall("./TestAction/Testables/TestableReference[@skipped='NO']/BuildableReference")
+        ids = [ref.attrib["BlueprintIdentifier"] for ref in refs if ref.get("BlueprintName") == target]
+        self.assertEqual(len(ids), 1)
+        pbx = (project / "project.pbxproj").read_text()
+        self.assertIn(f"{ids[0]} /* {target} */ = {{", pbx)
+        self.assertIn(f"{ids[0]} /* {target} */,", pbx)
+
+    def test_installed_editor_scheme_contains_only_the_hosted_unit_target(self):
+        name = "MyRAMInstalledEditor"
+        project = SCRIPT.parents[1] / "MyRAM.xcodeproj"
+        scheme = ET.parse(project / "xcshareddata/xcschemes" / (name + ".xcscheme"))
+        refs = scheme.findall("./TestAction/Testables/TestableReference/BuildableReference")
+        self.assertEqual([ref.get("BlueprintName") for ref in refs], ["MyRAMTests"])
+        worker = SCRIPT.with_name("run-installed-session.sh").read_text()
+        self.assertIn("-scheme " + name + " ", worker)
+        self.assertIn(name + "_*.xctestrun", worker)
+
+    def test_ui_coverage_follows_installed_gate(self):
+        self.assertEqual(v.xcode_suites("all"), ["mac", "ios", "ui"])
+        self.assertEqual(v.xcode_suites("ui"), ["ui"])
+        self.assertEqual(v.xcode_suites("physical"), [])
+        selector = "MyRAMUITests/MyRAMUITests/testNewNoteOpensWithoutAttachments"
+        for argv in ([], ["ui"], ["ui", "--only", selector], ["all"]):
+            with self.subTest(argv=argv), patch.object(v.sys, "platform", "darwin"), \
+                    patch.object(v.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as gate, \
+                    patch.object(v, "exact_repository", side_effect=RuntimeError("Xcode preflight")):
+                with self.assertRaisesRegex(RuntimeError, "Xcode preflight"):
+                    v.main(argv)
+                gate.assert_called_once()
+                self.assertIn("tools/native-ui/verify_native.py", gate.call_args.args[0])
+                self.assertNotIn("--only", gate.call_args.args[0])
+
+    def test_push_and_installed_failure_do_not_start_another_suite(self):
+        with patch.object(v, "exact_repository") as preflight, patch.object(v.subprocess, "run") as gate:
+            gate.return_value.returncode = 7
+            self.assertEqual(v.main(["ui"]), 7)
+            gate.return_value.returncode = 0
+            self.assertEqual(v.main(["ui", "--plan-push"]), 0)
+            self.assertIn("--plan-push", gate.call_args.args[0])
+            preflight.assert_not_called()
+            with self.assertRaises(v.VerificationError):
+                v.main(["ui", "--plan-push", "--only", "MyRAMUITests/Example"])
 
     def test_suite_selector_is_exact_and_cannot_expand_other_targets(self):
         v.validate_only("ui", ["MyRAMUITests/MyRAMUITests/testFoo", "MyRAMUITests/OtherTests"])

@@ -910,21 +910,25 @@ final class MarkdownPreviewUIKitHarnessTests: XCTestCase {
     }
 
     func testInstalledFolderRename() async throws {
-        // Use the supported wide layout to expose the direct action on compact phones.
+        // Compact phones need landscape for the direct action. On iPad, wait for
+        // the toolbar button in the current window without requesting rotation.
         let window = try await awaitOwnedView(UIWindow.self) { $0.isKeyWindow }
         let scene = try XCTUnwrap(window.windowScene)
         let original = scene.interfaceOrientation
-        if original.isPortrait {
+        let rotate = window.traitCollection.userInterfaceIdiom == .phone && original.isPortrait
+        if rotate {
             scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) { error in
                 XCTFail("Cannot present wide notes toolbar: \(error)")
             }
         }
         defer {
-            if original.isPortrait {
+            if rotate {
                 scene.requestGeometryUpdate(.iOS(interfaceOrientations: original == .portrait ? .portrait : .portraitUpsideDown))
             }
         }
-        try await waitUntil { window.bounds.width > window.bounds.height }
+        if rotate {
+            try await waitUntil { window.bounds.width > window.bounds.height }
+        }
         let name = "Synthetic folder"
         try await press("notes-topbar-new-folder")
         try await submitName(name, placeholder: "Folder Name")
