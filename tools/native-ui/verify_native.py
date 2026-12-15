@@ -1,21 +1,196 @@
-"""Use the reviewed Runline native verification implementation, independent of checkout state."""
+"""MyRAM's versioned installed-editor acceptance selection and receipt check."""
+import hashlib
+import json
+import re
 import subprocess
 import sys
 from pathlib import Path
 
 REVISION = "10dd1d32ba48b2e95b214297521397fc39f4fe14"
 SOURCE = REVISION + ":tools/native-ui/verify_native.py"
+REPO = Path(__file__).resolve().parents[2]
+PLATFORMS = ("mac", "iphone", "ipad")
+POLICY_VERSION = 1
+# These paths affect publication/verification tooling, not installed editor
+# behavior. Changes to actual runners, packaging and app code are not exempt.
+TOOLING = {
+    "Scripts/pre-push", "Scripts/verify.py", "tools/native-ui/verify_native.py",
+    "Scripts/tests/test_pre_push.py", "Scripts/tests/test_native_verifier.py",
+    "Scripts/tests/test_native_acceptance.py",
+}
+# Evidence reuse is stricter than applicability: changes to a verification
+# dispatcher or its contract are not automatically equivalent.
+REUSE_ONLY = {"Scripts/pre-push", "Scripts/tests/test_pre_push.py"}
 
 
-def run():
-    if "--plan-push" in sys.argv[1:]:
-        if sys.argv[1:] != ["--plan-push"]:
-            raise SystemExit("Push checks do not accept native selectors")
-        repo = Path(__file__).resolve().parents[2]
-        raise SystemExit(subprocess.run(["sh", "Scripts/pre-push"], cwd=repo).returncode)
+def documentation(path):
+    return path in ("README.md", "Scripts/README.md", "LICENSE") or (
+        path.startswith("docs/") and path.endswith(".md"))
+
+
+def classify(path):
+    if documentation(path) or path in TOOLING:
+        return (), "publication, verification tooling or documentation only"
+    if path.startswith(("MyRAM/Mac/MacEditor", "MyRAM/Mac/MacMarkdownPreview")) or path in {
+        "MyRAM/Mac/MacNoteEditorView.swift", "MyRAM/Mac/MacNoteViewZoom.swift",
+        "MyRAM/Mac/MacTextViewRepresentable.swift", "Scripts/run-mac-editor-verification.sh",
+        "Scripts/run-mac-editor-verification-worker.sh",
+    }:
+        return ("mac",), "installed native Mac editor scenario"
+    if path.startswith("MyRAM/Views/Editor/") or path in {
+        "MyRAM/Views/NoteDetailView.swift", "MyRAM/Views/NoteEditorView.swift",
+        "Scripts/run-installed-editor-verification.sh", "Scripts/run-installed-session.sh",
+        "MyRAM.xcodeproj/xcshareddata/xcschemes/MyRAMInstalledEditor.xcscheme",
+    }:
+        return ("iphone", "ipad"), "installed iOS editor scenario"
+    if path.startswith(("MyRAM/Markdown/", "MyRAM/Sync/EditorApplication/")):
+        return PLATFORMS, "shared installed editor scenario"
+    # In particular, packaging, migration, synchronization and unknown changes
+    # require scoped impact review; an editor screenshot is not proof of them.
+    return None, "unclassified impact; resolve applicable acceptance in the versioned contract"
+
+
+def selection(paths):
+    rows = []
+    for path in sorted(set(paths)):
+        platforms, reason = classify(path)
+        rows.append(dict(path=path, platforms=platforms, reason=reason,
+                         status="outstanding" if platforms is None else
+                         "required" if platforms else "not_applicable"))
+    return rows
+
+
+def selected(rows):
+    return [p for p in PLATFORMS if any(p in (row["platforms"] or ()) for row in rows)]
+
+
+def git(repo, *args):
+    return subprocess.check_output(["git", "--no-replace-objects", *args], cwd=repo)
+
+
+def paths_between(repo, source, head):
+    return [p.decode("utf-8", "surrogateescape") for p in git(
+        repo, "diff", "--no-ext-diff", "--no-renames", "--name-only", "-z", source, head, "--"
+    ).split(b"\0") if p]
+
+
+def oid(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{40}", value) is not None
+
+
+def commit(repo, value):
+    return oid(value) and git(repo, "cat-file", "-t", value).strip() == b"commit"
+
+
+def load_gate():
     blob = subprocess.check_output(["git", "-C", "/Users/Shared/Dev/Runline", "show", SOURCE])
     module = {"__name__": "native_gate"}
     exec(compile(blob, SOURCE, "exec"), module)
+    return module
+
+
+def canonical_file(path, root):
+    # No evidence symlink may redirect a read outside its canonical run.
+    relative = path.relative_to(root)
+    return path.is_file() and all(not (root / p).is_symlink()
+                                  for p in (relative, *relative.parents))
+
+
+def receipt_for(repo, parent, head, platform, module):
+    if not parent.is_dir() or parent.is_symlink():
+        return None
+    for marker in sorted(parent.glob("native-pass-*/manifests/run.json"), reverse=True):
+        try:
+            if not canonical_file(marker, parent):
+                continue
+            raw = marker.read_bytes()
+            receipt = json.loads(raw)
+            source, device = receipt["candidate"], receipt["device"]
+            if (receipt["project"], receipt["platform"], receipt["status"]) != (
+                    "MyRAM", platform, "passed"):
+                continue
+            if (platform == "mac" and device is not None) or (
+                    platform != "mac" and (not isinstance(device, str) or
+                    not re.fullmatch(r"[0-9A-Fa-f-]{36}", device))):
+                continue
+            if not commit(repo, source):
+                continue
+            changed = paths_between(repo, source, head)
+            if not all(documentation(p) or p in REUSE_ONLY for p in changed):
+                continue
+            key = module["receipt_key"](source, platform, device)
+            if not marker.parent.parent.name.startswith(key + "-"):
+                continue
+            name = receipt["run"]
+            if not isinstance(name, str) or Path(name).name != name or name in ("", ".", ".."):
+                continue
+            run = parent / name
+            if not run.is_dir() or run.is_symlink() or run.resolve().parent != parent.resolve():
+                continue
+            if (run / "manifests/retention.log").exists():
+                continue  # MyRAM's installed-editor receipts have no Android retention redirect.
+            ledger = run / "manifests" / ("ownership.json" if device else "host-ownership.json")
+            images = sorted((run / "raw").rglob("*.png"))
+            if not all(canonical_file(p, parent) for p in [ledger, *images]):
+                continue
+            if receipt["hashes"] != module["proof"](run, source, device):
+                continue
+            return dict(source_candidate=source, device=device, receipt=str(marker),
+                        receipt_sha256=hashlib.sha256(raw).hexdigest(), run=name,
+                        unchanged_input_exceptions=changed, artifact_hashes=receipt["hashes"])
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.CalledProcessError):
+            # Invalid/stale evidence never counts; another independently valid receipt may.
+            continue
+    return None
+
+
+def inspect(repo, authority, target, head, loader=load_gate):
+    if not commit(repo, target) or not commit(repo, head):
+        raise ValueError("Use exact existing target and candidate commit SHAs")
+    base = git(repo, "merge-base", target, head).decode().strip()
+    if base == head:
+        raise ValueError("Candidate has no independent scope against target")
+    rows = selection(paths_between(repo, base, head))
+    if not rows:
+        raise ValueError("Empty candidate scope")
+    required = selected(rows)
+    parent = authority / "MyRAM" / "UI-Automation"
+    if authority.name != "Evidence" or not authority.is_dir() or parent.parent.is_symlink():
+        raise ValueError("Canonical Evidence authority required")
+    module = loader() if required else None
+    requirements = []
+    for platform in PLATFORMS:
+        if platform not in required:
+            requirements.append(dict(platform=platform, status="not_applicable",
+                                     reason="no classified installed-editor impact"))
+            continue
+        evidence = receipt_for(repo, parent, head, platform, module)
+        requirements.append(dict(platform=platform, status="satisfied" if evidence else "outstanding",
+                                 reason="candidate-bound installed-editor receipt",
+                                 evidence=evidence))
+    ready = not any(row["status"] == "outstanding" for row in rows + requirements)
+    return dict(schema="myram.installed-editor-acceptance", version=POLICY_VERSION,
+                repository="benjamindrong/MyRAM-iOS", target=target, base=base, candidate=head,
+                verifier_revision=REVISION, selection=rows, requirements=requirements,
+                status="passed" if ready else "outstanding")
+
+
+def run():
+    args = sys.argv[1:]
+    if "--plan-push" in args:
+        if args != ["--plan-push"]:
+            raise SystemExit("Push checks do not accept native selectors")
+        raise SystemExit(subprocess.run(["sh", "Scripts/pre-push"], cwd=REPO).returncode)
+    if args and args[0] == "--check-acceptance":
+        if len(args) != 4:
+            raise SystemExit("Expected --check-acceptance TARGET CANDIDATE EVIDENCE")
+        result = inspect(REPO, Path(args[3]), args[1], args[2])
+        print(json.dumps(result, sort_keys=True))
+        raise SystemExit(0 if result["status"] == "passed" else 1)
+    module = load_gate()
+    # The same policy drives the existing explicit native execution. Unknown
+    # paths remain outstanding at review, rather than launching arbitrary UI.
+    module["select"] = lambda project, paths: selected(selection(paths))
     module["main"]("MyRAM")
 
 

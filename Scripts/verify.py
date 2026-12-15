@@ -1008,7 +1008,7 @@ def physical_pin_sync_phase(evidence: Evidence, root: Path, scratch: Path,
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run MyRAM native tests against clean HEAD in isolated Verification")
-    parser.add_argument("suite", choices=("ui", "ios", "mac", "all", *PHYSICAL_SUITES), nargs="?", default="ui")
+    parser.add_argument("suite", choices=("ui", "ios", "mac", "all", "acceptance", *PHYSICAL_SUITES), nargs="?", default="ui")
     parser.add_argument("--only", action="append", default=[], metavar="TARGET/CLASS[/TEST]",
                         help="Repeatable exact Xcode test selector for a single suite")
     parser.add_argument("--simulator", metavar="EXISTING-UDID", help="Use this existing iPhone Simulator UUID")
@@ -1016,6 +1016,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--evidence-authority", metavar="ABSOLUTE-PATH",
                         help="The workspace's existing canonical Evidence directory, when this checkout "
                              "is not a direct child of that workspace (default: <checkout parent>/Evidence)")
+    parser.add_argument("--base", metavar="TARGET-SHA", help="Exact merge/release target for acceptance review")
     parser.add_argument("--plan-push", action="store_true", help="Check exact pushed commits without launching native UI")
     return parser.parse_args(argv)
 
@@ -1035,8 +1036,35 @@ def xcode_suites(suite: str) -> list[str]:
     return ["mac", "ios", "ui"] if suite == "all" else [suite]
 
 
+def check_acceptance(repo: Path, args: argparse.Namespace) -> int:
+    exact_repository(repo, REPOSITORY)
+    sha = current_candidate(repo)
+    nearby = pinned_nearby_sha((repo / ".github/workflows/pr-verification.yml").read_text(encoding="utf-8"))
+    authority = evidence_authority(repo, args.evidence_authority)
+    evidence = Evidence(authority / "MyRAM" / "AutomatedVerification", sha, nearby, "acceptance")
+    print(f"evidence_directory={evidence.path}", flush=True)
+    try:
+        evidence.run("installed-editor-acceptance", [
+            sys.executable, "-B", "tools/native-ui/verify_native.py",
+            "--check-acceptance", args.base, sha, str(authority),
+        ], cwd=repo)
+        require(current_candidate(repo) == sha, "Candidate changed during acceptance review")
+    except VerificationError as error:
+        evidence.seal("FAIL", str(error))
+        return 1
+    evidence.seal("PASS")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv if argv is not None else sys.argv[1:])
+    repo = Path(__file__).resolve().parent.parent
+    if args.suite == "acceptance":
+        require(args.base and re.fullmatch(r"[0-9a-f]{40}", args.base) and
+                not (args.plan_push or args.only or args.simulator or args.iphone_udid),
+                "Acceptance review requires an exact --base SHA and no execution selectors")
+        return check_acceptance(repo, args)
+    require(not args.base, "--base is only supported for acceptance review")
     require(not args.plan_push or (args.suite == "ui" and not args.only and not args.simulator),
             "Push checks do not accept native test or simulator selectors")
     if args.suite in PHYSICAL_SUITES:
@@ -1044,7 +1072,6 @@ def main(argv: list[str] | None = None) -> int:
     else:
         require(not args.iphone_udid, "--iphone-udid requires the physical suite")
         validate_only(args.suite, args.only)
-    repo = Path(__file__).resolve().parent.parent
     if args.plan_push:
         return subprocess.run(["sh", "Scripts/pre-push"], cwd=repo).returncode
     if args.suite not in PHYSICAL_SUITES:
