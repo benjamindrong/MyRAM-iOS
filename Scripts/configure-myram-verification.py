@@ -18,6 +18,7 @@ VERIFICATION_PROFILES = {
     "myr227test": "myr227-test-verification-identities.json",
     "myr371": "myr371-physical-verification-identities.json",
     "automated": "myram-automated-test-identities.json",
+    "ram22sandbox": "ram22-sandbox-verification-identities.json",
 }
 
 PRODUCTION = {
@@ -112,6 +113,14 @@ def run_git(root: Path, *args: str, check: bool = True) -> str:
     return result.stdout.strip()
 
 
+def debug_identities(identity):
+    return {identity["debug_service"]} | {
+        identity[platform][key].replace(".sandbox.verification", ".sandbox.debug.verification")
+        for platform in ("ios", "macos")
+        for key in ("app_bundle_identifier", "widget_bundle_identifier", "widget_app_group_identifier")
+    }
+
+
 def load_identity(root: Path, profile: str = "default") -> dict[str, Any]:
     if profile not in VERIFICATION_PROFILES:
         fail(f"Unknown Verification profile: {profile}")
@@ -157,7 +166,7 @@ def load_identity(root: Path, profile: str = "default") -> dict[str, Any]:
 
     test_ids = {ios.get("test_bundle_identifier"), ios.get("ui_test_bundle_identifier"),
                 macos.get("test_bundle_identifier")} - {None}
-    if profile in ("myr227test", "automated", "myr371") and len(test_ids) != 3:
+    if profile in ("myr227test", "automated", "myr371", "ram22sandbox") and len(test_ids) != 3:
         fail("Dedicated test profile requires distinct iOS test, UI test, and Mac test bundle IDs.")
 
     production_values = {
@@ -189,6 +198,18 @@ def load_identity(root: Path, profile: str = "default") -> dict[str, Any]:
         macos["url_scheme"],
         *test_ids,
     }
+    if profile == "ram22sandbox":
+        if identity.get("debug_service") != "ram22-debug" or service != "ram22-sandbox":
+            fail("RAM-22 requires separate registered Debug and Release services.")
+        for platform in (ios, macos):
+            app = platform["app_bundle_identifier"]
+            if (not app.endswith(".ram22.sandbox.verification")
+                    or platform["widget_bundle_identifier"] != app + ".widget"
+                    or platform["widget_app_group_identifier"] != "group." + app + ".widget"):
+                fail("Invalid RAM-22 app, widget or group identity.")
+        verification_values.update(debug_identities(identity))
+    elif "debug_service" in identity:
+        fail("Unregistered Debug verification service.")
     overlap = production_values & verification_values
     if overlap:
         fail(f"Verification identities collide with Production: {sorted(overlap)}")
@@ -220,6 +241,8 @@ def load_identity(root: Path, profile: str = "default") -> dict[str, Any]:
             } - {None}
         except (OSError, KeyError, TypeError, json.JSONDecodeError) as error:
             fail(f"Invalid {other_profile} Verification profile: {error}")
+        if other_profile == "ram22sandbox":
+            other_values.update(debug_identities(other))
         collisions = selected_values & other_values
         if collisions:
             fail(f"Verification profiles {profile} and {other_profile} collide: {sorted(collisions)}")
@@ -330,7 +353,19 @@ def configure_project(root: Path, identity: dict[str, Any]) -> None:
         ])
 
     for old, new in replacements:
+        if "debug_service" in identity and ".dev" in old:
+            new = new.replace(".sandbox.verification", ".sandbox.debug.verification")
         replace_required(project, old, new)
+
+    if "debug_service" in identity:
+        # Release hosted tests are compiled only into the dedicated isolated Mac app.
+        mac_bundle = f"PRODUCT_BUNDLE_IDENTIFIER = {macos['app_bundle_identifier']};"
+        replace_required(project, mac_bundle,
+                         mac_bundle + '\n\t\t\t\tSWIFT_ACTIVE_COMPILATION_CONDITIONS = "MYRAM_RAM22_SANDBOX_VERIFICATION $(inherited)";')
+        for setting, service in (("dwarf", identity["debug_service"]),
+                                 ('"dwarf-with-dsym"', identity["multipeer_service_type"])):
+            key = f"DEBUG_INFORMATION_FORMAT = {setting};"
+            replace_required(project, key, key + f"\n\t\t\t\tMYRAM_DISCOVERY = {service};")
 
     replace_required(
         project,
@@ -342,6 +377,10 @@ def configure_project(root: Path, identity: dict[str, Any]) -> None:
         "INFOPLIST_KEY_CFBundleDisplayName = MyRAMMac;",
         f'INFOPLIST_KEY_CFBundleDisplayName = "{identity["display_name"]}";',
     )
+
+
+def bonjour_registration(identity):
+    return "_$(MYRAM_DISCOVERY)._tcp" if "debug_service" in identity else identity["bonjour_service"]
 
 
 def configure_plists(root: Path, identity: dict[str, Any], fixture: dict[str, Any] | None = None, transport_only: bool = False, candidate: str | None = None) -> None:
@@ -364,7 +403,7 @@ def configure_plists(root: Path, identity: dict[str, Any], fixture: dict[str, An
     if candidate:
         ios_plist["MyRAMVerificationCandidateSHA"] = candidate
     ios_plist["CFBundleDisplayName"] = identity["display_name"]
-    ios_plist["NSBonjourServices"] = [identity["bonjour_service"]]
+    ios_plist["NSBonjourServices"] = [bonjour_registration(identity)]
     if re.fullmatch(r"com\.northsignalstudio\.myram\.automated\.verification\.s[0-9a-f]{8}", identity["ios"]["app_bundle_identifier"]):
         ios_plist["MyRAMVerificationOfflineRestore"] = True
     url_types[0]["CFBundleURLSchemes"] = [ios["url_scheme"]]
@@ -410,7 +449,7 @@ def configure_plists(root: Path, identity: dict[str, Any], fixture: dict[str, An
     if candidate:
         mac_plist["MyRAMVerificationCandidateSHA"] = candidate
     mac_plist["CFBundleDisplayName"] = identity["display_name"]
-    mac_plist["NSBonjourServices"] = [identity["bonjour_service"]]
+    mac_plist["NSBonjourServices"] = [bonjour_registration(identity)]
     mac_url_types[0]["CFBundleURLSchemes"] = [macos["url_scheme"]]
 
     with mac_path.open("wb") as handle:
@@ -442,6 +481,17 @@ def configure_storage_roots(root: Path, identity: dict[str, Any]) -> None:
 
 
 def configure_runtime_identities(root: Path, identity: dict[str, Any]) -> None:
+    if "debug_service" in identity:
+        # Rebind the existing physical test pair only in this isolated checkout.
+        original = load_identity(root, "myr227test")
+        for platform, relative in (("ios", "MyRAMUITests/MyRAMUITests.swift"),
+                                   ("macos", "MyRAM/Mac/MyRAMMacRootView.swift")):
+            replace_required(root / relative, original[platform]["app_bundle_identifier"],
+                             identity[platform]["app_bundle_identifier"])
+        replace_required(root / "MyRAM/Sync/MyRAMSyncRuntimeConfiguration.swift",
+                         f'guard verificationServiceType == "{original["multipeer_service_type"]}"',
+                         f'guard verificationServiceType == "{identity["multipeer_service_type"]}"')
+
     deep_link = root / "MyRAM" / "WidgetShared" / "MyRAMWidgetDeepLink.swift"
     replace_required(
         deep_link,
@@ -490,6 +540,13 @@ def audit(root: Path, identity: dict[str, Any], source_sha: str, fixture: dict[s
     ):
         if value not in project_text:
             fail(f"Generated project is missing Verification identity {value}.")
+
+    if profile == "ram22sandbox":
+        if project_text.count('SWIFT_ACTIVE_COMPILATION_CONDITIONS = "MYRAM_RAM22_SANDBOX_VERIFICATION $(inherited)";') != 1:
+            fail("Missing unique RAM-22 isolated Release host compilation condition.")
+        for value in debug_identities(identity):
+            if f" = {value};" not in project_text:
+                fail(f"Missing isolated Debug identity {value}.")
 
     if "test_bundle_identifier" in ios:
         for value in (ios["test_bundle_identifier"], ios["ui_test_bundle_identifier"],
@@ -542,7 +599,7 @@ def audit(root: Path, identity: dict[str, Any], source_sha: str, fixture: dict[s
         ios_plist = plistlib.load(handle)
     if ios_plist.get("CFBundleDisplayName") != identity["display_name"]:
         fail("iOS Verification display name audit failed.")
-    if ios_plist.get("NSBonjourServices") != [identity["bonjour_service"]]:
+    if ios_plist.get("NSBonjourServices") != [bonjour_registration(identity)]:
         fail("iOS Verification Bonjour namespace audit failed.")
     if ios_plist["CFBundleURLTypes"][0]["CFBundleURLSchemes"] != [ios["url_scheme"]]:
         fail("iOS Verification URL scheme audit failed.")
@@ -551,7 +608,7 @@ def audit(root: Path, identity: dict[str, Any], source_sha: str, fixture: dict[s
         mac_plist = plistlib.load(handle)
     if mac_plist.get("CFBundleDisplayName") != identity["display_name"]:
         fail("macOS Verification display name audit failed.")
-    if mac_plist.get("NSBonjourServices") != [identity["bonjour_service"]]:
+    if mac_plist.get("NSBonjourServices") != [bonjour_registration(identity)]:
         fail("macOS Verification Bonjour namespace audit failed.")
     if mac_plist["CFBundleURLTypes"][0]["CFBundleURLSchemes"] != [macos["url_scheme"]]:
         fail("macOS Verification URL scheme audit failed.")
@@ -559,7 +616,7 @@ def audit(root: Path, identity: dict[str, Any], source_sha: str, fixture: dict[s
     for platform, values in (("iphone", ios_plist), ("mac", mac_plist)):
         if values.get("MyRAMVerificationTransportOnly", False) is not transport_only:
             fail(f"{platform}: Verification transport mode audit failed.")
-        expected_candidate = source_sha if profile == "myr227test" else None
+        expected_candidate = source_sha if profile in ("myr227test", "ram22sandbox") else None
         if values.get("MyRAMVerificationCandidateSHA") != expected_candidate:
             fail(f"{platform}: Verification candidate identity audit failed.")
         expected_fixture_id = fixture[platform] if fixture else None
@@ -579,6 +636,10 @@ def audit(root: Path, identity: dict[str, Any], source_sha: str, fixture: dict[s
         registration = f'"{ios["app_bundle_identifier"]}": "{identity["multipeer_service_type"]}",'
         if (root / runtime).read_text().count(registration) != 1 or ios_plist.get("MyRAMVerificationOfflineRestore") is not True:
             fail("Scoped simulator registration or offline guard is missing.")
+    if profile == "ram22sandbox":
+        expected_changed_files |= {"MyRAM/Mac/MyRAMMacRootView.swift",
+                                   "MyRAM/Sync/MyRAMSyncRuntimeConfiguration.swift",
+                                   "MyRAMUITests/MyRAMUITests.swift"}
     if changed_files != expected_changed_files:
         fail(
             "Generated change surface drifted. "
@@ -682,7 +743,7 @@ def main() -> int:
         fixture = load_fixture_identity(args.fixture_manifest)
         configure_project(root, identity)
         configure_plists(root, identity, fixture, args.transport_only,
-                         source_sha if args.profile == "myr227test" else None)
+                         source_sha if args.profile in ("myr227test", "ram22sandbox") else None)
         configure_storage_roots(root, identity)
         configure_runtime_identities(root, identity)
         report = audit(root, identity, source_sha, fixture, args.transport_only, args.profile)

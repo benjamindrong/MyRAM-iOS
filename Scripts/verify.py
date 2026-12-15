@@ -539,7 +539,9 @@ def xcode_phase(evidence: Evidence, root: Path, scratch: Path, suite: str,
                    "-scheme", "MyRAMMac" if suite == "mac" else "MyRAM",
                    "-configuration", "Debug", "-destination", destination,
                    "-parallel-testing-enabled", "NO", "-derivedDataPath", str(scratch / "DerivedData"),
-                   "-resultBundlePath", str(result_path), "CODE_SIGNING_ALLOWED=NO",
+                   "-resultBundlePath", str(result_path),
+                   # The sandboxed macOS test host needs its signed entitlements at launch.
+                   "CODE_SIGNING_ALLOWED=YES" if suite == "mac" else "CODE_SIGNING_ALLOWED=NO",
                    "-only-testing:" + selector, "test"]
         evidence.run(name, command, cwd=root, env=env)
         summary = run_output("xcrun", "xcresulttool", "get", "test-results", "summary",

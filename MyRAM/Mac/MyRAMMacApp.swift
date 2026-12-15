@@ -7,13 +7,13 @@ struct MyRAMMacApp: App {
     @NSApplicationDelegateAdaptor(MyRAMMacApplicationDelegate.self) private var applicationDelegate
     var body: some Scene {
         WindowGroup {
-#if DEBUG
+#if DEBUG || MYRAM_RAM22_SANDBOX_VERIFICATION
             MyRAMMacAppRootFactory.makeRoot(
                 environment: ProcessInfo.processInfo.environment,
                 isXCTestRuntimeLoaded: NSClassFromString("XCTestCase") != nil
             )
 #else
-            MyRAMMacProductionRoot()
+            MyRAMMacAppRootFactory.makeProductionRoot()
 #endif
         }
         .commands {
@@ -69,22 +69,25 @@ enum MyRAMMacAboutInformation {
 @MainActor
 final class MyRAMMacApplicationDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
-#if DEBUG
+#if DEBUG || MYRAM_RAM22_SANDBOX_VERIFICATION
         guard !MacStartupNetworkingPolicy.isHostedTest(
             environment: ProcessInfo.processInfo.environment,
             isXCTestRuntimeLoaded: NSClassFromString("XCTestCase") != nil
         ) else { return }
 #endif
+        guard case .success = MacStorageAdmission.current else { return }
         MyRAMMacProcessSyncCompositionRoot.syncController.stopNetworking()
     }
 }
 
-#if DEBUG
+@MainActor
 enum MyRAMMacAppRootFactory {
+#if DEBUG || MYRAM_RAM22_SANDBOX_VERIFICATION
     static func makeRoot(
         environment: [String: String],
         isXCTestRuntimeLoaded: Bool,
         hostedRoot: () -> AnyView = { AnyView(MyRAMMacHostedTestRoot()) },
+        storageAdmission: () -> Result<URL, Error> = { MacStorageAdmission.current },
         productionRoot: () -> AnyView = { AnyView(MyRAMMacProductionRoot()) }
     ) -> AnyView {
         if MacStartupNetworkingPolicy.isHostedTest(
@@ -93,10 +96,54 @@ enum MyRAMMacAppRootFactory {
         ) {
             return hostedRoot()
         }
-        return productionRoot()
+        return makeProductionRoot(storageAdmission: storageAdmission, productionRoot: productionRoot)
+    }
+#endif
+
+    static func makeProductionRoot(
+        storageAdmission: () -> Result<URL, Error> = { MacStorageAdmission.current },
+        productionRoot: () -> AnyView = { AnyView(MyRAMMacProductionRoot()) }
+    ) -> AnyView {
+        switch storageAdmission() {
+        case .success:
+            return productionRoot()
+        case .failure(let error):
+            return AnyView(MyRAMMacStorageRecoveryView(error: error))
+        }
     }
 }
 
+@MainActor
+private struct MyRAMMacStorageRecoveryView: View {
+    let error: Error
+    @State private var status: String?
+
+    var body: some View {
+        VStack(spacing: 12) {
+            Text("MyRAM storage unavailable").font(.headline)
+            Text(status ?? error.localizedDescription)
+            Text("Your existing data has not been replaced.")
+            Button("Choose verified migration package…") {
+                let panel = NSOpenPanel()
+                panel.canChooseDirectories = true
+                panel.canChooseFiles = false
+                panel.allowsMultipleSelection = false
+                guard panel.runModal() == .OK, let url = panel.url else { return }
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    try MacStorageAdmission.recover(from: url)
+                    status = "Migration verified. Quit and reopen MyRAM to continue."
+                } catch {
+                    status = error.localizedDescription
+                }
+            }
+            Button("Quit MyRAM") { NSApplication.shared.terminate(nil) }
+        }.padding(24).frame(maxWidth: 440)
+    }
+}
+
+#if DEBUG || MYRAM_RAM22_SANDBOX_VERIFICATION
 private struct MyRAMMacHostedTestRoot: View {
     var body: some View {
         Color.clear

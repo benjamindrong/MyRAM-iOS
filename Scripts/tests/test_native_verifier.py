@@ -549,6 +549,12 @@ class NativeVerifierTests(unittest.TestCase):
             self.assertNotIn("-only-testing:MyRAMUITests", e.cmd)
             self.assertIn("CODE_SIGNING_ALLOWED=NO", e.cmd)
             self.assertIn("-parallel-testing-enabled", e.cmd)
+            with patch.object(v, "run_output", return_value=json.dumps({
+                "totalTestCount": 1, "failedTests": 0, "result": "Passed", "passedTests": 1})):
+                v.xcode_phase(e, Path(directory), Path(directory), "mac", None,
+                              ["MyRAMMacTests/MacStartupCoordinatorTests"], {})
+            self.assertIn("CODE_SIGNING_ALLOWED=YES", e.cmd)
+            self.assertNotIn("CODE_SIGNING_ALLOWED=NO", e.cmd)
 
 
     def test_multiple_selectors_require_independent_native_results(self):
