@@ -100,6 +100,9 @@ not sufficient evidence for a different behavior such as storage migration or
 packaging. No native receipt is required for classified tooling/documentation
 changes. Evidence reuse is restricted to identical inputs or the documented
 publication/documentation-only exceptions, and preserves the original SHA.
+The explicit native runner uses that same receipt validator and may not apply
+its former independent parent-reuse exceptions. Simulator selection applies
+when new platform evidence is needed, not to already-admissible receipts.
 Missing, invalid, or stale required evidence blocks the review, never a feature
 push. Run the existing explicit native scenario only for applicable outstanding
 editor acceptance. This check complements, not replaces, ticket-specific native

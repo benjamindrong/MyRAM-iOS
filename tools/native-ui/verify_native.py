@@ -177,6 +177,36 @@ def inspect(repo, authority, target, head, loader=load_gate):
                 status="passed" if ready else "outstanding")
 
 
+def bind_native_policy(module, repo):
+    """Use the pinned runner for execution/publication, not a second reuse policy."""
+    native_verify = module["verify"]
+
+    def has_receipt(project, head, platform, parent, device):
+        if project != "MyRAM":
+            raise ValueError("Unexpected native verification project")
+        # The installed-editor requirement is platform-scoped; a selected
+        # simulator is an execution input only when new evidence is needed.
+        evidence = receipt_for(repo, parent, head, platform, module)
+        if evidence is None:
+            return False
+        print("NATIVE_UI_VERIFIED", project, head, platform,
+              evidence["source_candidate"], evidence["receipt"], flush=True)
+        return True
+
+    def verify(project, head, platform, parent, device, env):
+        native_verify(project, head, platform, parent, device, env)
+        # A newly published receipt must satisfy the same review contract.
+        if not has_receipt(project, head, platform, parent, device):
+            raise ValueError("Native execution did not publish an admissible receipt")
+
+    module["select"] = lambda project, paths: selected(selection(paths))
+    module["has_receipt"] = has_receipt
+    # receipt_for already compares the complete input trees. Do not follow
+    # the legacy runner's independently defined parent-reuse exceptions.
+    module["equivalent_parent"] = lambda project, head: None
+    module["verify"] = verify
+
+
 def run():
     args = sys.argv[1:]
     if "--plan-push" in args:
@@ -192,7 +222,7 @@ def run():
     module = load_gate()
     # The same policy drives the existing explicit native execution. Unknown
     # paths remain outstanding at review, rather than launching arbitrary UI.
-    module["select"] = lambda project, paths: selected(selection(paths))
+    bind_native_policy(module, REPO)
     module["main"]("MyRAM")
 
 

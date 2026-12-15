@@ -6,6 +6,7 @@ import pathlib
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import Mock
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[2] / "tools/native-ui/verify_native.py"
 SPEC = importlib.util.spec_from_file_location("native_acceptance", SCRIPT)
@@ -125,6 +126,58 @@ class NativeAcceptanceTests(unittest.TestCase):
         outside.write_bytes(b"one.png")
         image.symlink_to(outside)
         self.assertEqual(self.inspect(source, loader)["status"], "outstanding")
+
+    def native_module(self, loader):
+        module = loader()
+        module["has_receipt"] = Mock(side_effect=AssertionError("Legacy reuse policy"))
+        module["equivalent_parent"] = Mock(side_effect=AssertionError("Legacy parent policy"))
+        executed = Mock()
+
+        def native_verify(project, head, platform, parent, device, env):
+            # The pinned producer first consults has_receipt, then traverses
+            # equivalent_parent, then executes if no reusable receipt exists.
+            if module["has_receipt"](project, head, platform, parent, device):
+                return
+            self.assertIsNone(module["equivalent_parent"](project, head))
+            executed(project, head, platform, parent, device, env)
+
+        module["verify"] = native_verify
+        gate.bind_native_policy(module, self.repo)
+        return module, executed
+
+    def test_execution_and_review_reuse_the_same_documentation_receipt(self):
+        source = self.change("MyRAM/Mac/MacNoteEditorView.swift", "editor")
+        _, _, loader = self.receipt(source)
+        head = self.change("docs/editor.md", "documentation")
+        module, executed = self.native_module(loader)
+        module["verify"]("MyRAM", head, "mac", self.parent, None, {})
+        executed.assert_not_called()
+        report = self.inspect(head, loader)
+        self.assertEqual(report["status"], "passed")
+        self.assertEqual(report["requirements"][0]["evidence"]["source_candidate"], source)
+
+    def test_legacy_dispatcher_exception_cannot_bypass_shared_policy(self):
+        source = self.change("MyRAM/Mac/MacNoteEditorView.swift", "editor")
+        _, _, loader = self.receipt(source)
+        head = self.change("Scripts/verify.py", "changed dispatcher contract")
+        module, executed = self.native_module(loader)
+        self.assertEqual(self.inspect(head, loader)["status"], "outstanding")
+        with self.assertRaisesRegex(ValueError, "did not publish an admissible receipt"):
+            module["verify"]("MyRAM", head, "mac", self.parent, None, {})
+        executed.assert_called_once_with("MyRAM", head, "mac", self.parent, None, {})
+
+    def test_new_execution_must_publish_evidence_accepted_by_review(self):
+        head = self.change("MyRAM/Mac/MacNoteEditorView.swift", "editor")
+        module, executed = self.native_module(lambda: {})
+        # No receipt exists yet, so no native proof callback is needed until
+        # the producer publishes one. Use the fixture producer as that seam.
+        def publish(*args):
+            _, _, loader = self.receipt(head)
+            module.update(loader())
+        executed.side_effect = publish
+        module["verify"]("MyRAM", head, "mac", self.parent, None, {})
+        executed.assert_called_once()
+        self.assertEqual(self.inspect(head, lambda: module)["status"], "passed")
 
     def test_diverged_target_cannot_certify_merge(self):
         head = self.change("Scripts/pre-push", "hook")
