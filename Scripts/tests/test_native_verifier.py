@@ -249,12 +249,81 @@ class NativeVerifierTests(unittest.TestCase):
         with patch.object(v, "exact_repository") as preflight, patch.object(v.subprocess, "run") as gate:
             gate.return_value.returncode = 7
             self.assertEqual(v.main(["ui"]), 7)
+            gate.reset_mock()
             gate.return_value.returncode = 0
             self.assertEqual(v.main(["ui", "--plan-push"]), 0)
-            self.assertIn("--plan-push", gate.call_args.args[0])
+            gate.assert_called_once()
+            self.assertEqual(gate.call_args.args[0], ["sh", "Scripts/pre-push"])
             preflight.assert_not_called()
             with self.assertRaises(v.VerificationError):
                 v.main(["ui", "--plan-push", "--only", "MyRAMUITests/Example"])
+            with self.assertRaises(v.VerificationError):
+                v.main(["ui", "--plan-push", "--simulator", "device"])
+
+    def test_acceptance_review_dispatches_without_native_execution(self):
+        target = "a" * 40
+        with patch.object(v, "check_acceptance", return_value=7) as check, \
+                patch.object(v.subprocess, "run") as native:
+            self.assertEqual(v.main(["acceptance", "--base", target]), 7)
+            check.assert_called_once()
+            self.assertEqual(check.call_args.args[1].base, target)
+            native.assert_not_called()
+            for argv in (["acceptance"], ["acceptance", "--base", "main"],
+                         ["acceptance", "--base", target, "--plan-push"],
+                         ["acceptance", "--base", target, "--simulator", "device"],
+                         ["ui", "--base", target]):
+                with self.subTest(argv=argv), self.assertRaises(v.VerificationError):
+                    v.main(argv)
+
+    def test_acceptance_review_seals_success_and_outstanding_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repo = root / "repo"
+            repo.mkdir()
+            authority = root / "Evidence"
+            authority.mkdir()
+            def git(*args):
+                return subprocess.check_output(["git", *args], cwd=repo, text=True).strip()
+            def put(path, text):
+                file = repo / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(text, encoding="utf-8")
+            git("init", "-q")
+            git("config", "user.name", "Test")
+            git("config", "user.email", "test@example.invalid")
+            git("remote", "add", "origin", "https://github.com/" + v.REPOSITORY + ".git")
+            pin = "b" * 40
+            put(".github/workflows/pr-verification.yml",
+                "repository: benjamindrong/NearbySyncCore\nref: " + pin + "\n")
+            gate = SCRIPT.parents[1] / "tools/native-ui/verify_native.py"
+            put("tools/native-ui/verify_native.py", gate.read_text(encoding="utf-8"))
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            args = v.parse_args(["acceptance", "--base", base,
+                                 "--evidence-authority", str(authority)])
+            for path, expected_status, expected_code in (
+                    ("Scripts/pre-push", "passed", 0),
+                    ("MyRAM/PersistenceManager.swift", "failed", 1)):
+                put(path, "fixture")
+                git("add", ".")
+                git("commit", "-qm", "candidate")
+                candidate = git("rev-parse", "HEAD")
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(v.check_acceptance(repo, args), expected_code)
+                runs = list((authority / "MyRAM/AutomatedVerification").glob(
+                    "*" + candidate[:12] + "/manifests/run.json"))
+                self.assertEqual(len(runs), 1)
+                manifest = json.loads(runs[0].read_text())
+                self.assertEqual(manifest["source_revision"], candidate)
+                self.assertEqual(manifest["status"], expected_status)
+                raw = runs[0].parents[1] / "raw"
+                report = json.loads((raw / "installed-editor-acceptance.log").read_text())
+                self.assertEqual(report["candidate"], candidate)
+                self.assertEqual(report["target"], base)
+                self.assertEqual(report["status"], "passed" if expected_code == 0 else "outstanding")
+                execution = json.loads((raw / "execution.json").read_text())
+                self.assertEqual(execution["nearby"], pin)
 
     def test_suite_selector_is_exact_and_cannot_expand_other_targets(self):
         v.validate_only("ui", ["MyRAMUITests/MyRAMUITests/testFoo", "MyRAMUITests/OtherTests"])
