@@ -148,7 +148,6 @@ case "$focus" in
   all|controls|inline) printf '%s\n' "$focus" > "$run/manifests/test-scope.txt" ;;
   *) exit 2 ;;
 esac
-scenario_status=0
 captured_ready=false
 for scenario in testInstalledInlineHeadingAndList testInstalledInlineTable \
   testInstalledAccessibleFormatting testInstalledKeyboardDismissal testInstalledOfflineWrite testInstalledOfflineRead testInstalledOfflineRecovered \
@@ -170,15 +169,16 @@ for scenario in testInstalledInlineHeadingAndList testInstalledInlineTable \
       if journal_fixture captured >> "$run/raw/journal.log"; then
         captured_ready=true
       else
-        scenario_status=1
-        continue
+        printf 'ERROR: %s fixture failed; log=%s\n' "$scenario" "$run/raw/journal.log" >&2
+        exit 1
       fi ;;
-    testInstalledCapturedRead) [[ "$captured_ready" == true ]] || continue ;;
+    testInstalledCapturedRead) [[ "$captured_ready" == true ]] || exit 1 ;;
     testInstalledOfflineWrite) journal_fixture stage >> "$run/raw/journal.log" ;;
     testInstalledOfflineRead) journal_fixture check >> "$run/raw/journal.log" ;;
     testInstalledOfflineRecovered) journal_fixture recover >> "$run/raw/journal.log" ;;
   esac
-  python3 - "$device" "$bundle" "$scenario" "$config" "$run/raw" > "$run/raw/$scenario.log" 2>&1 <<'PYCASE' || scenario_status=1
+  printf 'RUN: %s\n' "$scenario"
+  python3 - "$device" "$bundle" "$scenario" "$config" "$run/raw" > "$run/raw/$scenario.log" 2>&1 <<'PYCASE' || { printf 'ERROR: %s execution failed; log=%s\n' "$scenario" "$run/raw/$scenario.log" >&2; exit 1; }
 import subprocess, sys, time
 from pathlib import Path
 device, bundle, scenario, config, output = sys.argv[1:]
@@ -232,10 +232,12 @@ PYCASE
   if ! xcrun xcresulttool get test-results tests --path "$run/raw/$scenario.xcresult" > "$run/raw/$scenario.json" ||
      ! jq -e --arg name "$scenario()" '[.. | objects | select(.nodeType? == "Test Case")] |
        length == 1 and .[0].name == $name and .[0].result == "Passed"' "$run/raw/$scenario.json" >/dev/null; then
-    scenario_status=1
+    printf 'ERROR: %s did not produce a passing result; log=%s\n' "$scenario" "$run/raw/$scenario.log" >&2
+    exit 1
   fi
+  printf 'PASS: %s\n' "$scenario"
 done
-if [[ "$focus" == inline ]]; then exit "$scenario_status"; fi
+if [[ "$focus" == inline ]]; then exit 0; fi
 if [[ "$focus" == all ]]; then
 python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=150).returncode)' \
   xcodebuild test-without-building -xctestrun "$unit_config" -destination "platform=iOS Simulator,id=$device" \
@@ -281,4 +283,4 @@ if len(set(results.values())) != len(results):
     raise ValueError("Relaunch did not produce distinct app processes")
 (raw / "relaunch.json").write_text(json.dumps(results, indent=2) + "\n")
 PYPROCESSES
-exit "$scenario_status"
+exit 0
