@@ -501,6 +501,10 @@ struct NotesListView: View {
                 .buttonStyle(.bordered)
             }
             .padding(.horizontal)
+
+            Link("Privacy Policy", destination: MyRAMPublicLinks.privacyPolicy)
+                .accessibilityIdentifier("privacy-policy")
+                .padding(.horizontal)
         }
         .padding(.vertical)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1174,6 +1178,13 @@ struct NotesListView: View {
                             }
                         }
                     }
+
+                    Divider()
+
+                    Link(destination: MyRAMPublicLinks.privacyPolicy) {
+                        Label("Privacy Policy", systemImage: "hand.raised")
+                    }
+                    .accessibilityIdentifier("privacy-policy")
 
 #if DEBUG
                     Divider()

@@ -24,6 +24,9 @@ struct MyRAMMacApp: App {
             // instead of the system's unavailable Help alert.
             CommandGroup(replacing: .help) {
                 Button("About MyRAM", action: MyRAMMacAboutInformation.show)
+                Button("Privacy Policy") {
+                    NSWorkspace.shared.open(MyRAMPublicLinks.privacyPolicy)
+                }
             }
             TextEditingCommands()
             MacFormattingMenuCommands()

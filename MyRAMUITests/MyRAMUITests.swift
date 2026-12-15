@@ -17,6 +17,19 @@ final class MyRAMUITests: XCTestCase {
         continueAfterFailure = false
     }
 
+    func testPrivacyPolicyIsAccessibleFromNotesListMenu() throws {
+        let app = makeApp()
+        app.launch()
+        let more = app.buttons["notes-list-more"]
+        XCTAssertTrue(more.waitForExistence(timeout: Timeout.standard))
+        more.tap()
+        let policy = app.descendants(matching: .any)
+            .matching(identifier: "privacy-policy").firstMatch
+        XCTAssertTrue(policy.waitForExistence(timeout: Timeout.standard))
+        XCTAssertTrue(policy.isHittable)
+        XCTAssertEqual(policy.label, "Privacy Policy")
+    }
+
     func testPinnedTextSectionKeepsDistinctControlAndRowIdentifiers() throws {
         let app = makeApp()
         app.launch()
