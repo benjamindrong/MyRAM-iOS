@@ -1,0 +1,47 @@
+{
+  "schema": "myram.installed-editor-reviewed-impact.v1",
+  "reviews": [
+    {
+      "target": "175f8fc505b63f948bce64436d7caea7e8d1752a",
+      "source": "MyRAM-iOS PR #185, scoped App Store privacy-link review",
+      "changes": [
+        {
+          "path": "MyRAM.xcodeproj/project.pbxproj",
+          "before": "100644 blob 6e6202ff04f17d5f12a35a93dfaafc02846faa38",
+          "after": "100644 blob bedf2b9d7afea10bc234d25f2f4c16de7b4fac6d",
+          "reason": "Only add the shared public URL source to both existing native targets; no signing, dependencies, schemes or editor configuration changed."
+        },
+        {
+          "path": "MyRAM/Mac/MyRAMMacApp.swift",
+          "before": "100644 blob 860ca9d97c277e37d4b8190525c87206538e81a9",
+          "after": "100644 blob d26720a7330327225ae954c1bfe2dbc35cc23d73",
+          "reason": "Only add the Help menu command opening the shared HTTPS URL; editor, startup and storage composition unchanged."
+        },
+        {
+          "path": "MyRAM/Platform/MyRAMPublicLinks.swift",
+          "before": null,
+          "after": "100644 blob 52d6ad912c2a3f51bfe0718ac182991bfe21b67f",
+          "reason": "Foundation-only constant for the public privacy URL; no editor or persistence input."
+        },
+        {
+          "path": "MyRAM/Views/NotesListView.swift",
+          "before": "100644 blob 84d3e314a45420c45aab3bf5189417365ba02d4c",
+          "after": "100644 blob bed266bc26a728c34e4d5a1d33bbb5c8cd9dce4f",
+          "reason": "Only add native privacy links in the notes-list menu and read-only startup recovery; note editor and sync behavior unchanged."
+        },
+        {
+          "path": "MyRAMMacTests/MacStartupCoordinatorTests.swift",
+          "before": "100644 blob 5559a6cbecd393f01a06cc4dac78e7e2d29f34b9",
+          "after": "100644 blob 5af28c32287d690e75abe2dbb11b6c6c0c02e104",
+          "reason": "Add a focused shared URL destination regression; existing native test scenarios unchanged."
+        },
+        {
+          "path": "MyRAMUITests/MyRAMUITests.swift",
+          "before": "100644 blob 29d957767f871e2abb7b631b2f766dff79e7121b",
+          "after": "100644 blob 404fada20ee6f6e31f3027d651050604d0556e98",
+          "reason": "Add a framework-native accessibility regression for the privacy menu; installed-editor scenarios unchanged."
+        }
+      ]
+    }
+  ]
+}

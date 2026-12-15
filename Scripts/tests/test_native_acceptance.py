@@ -187,6 +187,49 @@ class NativeAcceptanceTests(unittest.TestCase):
             gate.inspect(self.repo, self.authority, target, head,
                          lambda: self.fail("No native gate load on stale candidate"))
 
+    def record_review(self, candidate, changed_paths):
+        record = {"schema": "myram.installed-editor-reviewed-impact.v1", "reviews": [
+            {"target": self.base, "source": "review fixture", "changes": [
+                {"path": path, "before": gate.tree_entry(self.repo, self.base, path),
+                 "after": gate.tree_entry(self.repo, candidate, path),
+                 "reason": "Reviewed non-editor behavior; covered by focused native tests"}
+                for path in changed_paths]}]}
+        return self.change(gate.REVIEW_PATH, json.dumps(record))
+
+    def test_reviewed_non_editor_scope_is_exact_and_persisted(self):
+        path = "MyRAM/Platform/PublicLink.swift"
+        candidate = self.change(path, "link")
+        head = self.record_review(candidate, [path])
+        report = self.inspect(head)
+        self.assertEqual(report["status"], "passed")
+        row = next(row for row in report["selection"] if row["path"] == path)
+        self.assertEqual(row["status"], "not_applicable")
+        self.assertEqual(row["review"]["target"], self.base)
+        self.assertEqual(row["review"]["after"], gate.tree_entry(self.repo, head, path))
+        self.assertEqual(self.inspect(self.change(path, "changed link"))["status"], "outstanding")
+
+    def test_review_does_not_cover_additional_source_inputs(self):
+        path = "MyRAM/Platform/PublicLink.swift"
+        candidate = self.change(path, "link")
+        self.record_review(candidate, [path])
+        head = self.change("MyRAM/PersistenceManager.swift", "unreviewed")
+        report = self.inspect(head)
+        self.assertEqual(report["status"], "outstanding")
+        self.assertTrue(all(row["status"] == "outstanding" for row in report["selection"]
+                            if row["path"] in (path, "MyRAM/PersistenceManager.swift")))
+
+    def test_review_cannot_waive_classified_editor_acceptance(self):
+        editor = "MyRAM/Mac/MacNoteEditorView.swift"
+        self.change(editor, "editor")
+        other = "MyRAM/Platform/PublicLink.swift"
+        candidate = self.change(other, "link")
+        head = self.record_review(candidate, [editor, other])
+        report = self.inspect(head, lambda: {})
+        self.assertEqual(report["status"], "outstanding")
+        self.assertEqual(report["requirements"][0]["status"], "outstanding")
+        self.assertEqual(next(row for row in report["selection"] if row["path"] == editor)["status"],
+                         "required")
+
     def test_empty_scope_cannot_certify_release(self):
         with self.assertRaisesRegex(ValueError, "no independent scope"):
             self.inspect(self.base)
