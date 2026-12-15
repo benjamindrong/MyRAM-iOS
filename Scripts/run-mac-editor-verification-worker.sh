@@ -51,10 +51,14 @@ git diff --binary > "$run/raw/identity-overlay.patch"
 derived="$work/derived"
 build=(xcodebuild -project MyRAM.xcodeproj -scheme MyRAMMac -destination 'platform=macOS'
        -derivedDataPath "$derived" -disableAutomaticPackageResolution -skipPackageUpdates
-       -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=NO)
+       -parallel-testing-enabled NO CODE_SIGNING_ALLOWED=YES CODE_SIGNING_REQUIRED=YES)
 "${build[@]}" -resultBundlePath "$run/raw/build.xcresult" build-for-testing > "$run/raw/build.log" 2>&1
 app="$derived/Build/Products/Debug/MyRAMMac.app"
 [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" == "$bundle" ]]
+# Verify the signed host, not just the build settings, before launching XCTest.
+codesign --verify --deep --strict --verbose=2 "$app" 2> "$run/raw/host-signature.log"
+codesign -d --entitlements - "$app" > "$run/raw/host-entitlements.plist"
+[[ "$(/usr/libexec/PlistBuddy -c "Print :com.apple.security.app-sandbox" "$run/raw/host-entitlements.plist")" == true ]]
 (cd "$app/Contents" && shasum -a 256 Info.plist MacOS/MyRAMMac) > "$run/manifests/build-identity.sha256"
 python3 -c 'import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:],timeout=100).returncode)' \
   "${build[@]}" -resultBundlePath "$run/raw/test.xcresult" \
