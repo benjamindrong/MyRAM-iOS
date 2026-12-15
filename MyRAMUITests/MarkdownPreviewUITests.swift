@@ -402,6 +402,7 @@ final class MarkdownPreviewUITests: XCTestCase {
         let visibleNewNote = app.buttons["topbar-new-note"]
         if visibleNewNote.waitForExistence(timeout: Timeout.short), visibleNewNote.isHittable {
             XCTAssertTrue(visibleNewNote.isEnabled)
+            XCTAssertTrue(app.frame.contains(visibleNewNote.frame), "New Note must fit inside the editor viewport")
             visibleNewNote.tap()
             return
         }
@@ -412,6 +413,7 @@ final class MarkdownPreviewUITests: XCTestCase {
             "The editor MUST expose New Note directly or through its overflow"
         )
         XCTAssertTrue(overflow.isHittable, "Editor overflow MUST be reachable when New Note is not hittable")
+        XCTAssertTrue(app.frame.contains(overflow.frame), "Editor overflow must fit inside the editor viewport")
         overflow.tap()
         let menuNewNote = app.buttons["New Note"]
         XCTAssertTrue(menuNewNote.waitForExistence(timeout: Timeout.standard))

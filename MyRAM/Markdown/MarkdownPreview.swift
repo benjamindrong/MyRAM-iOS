@@ -439,9 +439,25 @@ struct MarkdownPreviewView: View {
     let source: String
 
     var body: some View {
+#if os(iOS)
+        // A hosted UIKit panel's intrinsic content width must never determine
+        // the enclosing editor width. The scroll view owns the document's
+        // vertical extent; the editor owns the finite preview viewport.
+        GeometryReader { viewport in
+            previewContent
+                .frame(width: viewport.size.width, height: viewport.size.height, alignment: .topLeading)
+        }
+#else
+        previewContent
+#endif
+    }
+
+    private var previewContent: some View {
         VStack(spacing: 0) {
 #if os(iOS)
-            NativeEditorPanel(identifier: "markdown-preview-reminder") { MarkdownPreviewReminder() }
+            NativeEditorPanel(identifier: "markdown-preview-reminder", fitsProposedWidth: true) {
+                MarkdownPreviewReminder()
+            }
 #else
             MarkdownPreviewReminder()
                 .accessibilityIdentifier("markdown-preview-reminder")
@@ -462,7 +478,7 @@ struct MarkdownPreviewView: View {
     @ViewBuilder
     private var documentSurface: some View {
 #if os(iOS)
-        NativeEditorPanel(identifier: "markdown-preview-body") { previewBody }
+        NativeEditorPanel(identifier: "markdown-preview-body", fitsProposedWidth: true) { previewBody }
 #else
         previewBody
 #endif
@@ -480,7 +496,7 @@ struct MarkdownPreviewView: View {
             }
         case .plainTextFallback(let text):
 #if os(iOS)
-            NativeEditorPanel(identifier: "markdown-preview-fallback") {
+            NativeEditorPanel(identifier: "markdown-preview-fallback", fitsProposedWidth: true) {
                 Text(text).font(.body).textSelection(.enabled)
             }
 #else
@@ -704,6 +720,13 @@ private struct NativePreviewText: UIViewRepresentable {
         text.adjustsFontForContentSizeCategory = true
         text.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         return text
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+        guard let width = proposal.width, width.isFinite else { return nil }
+        guard width > 0 else { return .zero }
+        let size = uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
+        return CGSize(width: width, height: ceil(size.height))
     }
 
     func updateUIView(_ text: UITextView, context: Context) {

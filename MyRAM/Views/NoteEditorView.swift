@@ -5095,6 +5095,7 @@ struct NativeEditorButton<Label: View>: UIViewRepresentable {
 
 struct NativeEditorPanel<Content: View>: UIViewRepresentable {
     let identifier: String
+    var fitsProposedWidth = false
     @ViewBuilder let content: () -> Content
 
     func makeUIView(context: Context) -> UIView {
@@ -5105,5 +5106,18 @@ struct NativeEditorPanel<Content: View>: UIViewRepresentable {
 
     func updateUIView(_ panel: UIView, context: Context) {
         (panel as? UIContentView)?.configuration = UIHostingConfiguration { content() }.margins(.all, 0)
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIView, context: Context) -> CGSize? {
+        guard fitsProposedWidth, let width = proposal.width, width.isFinite else { return nil }
+        guard width > 0 else { return .zero }
+        // Measure hosted SwiftUI content at the allocated width, not its
+        // unconstrained intrinsic width. Preserve the full wrapped height.
+        let size = uiView.systemLayoutSizeFitting(
+            CGSize(width: width, height: UIView.layoutFittingCompressedSize.height),
+            withHorizontalFittingPriority: .required,
+            verticalFittingPriority: .fittingSizeLevel
+        )
+        return CGSize(width: width, height: ceil(size.height))
     }
 }
