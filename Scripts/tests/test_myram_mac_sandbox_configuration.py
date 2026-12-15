@@ -23,7 +23,9 @@ class SandboxConfigurationTests(unittest.TestCase):
         self.assertEqual(plistlib.loads(manifest.read_bytes()), {"Move": [[
             "${ApplicationSupport}/${BundleId}/MyRAMMigration", "${ApplicationSupport}/MyRAMMigration"
         ]]})
-        objects = project_objects((ROOT / "MyRAM.xcodeproj/project.pbxproj").read_text())
+        project_text = (ROOT / "MyRAM.xcodeproj/project.pbxproj").read_text()
+        self.assertNotIn("MYRAM_RAM22_SANDBOX_VERIFICATION", project_text)
+        objects = project_objects(project_text)
         membership = []
         targets = [obj for obj in objects.values() if field(obj, "isa") == "PBXNativeTarget"]
         for target in targets:

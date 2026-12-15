@@ -196,6 +196,12 @@ class VerificationFixtureIdentityTests(unittest.TestCase):
                     for original in (*module.PRODUCTION["ios_test_bundle_ids"],
                                      *module.PRODUCTION["mac_test_bundle_ids"]):
                         self.assertNotIn(f"PRODUCT_BUNDLE_IDENTIFIER = {original};", project_text)
+                project_text = (worktree / "MyRAM.xcodeproj" / "project.pbxproj").read_text()
+                flag = 'SWIFT_ACTIVE_COMPILATION_CONDITIONS = "MYRAM_RAM22_SANDBOX_VERIFICATION $(inherited)";'
+                self.assertEqual(project_text.count(flag), int(profile == "ram22sandbox"))
+                if profile == "ram22sandbox":
+                    bundle = expected["macos"]["app_bundle_identifier"]
+                    self.assertIn(f"PRODUCT_BUNDLE_IDENTIFIER = {bundle};\n\t\t\t\t{flag}", project_text)
                 self.assertEqual(manifest["multipeer"]["verification_service_type"],
                                  module.load_identity(ROOT, profile)["multipeer_service_type"])
                 self.assertEqual(manifest["transport_mode"], "transportOnly" if transport_only else "application")

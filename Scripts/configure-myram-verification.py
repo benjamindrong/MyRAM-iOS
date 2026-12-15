@@ -358,6 +358,10 @@ def configure_project(root: Path, identity: dict[str, Any]) -> None:
         replace_required(project, old, new)
 
     if "debug_service" in identity:
+        # Release hosted tests are compiled only into the dedicated isolated Mac app.
+        mac_bundle = f"PRODUCT_BUNDLE_IDENTIFIER = {macos['app_bundle_identifier']};"
+        replace_required(project, mac_bundle,
+                         mac_bundle + '\n\t\t\t\tSWIFT_ACTIVE_COMPILATION_CONDITIONS = "MYRAM_RAM22_SANDBOX_VERIFICATION $(inherited)";')
         for setting, service in (("dwarf", identity["debug_service"]),
                                  ('"dwarf-with-dsym"', identity["multipeer_service_type"])):
             key = f"DEBUG_INFORMATION_FORMAT = {setting};"
@@ -400,6 +404,8 @@ def configure_plists(root: Path, identity: dict[str, Any], fixture: dict[str, An
         ios_plist["MyRAMVerificationCandidateSHA"] = candidate
     ios_plist["CFBundleDisplayName"] = identity["display_name"]
     ios_plist["NSBonjourServices"] = [bonjour_registration(identity)]
+    if re.fullmatch(r"com\.northsignalstudio\.myram\.automated\.verification\.s[0-9a-f]{8}", identity["ios"]["app_bundle_identifier"]):
+        ios_plist["MyRAMVerificationOfflineRestore"] = True
     url_types[0]["CFBundleURLSchemes"] = [ios["url_scheme"]]
 
     exported = ios_plist.get("UTExportedTypeDeclarations")
@@ -536,6 +542,8 @@ def audit(root: Path, identity: dict[str, Any], source_sha: str, fixture: dict[s
             fail(f"Generated project is missing Verification identity {value}.")
 
     if profile == "ram22sandbox":
+        if project_text.count('SWIFT_ACTIVE_COMPILATION_CONDITIONS = "MYRAM_RAM22_SANDBOX_VERIFICATION $(inherited)";') != 1:
+            fail("Missing unique RAM-22 isolated Release host compilation condition.")
         for value in debug_identities(identity):
             if f" = {value};" not in project_text:
                 fail(f"Missing isolated Debug identity {value}.")
@@ -622,6 +630,12 @@ def audit(root: Path, identity: dict[str, Any], source_sha: str, fixture: dict[s
     }
     expected_changed_files = (FIXED_CHANGED_FILES | EXPECTED_STORAGE_ROOT_FILES
                               | EXPECTED_TEST_STORAGE_ROOT_FILES)
+    if profile == "automated" and re.fullmatch(r"com\.northsignalstudio\.myram\.automated\.verification\.s[0-9a-f]{8}", ios["app_bundle_identifier"]):
+        runtime = "MyRAM/Sync/MyRAMSyncRuntimeConfiguration.swift"
+        expected_changed_files = expected_changed_files | {runtime}
+        registration = f'"{ios["app_bundle_identifier"]}": "{identity["multipeer_service_type"]}",'
+        if (root / runtime).read_text().count(registration) != 1 or ios_plist.get("MyRAMVerificationOfflineRestore") is not True:
+            fail("Scoped simulator registration or offline guard is missing.")
     if profile == "ram22sandbox":
         expected_changed_files |= {"MyRAM/Mac/MyRAMMacRootView.swift",
                                    "MyRAM/Sync/MyRAMSyncRuntimeConfiguration.swift",
@@ -696,7 +710,12 @@ def main() -> int:
     parser.add_argument("--fixture-manifest", type=Path, help="Approved fixture manifest; binds peer identities only inside Verification apps.")
     parser.add_argument("--transport-only", action="store_true", help="Disable application sync inside the existing isolated Verification MPC owners.")
     parser.add_argument("--profile", choices=sorted(VERIFICATION_PROFILES), default="default", help="Registered Verification profile.")
+    parser.add_argument("--simulator-scope", help="Eight lowercase hexadecimal characters for an isolated automated simulator identity.")
     args = parser.parse_args()
+    if args.simulator_scope is not None and (
+        args.profile != "automated" or not re.fullmatch(r"[0-9a-f]{8}", args.simulator_scope)
+    ):
+        parser.error("--simulator-scope requires the automated profile and eight lowercase hexadecimal characters")
     if args.profile == "myr371" and not args.transport_only:
         parser.error("MYR371 physical acceptance profile requires --transport-only")
     root = args.root.resolve()
@@ -704,6 +723,23 @@ def main() -> int:
     try:
         source_sha = require_disposable_detached_worktree(root)
         identity = load_identity(root, args.profile)
+        if args.simulator_scope is not None:
+            scope = args.simulator_scope
+            ios = identity["ios"]
+            old_bundle = ios["app_bundle_identifier"]
+            scoped_bundle = f"{old_bundle}.s{scope}"
+            for field in ("app_bundle_identifier", "widget_bundle_identifier", "widget_app_group_identifier"):
+                ios[field] = ios[field].replace(old_bundle, scoped_bundle, 1)
+            for field in ("test_bundle_identifier", "ui_test_bundle_identifier", "url_scheme"):
+                ios[field] = f"{ios[field]}-s{scope}"
+            identity["multipeer_service_type"] = f"myram-{scope}"
+            # Register the specific isolated pair only in this disposable build.
+            replace_required(
+                root / "MyRAM/Sync/MyRAMSyncRuntimeConfiguration.swift",
+                f'"{old_bundle}": "myram-autotest",',
+                f'"{scoped_bundle}": "myram-{scope}",',
+            )
+            identity["bonjour_service"] = f"_myram-{scope}._tcp"
         fixture = load_fixture_identity(args.fixture_manifest)
         configure_project(root, identity)
         configure_plists(root, identity, fixture, args.transport_only,

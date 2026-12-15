@@ -37,6 +37,7 @@ struct MacTextViewRepresentable: NSViewRepresentable {
         scrollView.backgroundColor = .textBackgroundColor
 
         let textView = AppearanceAwareTextView(frame: .zero)
+        textView.identifier = NSUserInterfaceItemIdentifier("note-editor-native-input")
         textView.delegate = context.coordinator
         textView.textStorage?.delegate = context.coordinator
         textView.effectiveAppearanceDidChange = { [weak coordinator = context.coordinator] in

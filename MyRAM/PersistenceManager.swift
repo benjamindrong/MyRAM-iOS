@@ -15,41 +15,54 @@ final class PersistenceManager {
 
     private init() {
         do {
+#if DEBUG || MYRAM_RAM22_SANDBOX_VERIFICATION
             let isUITestMode = ProcessInfo.processInfo.arguments.contains("UITEST_MODE")
             let isUnitTestMode = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-            let schema = Schema(MyRAMModelRegistry.models)
+#else
+            let isUITestMode = false
+            let isUnitTestMode = false
+#endif
             let configuration: ModelConfiguration
-#if os(macOS)
-            if !isUITestMode && !isUnitTestMode {
-                let storeURL = try MacStorageAdmission.current.get()
-                try FileManager.default.createDirectory(
-                    at: storeURL.deletingLastPathComponent(), withIntermediateDirectories: true
-                )
-                configuration = ModelConfiguration(
-                    Self.productionStoreName, schema: schema, url: storeURL, cloudKitDatabase: .none
-                )
+#if DEBUG && targetEnvironment(simulator) && MYRAM_INSTALLED_VERIFICATION
+            if let store = ProcessInfo.processInfo.environment["MYRAM_INSTALLED_STORE"] {
+                guard isUnitTestMode, ["offline", "captured"].contains(store),
+                      Bundle.main.bundleIdentifier?.hasPrefix("com.northsignalstudio.myram.automated.verification.s") == true else {
+                    fatalError("Invalid installed verification identity")
+                }
+                let url = URL.applicationSupportDirectory.appending(path: store + ".store")
+                configuration = ModelConfiguration(schema: Schema(MyRAMModelRegistry.models), url: url)
             } else {
-                configuration = ModelConfiguration(
-                    isUITestMode ? "MyRAM_UITests" : Self.productionStoreName,
-                    schema: schema, isStoredInMemoryOnly: true
-                )
+                configuration = try Self.defaultConfiguration(isUITestMode: isUITestMode, isUnitTestMode: isUnitTestMode)
             }
 #else
-            configuration = ModelConfiguration(
-                isUITestMode ? "MyRAM_UITests" : Self.productionStoreName,
-                schema: schema, isStoredInMemoryOnly: isUITestMode || isUnitTestMode
-            )
+            configuration = try Self.defaultConfiguration(isUITestMode: isUITestMode, isUnitTestMode: isUnitTestMode)
 #endif
-            
             container = try ModelContainer(
-                for: schema,
+                for: Schema(MyRAMModelRegistry.models),
                 configurations: configuration
             )
-            
-            print("✅ SwiftData store initialized successfully")
         } catch {
-            fatalError("❌ Failed to initialize SwiftData: \(error)")
+            fatalError("SwiftData initialization failed: \(error)")
         }
+    }
+
+    private static func defaultConfiguration(isUITestMode: Bool, isUnitTestMode: Bool) throws -> ModelConfiguration {
+        let schema = Schema(MyRAMModelRegistry.models)
+#if os(macOS)
+        if !isUITestMode && !isUnitTestMode {
+            let storeURL = try MacStorageAdmission.current.get()
+            try FileManager.default.createDirectory(
+                at: storeURL.deletingLastPathComponent(), withIntermediateDirectories: true
+            )
+            return ModelConfiguration(
+                Self.productionStoreName, schema: schema, url: storeURL, cloudKitDatabase: .none
+            )
+        }
+#endif
+        return ModelConfiguration(
+            isUITestMode ? "MyRAM_UITests" : Self.productionStoreName,
+            schema: schema, isStoredInMemoryOnly: isUITestMode || isUnitTestMode
+        )
     }
 }
 

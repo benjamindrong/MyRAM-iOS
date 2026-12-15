@@ -176,6 +176,7 @@ struct NoteEditorView: View {
                     let trimmed = titleDraft.trimmingCharacters(in: .whitespacesAndNewlines)
                     title = trimmed
                 }
+                .keyboardShortcut(.defaultAction)
             } message: {
                 Text("Update the note title.")
             }
@@ -369,9 +370,9 @@ struct NoteEditorView: View {
                 .navigationBarTitleDisplayMode(.inline)
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) {
-                        Button("Done") {
+                        NativeEditorButton(identifier: "editor-sync-done", title: "Done") {
                             showingNearbySync = false
-                        }
+                        } label: { Text("Done") }
                         .accessibilityIdentifier("editor-sync-done")
                     }
                 }
@@ -729,7 +730,7 @@ struct NoteEditorView: View {
         return AnyView(
             VStack(spacing: 8) {
                 if showingFormattingControls {
-                    overflowFormattingControls
+                    NativeEditorPanel(identifier: "keyboard-control-overflow-panel") { overflowFormattingControls }
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                 }
 
@@ -742,7 +743,7 @@ struct NoteEditorView: View {
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 }
 
-                collapsedEditorControls
+                NativeEditorPanel(identifier: "keyboard-control-bar") { collapsedEditorControls }
             }
             .frame(maxWidth: .infinity, alignment: .trailing)
         )
@@ -755,17 +756,19 @@ struct NoteEditorView: View {
     @ViewBuilder
     private var attachmentStrip: some View {
         if !sortedAttachments.isEmpty {
-            AttachmentStrip(
-                attachments: sortedAttachments,
-                isExpanded: $areAttachmentsExpanded,
-                backgroundColor: editorChromeStyle.editorSurfaceColor,
-                onOpen: { attachment in
-                    expandedAttachment = attachment
-                },
-                onDelete: { attachment in
-                    vm.removePhotoAttachment(attachment, from: note)
-                }
-            )
+            NativeEditorPanel(identifier: "note-attachments") {
+                AttachmentStrip(
+                    attachments: sortedAttachments,
+                    isExpanded: $areAttachmentsExpanded,
+                    backgroundColor: editorChromeStyle.editorSurfaceColor,
+                    onOpen: { attachment in
+                        expandedAttachment = attachment
+                    },
+                    onDelete: { attachment in
+                        vm.removePhotoAttachment(attachment, from: note)
+                    }
+                )
+            }
         }
     }
 
@@ -1352,7 +1355,7 @@ struct NoteEditorView: View {
     }
 
     private var titleEditorButton: some View {
-        Button {
+        NativeEditorButton(identifier: "edit-note-title", title: title.isEmpty ? "Untitled" : title) {
             titleDraft = title
             showingTitleEditor = true
         } label: {
@@ -1484,19 +1487,25 @@ struct NoteEditorView: View {
         }
     }
 
+    private var topBarLabels: [String: String] {
+        ["topbar-new-note": "New Note", "topbar-new-folder": "New Folder",
+         "topbar-export-note": "Share Note", "topbar-export-markdown": "Export Markdown",
+         "topbar-search-note": "Search Note"]
+    }
+
     private func topBarActionButton(
         systemImage: String,
         identifier: String,
         isDisabled: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
+        NativeEditorButton(identifier: identifier, title: topBarLabels[identifier] ?? systemImage, action: action) {
             Image(systemName: systemImage)
                 .font(.system(size: 15, weight: .semibold))
                 .frame(width: 28, height: 28)
                 .modifier(ChromeControlPlate(style: editorChromeStyle))
         }
-        .buttonStyle(.plain)
+        .frame(width: 28, height: 28)
         .foregroundStyle(.primary)
         .opacity(isDisabled ? 0.4 : 1)
         .disabled(isDisabled)
@@ -2124,7 +2133,7 @@ struct NoteEditorView: View {
                 checklistToggleToken += 1
             }
 
-            Button {
+            NativeEditorButton(identifier: "keyboard-control-overflow-toggle", title: showingFormattingControls ? "Hide Formatting" : "Show Formatting") {
                 captureSelectionToggleToken += 1
                 withAnimation(.easeInOut(duration: 0.2)) {
                     showingFormattingControls.toggle()
@@ -2135,8 +2144,7 @@ struct NoteEditorView: View {
                     .frame(width: 26, height: 26)
                     .modifier(ChromeControlPlate(style: editorChromeStyle, cornerRadius: 7))
             }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("keyboard-control-overflow-toggle")
+            .frame(width: 26, height: 26)
         }
 #endif
     }
@@ -2373,15 +2381,16 @@ struct NoteEditorView: View {
         isStrikethroughLabel: Bool = false,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
+        let names = ["format-bold-toggle": "Bold", "format-italic-toggle": "Italic",
+                     "format-underline-toggle": "Underline", "format-strikethrough-toggle": "Strikethrough"]
+        return NativeEditorButton(identifier: identifier, title: names[identifier] ?? label, selected: isActive, action: action) {
             Text(label)
                 .font(.headline.weight(.semibold))
                 .strikethrough(isStrikethroughLabel)
                 .frame(width: 34, height: 34)
                 .modifier(ChromeControlPlate(style: editorChromeStyle, isActive: isActive))
         }
-        .buttonStyle(.plain)
-        .accessibilityIdentifier(identifier)
+        .frame(width: 34, height: 34)
     }
 
     private var textColorSwatches: [TextColorSwatch] {
@@ -5004,4 +5013,97 @@ func chromeAccentPinnedShineGradient(for colorScheme: ColorScheme) -> LinearGrad
         startPoint: .topLeading,
         endPoint: .bottomTrailing
     )
+}
+
+/// A real control with SwiftUI chrome and a stable UIKit primary action.
+private final class EditorActionButton: UIButton {
+    override func accessibilityActivate() -> Bool {
+        guard isEnabled, isUserInteractionEnabled, !isHidden, window != nil else { return false }
+        sendActions(for: .primaryActionTriggered)
+        return true
+    }
+
+    override var isHighlighted: Bool {
+        didSet { alpha = isHighlighted ? 0.55 : 1 }
+    }
+}
+
+struct NativeEditorButton<Label: View>: UIViewRepresentable {
+    let identifier: String
+    let title: String
+    let value: String?
+    let selected: Bool
+    let action: () -> Void
+    @ViewBuilder let label: () -> Label
+    @Environment(\.isEnabled) private var enabled
+
+    init(identifier: String, title: String, value: String? = nil, selected: Bool = false,
+         action: @escaping () -> Void, @ViewBuilder label: @escaping () -> Label) {
+        self.identifier = identifier
+        self.title = title
+        self.value = value
+        self.selected = selected
+        self.action = action
+        self.label = label
+    }
+
+    final class Coordinator {
+        var action: (() -> Void)?
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIButton {
+        let button = EditorActionButton(frame: .zero)
+        button.isAccessibilityElement = true
+        button.addAction(UIAction { [weak coordinator = context.coordinator, weak button] _ in
+            guard button?.isEnabled == true else { return }
+            coordinator?.action?()
+        }, for: .primaryActionTriggered)
+        return button
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UIButton, context: Context) -> CGSize? {
+        guard let content = uiView.subviews.first(where: { $0 is UIContentView }) else { return nil }
+        let target = CGSize(width: proposal.width ?? 0, height: proposal.height ?? 0)
+        return content.systemLayoutSizeFitting(target, withHorizontalFittingPriority: proposal.width == nil ? .fittingSizeLevel : .required,
+                                              verticalFittingPriority: proposal.height == nil ? .fittingSizeLevel : .required)
+    }
+
+    func updateUIView(_ button: UIButton, context: Context) {
+        context.coordinator.action = action
+        button.isEnabled = enabled
+        button.isSelected = selected
+        button.accessibilityIdentifier = identifier
+        button.accessibilityLabel = title
+        button.accessibilityValue = value
+        button.accessibilityTraits = [.button]
+        if selected { button.accessibilityTraits.insert(.selected) }
+        if !enabled { button.accessibilityTraits.insert(.notEnabled) }
+        let configuration = UIHostingConfiguration { label().disabled(!enabled) }.margins(.all, 0)
+        if let content = button.subviews.first(where: { $0 is UIContentView }) as? UIContentView {
+            content.configuration = configuration
+        } else {
+            let content = configuration.makeContentView()
+            content.isUserInteractionEnabled = false
+            content.frame = button.bounds
+            content.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            button.addSubview(content)
+        }
+    }
+}
+
+struct NativeEditorPanel<Content: View>: UIViewRepresentable {
+    let identifier: String
+    @ViewBuilder let content: () -> Content
+
+    func makeUIView(context: Context) -> UIView {
+        let panel = UIHostingConfiguration { content() }.margins(.all, 0).makeContentView()
+        panel.accessibilityIdentifier = identifier
+        return panel
+    }
+
+    func updateUIView(_ panel: UIView, context: Context) {
+        (panel as? UIContentView)?.configuration = UIHostingConfiguration { content() }.margins(.all, 0)
+    }
 }

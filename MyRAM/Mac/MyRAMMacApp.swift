@@ -7,10 +7,14 @@ struct MyRAMMacApp: App {
     @NSApplicationDelegateAdaptor(MyRAMMacApplicationDelegate.self) private var applicationDelegate
     var body: some Scene {
         WindowGroup {
+#if DEBUG || MYRAM_RAM22_SANDBOX_VERIFICATION
             MyRAMMacAppRootFactory.makeRoot(
                 environment: ProcessInfo.processInfo.environment,
                 isXCTestRuntimeLoaded: NSClassFromString("XCTestCase") != nil
             )
+#else
+            MyRAMMacAppRootFactory.makeProductionRoot()
+#endif
         }
         .commands {
             CommandGroup(replacing: .appInfo) {
@@ -65,10 +69,12 @@ enum MyRAMMacAboutInformation {
 @MainActor
 final class MyRAMMacApplicationDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
+#if DEBUG || MYRAM_RAM22_SANDBOX_VERIFICATION
         guard !MacStartupNetworkingPolicy.isHostedTest(
             environment: ProcessInfo.processInfo.environment,
             isXCTestRuntimeLoaded: NSClassFromString("XCTestCase") != nil
         ) else { return }
+#endif
         guard case .success = MacStorageAdmission.current else { return }
         MyRAMMacProcessSyncCompositionRoot.syncController.stopNetworking()
     }
@@ -76,6 +82,7 @@ final class MyRAMMacApplicationDelegate: NSObject, NSApplicationDelegate {
 
 @MainActor
 enum MyRAMMacAppRootFactory {
+#if DEBUG || MYRAM_RAM22_SANDBOX_VERIFICATION
     static func makeRoot(
         environment: [String: String],
         isXCTestRuntimeLoaded: Bool,
@@ -89,6 +96,14 @@ enum MyRAMMacAppRootFactory {
         ) {
             return hostedRoot()
         }
+        return makeProductionRoot(storageAdmission: storageAdmission, productionRoot: productionRoot)
+    }
+#endif
+
+    static func makeProductionRoot(
+        storageAdmission: () -> Result<URL, Error> = { MacStorageAdmission.current },
+        productionRoot: () -> AnyView = { AnyView(MyRAMMacProductionRoot()) }
+    ) -> AnyView {
         switch storageAdmission() {
         case .success:
             return productionRoot()
@@ -128,6 +143,7 @@ private struct MyRAMMacStorageRecoveryView: View {
     }
 }
 
+#if DEBUG || MYRAM_RAM22_SANDBOX_VERIFICATION
 private struct MyRAMMacHostedTestRoot: View {
     var body: some View {
         Color.clear
@@ -136,7 +152,9 @@ private struct MyRAMMacHostedTestRoot: View {
     }
 }
 
-private struct MyRAMMacProductionRoot: View {
+#endif
+
+struct MyRAMMacProductionRoot: View {
     @StateObject private var markdownExternalImportCoordinator =
         MacMarkdownExternalImportCoordinator()
     @StateObject private var widgetCoordinator: MyRAMWidgetHostCoordinator

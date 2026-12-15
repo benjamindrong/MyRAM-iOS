@@ -328,16 +328,16 @@ struct NotesListView: View {
                 VStack(spacing: 0) {
                     if let message = state.syncRecoveryMessage {
                         HStack {
-                            Text(message).font(.footnote)
+                            NativeRecoveryMessage(message: message)
                             if !state.divergentNoteIDs.isEmpty {
                                 Button("Review protected notes") {
                                     showingProtectedNotes = true
                                 }
                                 .accessibilityIdentifier("startup-review-protected-notes")
                             } else {
-                                Button("Retry Sync") {
+                                NativeEditorButton(identifier: "startup-retry-sync", title: "Retry Sync") {
                                     Task { @MainActor in await state.bootstrapAfterRecovery() }
-                                }
+                                } label: { Text("Retry Sync") }
                                 .accessibilityIdentifier("startup-retry-sync")
                             }
                         }
@@ -626,6 +626,7 @@ struct NotesListView: View {
                     vm.createFolder(named: newFolderName)
                     newFolderName = ""
                 }
+                .keyboardShortcut(.defaultAction)
             } message: {
                 Text("Enter a name for the new folder.")
             }
@@ -648,6 +649,7 @@ struct NotesListView: View {
                     folderAwaitingRename = nil
                     renameFolderName = ""
                 }
+                .keyboardShortcut(.defaultAction)
             } message: {
                 Text("Update the folder name.")
             }
@@ -1228,7 +1230,7 @@ struct NotesListView: View {
             .buttonStyle(.plain)
             .accessibilityIdentifier("edit-main-list-title")
         } else {
-            Button {
+            NativeEditorButton(identifier: "edit-folder-title", title: vm.currentFolder?.name ?? mainListTitle) {
                 guard let folder = vm.currentFolder else { return }
                 folderAwaitingRename = folder
                 renameFolderName = folder.name
@@ -1383,14 +1385,18 @@ struct NotesListView: View {
             .opacity((canPerformCombinedUndo || canPerformCombinedRedo) ? 1 : 0.4)
             .disabled(!canPerformCombinedUndo && !canPerformCombinedRedo)
         case .newNote:
-            compactActionButton(systemImage: "square.and.pencil", identifier: "notes-topbar-new-note") {
+            NewNoteActionButton(iconSize: topBarIconSize) {
                 selectedNote = vm.createNewNote()
             }
+            .frame(width: topBarControlSize, height: topBarControlSize)
         case .newFolder:
-            compactActionButton(systemImage: "folder.badge.plus", identifier: "notes-topbar-new-folder") {
+            NativeEditorButton(identifier: "notes-topbar-new-folder", title: "New Folder") {
                 newFolderName = ""
                 showingCreateFolderPrompt = true
+            } label: {
+                Image(systemName: "folder.badge.plus").font(.system(size: topBarIconSize, weight: .semibold))
             }
+            .frame(width: topBarControlSize, height: topBarControlSize)
         case .recentlyDeleted:
             compactActionButton(systemImage: "trash", identifier: "notes-topbar-recently-deleted") {
                 showingRecentlyDeleted = true
@@ -1465,7 +1471,8 @@ struct NotesListView: View {
     private func folderRow(_ folder: Folder) -> some View {
         let noteCount = vm.activeNoteCount(in: folder)
 
-        return Button {
+        return NativeEditorButton(identifier: "folder-row-" + folder.id.uuidString, title: folder.name,
+                                  value: noteCount == 1 ? "1 note" : "\(noteCount) notes") {
             if editMode.isEditing { return }
             vm.openFolder(folder)
             selectedNoteIDs.removeAll()
@@ -1528,7 +1535,9 @@ struct NotesListView: View {
                         .highPriorityGesture(noteLongPressGesture(for: note))
                 }
             } else {
-                Button {
+                NativeEditorButton(identifier: "note-row-" + note.id.uuidString,
+                                   title: note.title.isEmpty ? "Untitled" : note.title,
+                                   value: noteRowAccessibilityValue(for: note)) {
                     handleNotePrimaryAction(note)
                 } label: {
                     noteRowContent(note)
@@ -1541,6 +1550,20 @@ struct NotesListView: View {
         .listRowSeparatorTint(.secondary.opacity(0.3))
         .listRowBackground(Color.clear)
 #endif
+    }
+
+    private func noteRowAccessibilityValue(for note: Note) -> String? {
+        var details: [String] = []
+        if let folder = pinnedNoteFolderHint(for: note) {
+            details.append("Pinned note from " + folder)
+        } else if note.isPinned == true {
+            details.append("Pinned")
+        }
+        let pinned = pinnedThoughtPreviewText(for: note)
+        if !pinned.isEmpty { details.append("Pinned text: " + pinned) }
+        let preview = noteContentPreviewText(for: note)
+        if !preview.isEmpty { details.append(preview) }
+        return details.isEmpty ? nil : details.joined(separator: ", ")
     }
 
     private func noteRowContent(_ note: Note) -> some View {
@@ -2869,5 +2892,53 @@ private struct RecentlyDeletedView: View {
         }
         .onAppear(perform: onAppear)
         .onChange(of: includesRetainedExpired) { _, _ in onAppear() }
+    }
+}
+
+/// Keeps the compact toolbar's action available as a native accessible control.
+private struct NewNoteActionButton: UIViewRepresentable {
+    let iconSize: CGFloat
+    let onCreate: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIButton {
+        let button = UIButton(type: .system, primaryAction: UIAction { [weak coordinator = context.coordinator] _ in
+            coordinator?.onCreate()
+        })
+        button.accessibilityIdentifier = "notes-topbar-new-note"
+        button.accessibilityLabel = "New Note"
+        button.tintColor = .label
+        button.setImage(UIImage(systemName: "square.and.pencil",
+                                withConfiguration: UIImage.SymbolConfiguration(pointSize: iconSize, weight: .semibold)),
+                        for: .normal)
+        return button
+    }
+
+    func updateUIView(_ button: UIButton, context: Context) {
+        context.coordinator.onCreate = onCreate
+    }
+
+    final class Coordinator {
+        var onCreate: () -> Void = {}
+    }
+}
+
+
+private struct NativeRecoveryMessage: UIViewRepresentable {
+    let message: String
+
+    func makeUIView(context: Context) -> UILabel {
+        let label = UILabel()
+        label.numberOfLines = 0
+        label.font = .preferredFont(forTextStyle: .footnote)
+        label.adjustsFontForContentSizeCategory = true
+        label.accessibilityIdentifier = "startup-recovery-message"
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        return label
+    }
+
+    func updateUIView(_ label: UILabel, context: Context) {
+        label.text = message
     }
 }

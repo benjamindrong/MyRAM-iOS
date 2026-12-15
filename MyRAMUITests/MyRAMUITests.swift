@@ -639,8 +639,9 @@ final class MyRAMUITests: XCTestCase {
 
         openNewNote(in: app)
 
-        XCTAssertTrue(app.buttons["edit-note-title"].waitForExistence(timeout: Timeout.standard))
-        XCTAssertTrue(app.staticTexts["Untitled"].exists)
+        let titleButton = app.buttons["edit-note-title"]
+        XCTAssertTrue(titleButton.waitForExistence(timeout: Timeout.standard))
+        XCTAssertEqual(titleButton.label, "Untitled")
 
         XCTAssertFalse(app.staticTexts["Attachments"].exists)
     }

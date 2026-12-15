@@ -41,9 +41,9 @@ struct NearbySyncView: View {
                 }
 
                 section("Advanced") {
-                    Button("Sync diagnostics (read only)") {
+                    NativeEditorButton(identifier: "ios-sync-readonly-diagnostics", title: "Sync diagnostics (read only)") {
                         capturedSyncDiagnostics = DiagnosticsCapture(text: syncController.readOnlySyncDiagnostics)
-                    }
+                    } label: { Text("Sync diagnostics (read only)").padding(8) }
                     .buttonStyle(.bordered)
                     .accessibilityIdentifier("ios-sync-readonly-diagnostics")
 
@@ -114,7 +114,7 @@ struct NearbySyncView: View {
         .sheet(item: $capturedSyncDiagnostics) { capture in
             NavigationStack {
                 ScrollView {
-                    Text(capture.text)
+                    DiagnosticsText(snapshot: capture.text)
                         .accessibilityIdentifier("ios-sync-diagnostics-snapshot")
                         .font(.system(.caption, design: .monospaced))
                         .textSelection(.enabled)
@@ -124,15 +124,15 @@ struct NearbySyncView: View {
                 .navigationTitle("Sync diagnostics")
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
-                        Button("Close") {
+                        NativeEditorButton(identifier: "ios-sync-diagnostics-close", title: "Close") {
                             capturedSyncDiagnostics = nil
-                        }
+                        } label: { Text("Close") }
                         .accessibilityIdentifier("ios-sync-diagnostics-close")
                     }
                     ToolbarItem(placement: .topBarTrailing) {
-                        Button("Copy diagnostics") {
+                        NativeEditorButton(identifier: "ios-sync-copy-diagnostics", title: "Copy diagnostics") {
                             UIPasteboard.general.string = capture.text
-                        }
+                        } label: { Text("Copy diagnostics") }
                         .accessibilityIdentifier("ios-sync-copy-diagnostics")
                     }
                 }
@@ -206,5 +206,24 @@ struct NearbySyncView: View {
             .background(style.listRowBackgroundColor)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
+    }
+}
+
+private struct DiagnosticsText: UIViewRepresentable {
+    let snapshot: String
+    func makeUIView(context: Context) -> UITextView {
+        let view = UITextView()
+        view.isEditable = false
+        view.isScrollEnabled = false
+        view.font = .monospacedSystemFont(ofSize: UIFont.preferredFont(forTextStyle: .caption1).pointSize, weight: .regular)
+        view.accessibilityIdentifier = "ios-sync-diagnostics-snapshot"
+        return view
+    }
+    func updateUIView(_ view: UITextView, context: Context) {
+        if view.text != snapshot { view.text = snapshot }
+    }
+    func sizeThatFits(_ proposal: ProposedViewSize, uiView: UITextView, context: Context) -> CGSize? {
+        guard let width = proposal.width else { return nil }
+        return uiView.sizeThatFits(CGSize(width: width, height: .greatestFiniteMagnitude))
     }
 }

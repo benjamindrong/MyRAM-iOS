@@ -26,10 +26,14 @@ enum MacStartupNetworkingPolicy {
     }
 
     static var shouldStartNetworkingInCurrentProcess: Bool {
+#if DEBUG || MYRAM_RAM22_SANDBOX_VERIFICATION
         shouldStartNetworking(
             environment: ProcessInfo.processInfo.environment,
             isXCTestRuntimeLoaded: NSClassFromString("XCTestCase") != nil
         )
+#else
+        true
+#endif
     }
 }
 

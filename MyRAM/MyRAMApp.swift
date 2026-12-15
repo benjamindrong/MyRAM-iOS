@@ -11,8 +11,10 @@ struct MyRAMApp: App {
     @StateObject private var externalOpenDispatcher = MyRAMExternalOpenDispatcher()
     @StateObject private var widgetCoordinator: MyRAMWidgetHostCoordinator
 #endif
+#if DEBUG
     private let isUITestMode = ProcessInfo.processInfo.arguments.contains("UITEST_MODE")
     private let usesBareTextViewProfiling = ProcessInfo.processInfo.arguments.contains("MYR_PROFILE_BARE_TEXTVIEW")
+#endif
 
     init() {
         let context = PersistenceManager.shared.context
@@ -25,37 +27,30 @@ struct MyRAMApp: App {
         ))
 #endif
 
+#if DEBUG
         if let forcedAppearance = ProcessInfo.processInfo.environment["UITEST_FORCE_APPEARANCE"],
            AppearanceSetting(rawValue: forcedAppearance) != nil {
             UserDefaults.standard.set(forcedAppearance, forKey: "appearanceSetting")
         }
+#endif
     }
 
     var body: some Scene {
         WindowGroup {
             Group {
+#if DEBUG
                 if usesBareTextViewProfiling {
                     BareTextViewProfilingView()
                 } else {
-                    NotesListView(state: notesState)
-#if !targetEnvironment(macCatalyst)
-                        .environmentObject(externalOpenDispatcher)
-                        .environmentObject(widgetCoordinator)
-                        .onAppear {
-                            widgetCoordinator.start()
-                            if notesState.bootstrapState == .ready {
-                                widgetCoordinator.publishNow()
-                            }
-                        }
-                        .onChange(of: notesState.bootstrapState) { _, state in
-                            guard state == .ready else { return }
-                            widgetCoordinator.publishNow()
-                        }
-#endif
+                    notesContent
                 }
+#else
+                notesContent
+#endif
             }
                 .preferredColorScheme(editorChromeStyle.colorSchemeOverride ?? appearanceSetting.colorScheme)
                 .tint(editorChromeStyle.appTintColor)
+#if DEBUG
                 .overlay(alignment: .topLeading) {
                     if isUITestMode {
                         Color.clear
@@ -65,7 +60,26 @@ struct MyRAMApp: App {
                             .accessibilityLabel(appearanceSettingRaw)
                     }
                 }
+#endif
         }
+    }
+
+    private var notesContent: some View {
+        NotesListView(state: notesState)
+#if !targetEnvironment(macCatalyst)
+            .environmentObject(externalOpenDispatcher)
+            .environmentObject(widgetCoordinator)
+            .onAppear {
+                widgetCoordinator.start()
+                if notesState.bootstrapState == .ready {
+                    widgetCoordinator.publishNow()
+                }
+            }
+            .onChange(of: notesState.bootstrapState) { _, state in
+                guard state == .ready else { return }
+                widgetCoordinator.publishNow()
+            }
+#endif
     }
 
     private var appearanceSetting: AppearanceSetting {
