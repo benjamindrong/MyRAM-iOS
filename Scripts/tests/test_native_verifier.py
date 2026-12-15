@@ -249,12 +249,16 @@ class NativeVerifierTests(unittest.TestCase):
         with patch.object(v, "exact_repository") as preflight, patch.object(v.subprocess, "run") as gate:
             gate.return_value.returncode = 7
             self.assertEqual(v.main(["ui"]), 7)
+            gate.reset_mock()
             gate.return_value.returncode = 0
             self.assertEqual(v.main(["ui", "--plan-push"]), 0)
-            self.assertIn("--plan-push", gate.call_args.args[0])
+            gate.assert_called_once()
+            self.assertEqual(gate.call_args.args[0], ["sh", "Scripts/pre-push"])
             preflight.assert_not_called()
             with self.assertRaises(v.VerificationError):
                 v.main(["ui", "--plan-push", "--only", "MyRAMUITests/Example"])
+            with self.assertRaises(v.VerificationError):
+                v.main(["ui", "--plan-push", "--simulator", "device"])
 
     def test_suite_selector_is_exact_and_cannot_expand_other_targets(self):
         v.validate_only("ui", ["MyRAMUITests/MyRAMUITests/testFoo", "MyRAMUITests/OtherTests"])
