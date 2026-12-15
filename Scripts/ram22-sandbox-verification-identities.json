@@ -1,0 +1,27 @@
+{
+  "environment": "verification",
+  "display_name": "MyRAM RAM-22 Sandbox Verification",
+  "storage_root_name": "MyRAM RAM22 Sandbox Verification",
+  "swiftdata_store_name": "MyRAM_RAM22_Sandbox",
+  "multipeer_service_type": "ram22-sandbox",
+  "debug_service": "ram22-debug",
+  "bonjour_service": "_ram22-sandbox._tcp",
+  "ios": {
+    "app_bundle_identifier": "com.northsignalstudio.myram.ram22.sandbox.verification",
+    "widget_bundle_identifier": "com.northsignalstudio.myram.ram22.sandbox.verification.widget",
+    "widget_app_group_identifier": "group.com.northsignalstudio.myram.ram22.sandbox.verification.widget",
+    "url_scheme": "myram-ram22-sandbox",
+    "export_type_identifier": "com.northsignalstudio.myram.ram22.sandbox.export",
+    "export_filename_extension": "myram-ram22-sandbox",
+    "export_mime_type": "application/vnd.northsignalstudio.myram-ram22-sandbox",
+    "test_bundle_identifier": "com.northsignalstudio.myram.ram22.sandbox.xctest",
+    "ui_test_bundle_identifier": "com.northsignalstudio.myram.ram22.sandbox.uitests"
+  },
+  "macos": {
+    "app_bundle_identifier": "com.northsignalstudio.myram.mac.ram22.sandbox.verification",
+    "widget_bundle_identifier": "com.northsignalstudio.myram.mac.ram22.sandbox.verification.widget",
+    "widget_app_group_identifier": "group.com.northsignalstudio.myram.mac.ram22.sandbox.verification.widget",
+    "url_scheme": "myram-mac-ram22-sandbox",
+    "test_bundle_identifier": "com.northsignalstudio.myram.mac.ram22.sandbox.xctest"
+  }
+}

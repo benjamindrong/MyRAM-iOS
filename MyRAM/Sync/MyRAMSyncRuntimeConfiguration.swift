@@ -19,7 +19,11 @@ struct MyRAMSyncRuntimeConfiguration {
         "com.northsignalstudio.myram.myr371.transport.verification": "myr371-ice",
         "com.northsignalstudio.myram.mac.myr371.transport.verification": "myr371-ice",
         "com.northsignalstudio.myram.automated.verification": "myram-autotest",
-        "com.northsignalstudio.myram.mac.automated.verification": "myram-autotest"
+        "com.northsignalstudio.myram.mac.automated.verification": "myram-autotest",
+        "com.northsignalstudio.myram.ram22.sandbox.debug.verification": "ram22-debug",
+        "com.northsignalstudio.myram.ram22.sandbox.verification": "ram22-sandbox",
+        "com.northsignalstudio.myram.mac.ram22.sandbox.debug.verification": "ram22-debug",
+        "com.northsignalstudio.myram.mac.ram22.sandbox.verification": "ram22-sandbox"
     ]
     static let verificationBundleIDs = Set(verificationServicesByBundleID.keys)
 

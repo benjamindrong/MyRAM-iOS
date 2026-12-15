@@ -126,6 +126,14 @@ class NativeAcceptanceTests(unittest.TestCase):
         image.symlink_to(outside)
         self.assertEqual(self.inspect(source, loader)["status"], "outstanding")
 
+    def test_diverged_target_cannot_certify_merge(self):
+        head = self.change("Scripts/pre-push", "hook")
+        self.git("checkout", "--detach", "-q", self.base)
+        target = self.change("README.md", "advanced target")
+        with self.assertRaisesRegex(ValueError, "Integrate the exact"):
+            gate.inspect(self.repo, self.authority, target, head,
+                         lambda: self.fail("No native gate load on stale candidate"))
+
     def test_empty_scope_cannot_certify_release(self):
         with self.assertRaisesRegex(ValueError, "no independent scope"):
             self.inspect(self.base)

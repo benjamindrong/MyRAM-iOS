@@ -148,6 +148,8 @@ def inspect(repo, authority, target, head, loader=load_gate):
     if not commit(repo, target) or not commit(repo, head):
         raise ValueError("Use exact existing target and candidate commit SHAs")
     base = git(repo, "merge-base", target, head).decode().strip()
+    if base != target:
+        raise ValueError("Integrate the exact merge/release target before acceptance review")
     if base == head:
         raise ValueError("Candidate has no independent scope against target")
     rows = selection(paths_between(repo, base, head))

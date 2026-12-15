@@ -539,7 +539,9 @@ def xcode_phase(evidence: Evidence, root: Path, scratch: Path, suite: str,
                    "-scheme", "MyRAMMac" if suite == "mac" else "MyRAM",
                    "-configuration", "Debug", "-destination", destination,
                    "-parallel-testing-enabled", "NO", "-derivedDataPath", str(scratch / "DerivedData"),
-                   "-resultBundlePath", str(result_path), "CODE_SIGNING_ALLOWED=NO",
+                   "-resultBundlePath", str(result_path),
+                   # The sandboxed macOS test host needs its signed entitlements at launch.
+                   "CODE_SIGNING_ALLOWED=YES" if suite == "mac" else "CODE_SIGNING_ALLOWED=NO",
                    "-only-testing:" + selector, "test"]
         evidence.run(name, command, cwd=root, env=env)
         summary = run_output("xcrun", "xcresulttool", "get", "test-results", "summary",
@@ -1042,6 +1044,9 @@ def check_acceptance(repo: Path, args: argparse.Namespace) -> int:
     nearby = pinned_nearby_sha((repo / ".github/workflows/pr-verification.yml").read_text(encoding="utf-8"))
     authority = evidence_authority(repo, args.evidence_authority)
     evidence = Evidence(authority / "MyRAM" / "AutomatedVerification", sha, nearby, "acceptance")
+    (evidence.raw / "execution.json").write_text(json.dumps(
+        {"sha": sha, "nearby": nearby, "target": args.base,
+         "mode": "read-only-installed-editor-acceptance"}, indent=2) + "\n", encoding="utf-8")
     print(f"evidence_directory={evidence.path}", flush=True)
     try:
         evidence.run("installed-editor-acceptance", [

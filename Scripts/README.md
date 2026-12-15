@@ -85,7 +85,8 @@ Install the reviewed, versioned `Scripts/pre-push` as the local Git pre-push hoo
 
 Before an authorized merge or release, run the read-only acceptance check from
 the exact committed candidate, using the exact current merge target (or approved
-release baseline) SHA:
+release baseline) SHA. The target must already be an ancestor of the candidate;
+a diverged PR head cannot certify an integrated merge:
 
     python3 Scripts/verify.py acceptance --base TARGET_SHA
 
