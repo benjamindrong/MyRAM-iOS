@@ -36,10 +36,16 @@
           "reason": "Add a focused shared URL destination regression; existing native test scenarios unchanged."
         },
         {
+          "path": "MyRAMUITests/MarkdownPreviewUITests.swift",
+          "before": "100644 blob 345a5d8ddd81eb956625513e3007ce03471fbbb8",
+          "after": "100644 blob 9b13d0b305dcaf906534b96ce68a8e458936ad94",
+          "reason": "Correct Markdown UI test queries to target actual selectable text views; require hittable New Note or overflow and retain render, exact row count, source round-trip and mode reset assertions. No production editor change."
+        },
+        {
           "path": "MyRAMUITests/MyRAMUITests.swift",
           "before": "100644 blob 29d957767f871e2abb7b631b2f766dff79e7121b",
-          "after": "100644 blob 404fada20ee6f6e31f3027d651050604d0556e98",
-          "reason": "Add a framework-native accessibility regression for the privacy menu; installed-editor scenarios unchanged."
+          "after": "100644 blob 1467c6f88359df9add9c1a171dfdf080a5ffc540",
+          "reason": "Framework-native UI regressions: add privacy menu coverage; align diagnostics and folder tests with actual native text view/button roles. No installed-editor production change."
         }
       ]
     }
