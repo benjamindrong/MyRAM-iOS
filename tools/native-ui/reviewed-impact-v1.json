@@ -1,0 +1,83 @@
+{
+  "schema": "myram.installed-editor-reviewed-impact.v1",
+  "reviews": [
+    {
+      "target": "175f8fc505b63f948bce64436d7caea7e8d1752a",
+      "source": "PR #185: release privacy links, native UI and Preview viewport remediation, and isolated iOS installed-editor test/runner correction. No native acceptance is waived or certified by this record.",
+      "changes": [
+        {
+          "path": "MyRAM.xcodeproj/project.pbxproj",
+          "before": "100644 blob 6e6202ff04f17d5f12a35a93dfaafc02846faa38",
+          "after": "100644 blob bedf2b9d7afea10bc234d25f2f4c16de7b4fac6d",
+          "reason": "Only add the shared public URL source to both existing native targets; no signing, dependencies, schemes or editor configuration changed."
+        },
+        {
+          "path": "MyRAM/Mac/MyRAMMacApp.swift",
+          "before": "100644 blob 860ca9d97c277e37d4b8190525c87206538e81a9",
+          "after": "100644 blob d26720a7330327225ae954c1bfe2dbc35cc23d73",
+          "reason": "Only add the Help menu command opening the shared HTTPS URL; editor, startup and storage composition unchanged."
+        },
+        {
+          "path": "MyRAM/Markdown/MarkdownPreview.swift",
+          "before": "100644 blob e561aa6c0e9df3d4630042c377f614275073db06",
+          "after": "100644 blob df98e3ae1d7cc422f5dbfc3c0619c41cb0716268",
+          "reason": "Bound iOS Preview to its allocated viewport; measure hosted and selectable text content at allocated width. Mac branch unchanged; existing shared-file acceptance classification remains mandatory."
+        },
+        {
+          "path": "MyRAM/Platform/MyRAMPublicLinks.swift",
+          "before": null,
+          "after": "100644 blob 52d6ad912c2a3f51bfe0718ac182991bfe21b67f",
+          "reason": "Foundation-only constant for the public privacy URL; no editor or persistence input."
+        },
+        {
+          "path": "MyRAM/Views/NoteEditorView.swift",
+          "before": "100644 blob 01d17a1d78c5ca41024b0a484f2e9195402a9e69",
+          "after": "100644 blob ef8c6a8c7ad1ca8ed4db9253de60e1bbdba25794",
+          "reason": "Native panel offers opt-in proposed-width fitting; only iOS Markdown Preview opts in. Classified installed-editor requirement remains mandatory."
+        },
+        {
+          "path": "MyRAM/Views/NotesListView.swift",
+          "before": "100644 blob 84d3e314a45420c45aab3bf5189417365ba02d4c",
+          "after": "100644 blob bed266bc26a728c34e4d5a1d33bbb5c8cd9dce4f",
+          "reason": "Only add native privacy links in the notes-list menu and read-only startup recovery; note editor and sync behavior unchanged."
+        },
+        {
+          "path": "MyRAMMacTests/MacStartupCoordinatorTests.swift",
+          "before": "100644 blob 5559a6cbecd393f01a06cc4dac78e7e2d29f34b9",
+          "after": "100644 blob 5af28c32287d690e75abe2dbb11b6c6c0c02e104",
+          "reason": "Add a focused shared URL destination regression; existing native test scenarios unchanged."
+        },
+        {
+          "path": "MyRAMTests/MarkdownPreviewUIKitHarnessTests.swift",
+          "before": "100644 blob 12e7580da1d82f8b75b35dfefd6cefe77c5fe782",
+          "after": "100644 blob 2a1491817f1b844513cb7f60fd5ee99e366ad9f3",
+          "reason": "iOS-hosted test only: title editing uses actual field input and completed presentation transitions; the dedicated keyboard test requires real keyboard layout-guide occlusion before and after Preview with an independent input preflight. iOS acceptance remains mandatory through the classified installed-session change; no separate Mac test or application impact."
+        },
+        {
+          "path": "MyRAMUITests/MarkdownPreviewUITests.swift",
+          "before": "100644 blob 345a5d8ddd81eb956625513e3007ce03471fbbb8",
+          "after": "100644 blob 2328f545092490d762026c4dbf4fdf77c9ce3632",
+          "reason": "Native UI regressions retain exact content assertions and require an enabled, visible and viewport-contained New Note action in Preview."
+        },
+        {
+          "path": "MyRAMUITests/MyRAMUITests.swift",
+          "before": "100644 blob 29d957767f871e2abb7b631b2f766dff79e7121b",
+          "after": "100644 blob 1467c6f88359df9add9c1a171dfdf080a5ffc540",
+          "reason": "Framework-native UI regressions: add privacy menu coverage; align diagnostics and folder tests with actual native text view/button roles. No installed-editor production change."
+        },
+        {
+          "path": "Scripts/run-installed-session.sh",
+          "before": "100644 blob 111c198195501768929c9788a14140cac6063067",
+          "after": "100644 blob 68dd4cd81f5c87e99042891419aaa33bb8b32522",
+          "reason": "Fail fast on incomplete or failed scenarios, report build and test progress, and expose a two-scenario diagnostic scope. Full iPhone/iPad acceptance remains classified and mandatory; focused diagnostics are not a substitute for full receipts."
+        },
+        {
+          "path": "Scripts/tests/test_installed_editor_fail_fast.py",
+          "before": null,
+          "after": "100644 blob fd190a58675cb432d9e5a54311d54ba94dec435a",
+          "reason": "Host-independent shell dispatch regression fixtures for timeout, invalid result and exact diagnostic scope; no application or installed Mac input."
+        }
+      ]
+    }
+  ]
+}

@@ -17,6 +17,19 @@ final class MyRAMUITests: XCTestCase {
         continueAfterFailure = false
     }
 
+    func testPrivacyPolicyIsAccessibleFromNotesListMenu() throws {
+        let app = makeApp()
+        app.launch()
+        let more = app.buttons["notes-list-more"]
+        XCTAssertTrue(more.waitForExistence(timeout: Timeout.standard))
+        more.tap()
+        let policy = app.descendants(matching: .any)
+            .matching(identifier: "privacy-policy").firstMatch
+        XCTAssertTrue(policy.waitForExistence(timeout: Timeout.standard))
+        XCTAssertTrue(policy.isHittable)
+        XCTAssertEqual(policy.label, "Privacy Policy")
+    }
+
     func testPinnedTextSectionKeepsDistinctControlAndRowIdentifiers() throws {
         let app = makeApp()
         app.launch()
@@ -38,18 +51,20 @@ final class MyRAMUITests: XCTestCase {
     func testReadOnlyDiagnosticsContainCapturedStateOnFirstPresentation() throws {
         let app = makeApp()
         app.launch()
-        let status = findElement("sync-status-indicator", in: app)
+        let status = app.buttons["sync-status-indicator"]
         XCTAssertTrue(status.waitForExistence(timeout: Timeout.standard))
+        XCTAssertEqual(app.buttons.matching(identifier: "sync-status-indicator").count, 1)
+        XCTAssertTrue(waitForStableHitTarget(status))
         status.tap()
         let diagnostics = app.buttons["ios-sync-readonly-diagnostics"]
         XCTAssertTrue(diagnostics.waitForExistence(timeout: Timeout.standard))
         diagnostics.tap()
-        let snapshot = app.staticTexts.matching(NSPredicate(
-            format: "label CONTAINS %@", "schema=myram.iphone.sync-diagnostics.v1"
-        )).firstMatch
+        let snapshot = app.textViews["ios-sync-diagnostics-snapshot"]
         XCTAssertTrue(snapshot.waitForExistence(timeout: Timeout.standard), "First presentation must show the captured diagnostic snapshot.")
-        XCTAssertTrue(snapshot.label.contains("networking_started="))
-        XCTAssertTrue(snapshot.label.contains("unsent_count="))
+        let captured = try XCTUnwrap(snapshot.value as? String)
+        XCTAssertTrue(captured.contains("schema=myram.iphone.sync-diagnostics.v1"))
+        XCTAssertTrue(captured.contains("networking_started="))
+        XCTAssertTrue(captured.contains("unsent_count="))
         XCTAssertTrue(app.buttons["ios-sync-copy-diagnostics"].exists)
     }
 
@@ -122,9 +137,10 @@ final class MyRAMUITests: XCTestCase {
         let diagnostics = app.buttons["ios-sync-readonly-diagnostics"]
         XCTAssertTrue(diagnostics.waitForExistence(timeout: 10))
         diagnostics.tap()
-        let snapshot = app.staticTexts["ios-sync-diagnostics-snapshot"]
+        let snapshot = app.textViews["ios-sync-diagnostics-snapshot"]
         XCTAssertTrue(snapshot.waitForExistence(timeout: 10))
-        XCTAssertTrue(snapshot.label.contains("schema=myram.iphone.sync-diagnostics.v1"))
+        let captured = try XCTUnwrap(snapshot.value as? String)
+        XCTAssertTrue(captured.contains("schema=myram.iphone.sync-diagnostics.v1"))
         app.buttons["ios-sync-diagnostics-close"].tap()
         XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(
             predicate: NSPredicate(format: "exists == false"), object: snapshot)], timeout: 10), .completed)
@@ -890,12 +906,19 @@ final class MyRAMUITests: XCTestCase {
         folderNameField.tap()
         folderNameField.typeText(folderName)
         newFolderAlert.buttons["Create"].tap()
-        XCTAssertTrue(app.staticTexts[folderName].waitForExistence(timeout: Timeout.standard))
+        let row = folderRow(named: folderName, in: app)
+        XCTAssertTrue(row.waitForExistence(timeout: Timeout.standard))
+    }
+
+    private func folderRow(named folderName: String, in app: XCUIApplication) -> XCUIElement {
+        // The folder row owns the name as a native UIButton accessibility label.
+        app.buttons.matching(NSPredicate(format: "identifier BEGINSWITH %@ AND label == %@",
+                                        "folder-row-", folderName)).element
     }
 
     private func openFolder(named folderName: String, in app: XCUIApplication) {
-        let folderCell = app.staticTexts[folderName]
-        XCTAssertTrue(folderCell.waitForExistence(timeout: Timeout.standard))
+        let folderCell = folderRow(named: folderName, in: app)
+        XCTAssertTrue(waitForStableHitTarget(folderCell))
         folderCell.tap()
         XCTAssertTrue(app.buttons["edit-folder-title"].waitForExistence(timeout: Timeout.standard))
     }

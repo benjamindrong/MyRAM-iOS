@@ -95,8 +95,15 @@ permission grant. It seals the change selection, target, merge base, candidate,
 pinned native verifier, result, and any original receipt identity/artifact hashes
 in the existing AutomatedVerification evidence run. The explicit native runner
 uses the same versioned installed-editor path classification. Unclassified impact
-must be resolved in that contract during review; an installed-editor receipt is
-not sufficient evidence for a different behavior such as storage migration or
+must be resolved in that contract during review. For narrowly scoped non-editor
+changes, `tools/native-ui/reviewed-impact-v1.json` records the exact target,
+complete behavioral changed-path set and before/after Git blob identities with
+the reviewer’s rationale. A stale target, changed input or additional behavioral
+path invalidates the whole decision; classified editor requirements cannot be
+waived. The record is proposed in the PR and must be approved through the same
+review as its implementation. It is an applicability decision, not evidence that
+the relevant native feature tests passed. An installed-editor receipt is not
+sufficient evidence for a different behavior such as storage migration or
 packaging. No native receipt is required for classified tooling/documentation
 changes. Evidence reuse is restricted to identical inputs or the documented
 publication/documentation-only exceptions, and preserves the original SHA.

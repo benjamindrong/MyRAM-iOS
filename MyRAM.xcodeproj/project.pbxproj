@@ -218,6 +218,8 @@
 		BCE65D202EA57BCC00F2D0AA /* .gitignore in Resources */ = {isa = PBXBuildFile; fileRef = BCE65D1F2EA57BCC00F2D0AA /* .gitignore */; };
 		BCE65D222EA6000000F2D0AA /* Folder.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCE65D212EA6000000F2D0AA /* Folder.swift */; };
 		BCF104022FF1040000000104 /* MyRAMPlatform.swift in Sources */ = {isa = PBXBuildFile; fileRef = BCF104012FF1040000000104 /* MyRAMPlatform.swift */; };
+		F29AA0000000000000000002 /* MyRAMPublicLinks.swift in Sources */ = {isa = PBXBuildFile; fileRef = F29AA0000000000000000001 /* MyRAMPublicLinks.swift */; };
+		F29AA0000000000000000003 /* MyRAMPublicLinks.swift in Sources */ = {isa = PBXBuildFile; fileRef = F29AA0000000000000000001 /* MyRAMPublicLinks.swift */; };
 		C07100072FF0000000000001 /* MyRAMSyncModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = C07100172FF0000000000001 /* MyRAMSyncModels.swift */; };
 		C07100082FF0000000000001 /* MyRAMDeviceIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = C07100182FF0000000000001 /* MyRAMDeviceIdentity.swift */; };
 		C07100092FF0000000000001 /* MyRAMSyncController.swift in Sources */ = {isa = PBXBuildFile; fileRef = C07100192FF0000000000001 /* MyRAMSyncController.swift */; };
@@ -590,6 +592,7 @@
 		BCE65D1F2EA57BCC00F2D0AA /* .gitignore */ = {isa = PBXFileReference; lastKnownFileType = text; path = .gitignore; sourceTree = "<group>"; };
 		BCE65D212EA6000000F2D0AA /* Folder.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Folder.swift; sourceTree = "<group>"; };
 		BCF104012FF1040000000104 /* MyRAMPlatform.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyRAMPlatform.swift; sourceTree = "<group>"; };
+		F29AA0000000000000000001 /* MyRAMPublicLinks.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyRAMPublicLinks.swift; sourceTree = "<group>"; };
 		C07100172FF0000000000001 /* MyRAMSyncModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyRAMSyncModels.swift; sourceTree = "<group>"; };
 		C07100182FF0000000000001 /* MyRAMDeviceIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyRAMDeviceIdentity.swift; sourceTree = "<group>"; };
 		C07100192FF0000000000001 /* MyRAMSyncController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MyRAMSyncController.swift; sourceTree = "<group>"; };
@@ -1174,6 +1177,7 @@
 			isa = PBXGroup;
 			children = (
 				BCF104012FF1040000000104 /* MyRAMPlatform.swift */,
+				F29AA0000000000000000001 /* MyRAMPublicLinks.swift */,
 			);
 			path = Platform;
 			sourceTree = "<group>";
@@ -1695,6 +1699,7 @@
 				C097F010A2FF00000000000A /* EditorTimingPolicy.swift in Sources */,
 				BC24E3072FDF8F94004694D1 /* SyncStatusIndicator.swift in Sources */,
 				BCF104022FF1040000000104 /* MyRAMPlatform.swift in Sources */,
+				F29AA0000000000000000002 /* MyRAMPublicLinks.swift in Sources */,
 				C097F01072FF000000000007 /* EditorSelectionProfiling.swift in Sources */,
 				C097F010B2FF00000000000B /* EditorSearchHighlighting.swift in Sources */,
 				C097F010C2FF00000000000C /* EditorSearchMatchResolver.swift in Sources */,
@@ -1833,6 +1838,7 @@
 				BCA106010000000000000007 /* MacEditorSyncBridge.swift in Sources */,
 				BCA106010000000000000008 /* MacNSRangeClamp.swift in Sources */,
 				BCA105010000000000000003 /* MyRAMPlatform.swift in Sources */,
+				F29AA0000000000000000003 /* MyRAMPublicLinks.swift in Sources */,
 				BCA104010000000000000002 /* RTFCoding.swift in Sources */,
 				BCA164010000000000000002 /* AttributedTextStorageKeys.swift in Sources */,
 				BCA109010000000000000001 /* MacNotePersistenceAdapter.swift in Sources */,

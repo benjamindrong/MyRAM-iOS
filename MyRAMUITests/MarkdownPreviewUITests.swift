@@ -166,12 +166,12 @@ final class MarkdownPreviewUITests: XCTestCase {
         )
         XCTAssertFalse(fallbackBody.exists, "Valid Markdown MUST NOT use plain-text fallback")
 
-        let heading = findElement("markdown-preview-heading", in: app)
+        // Query actual selectable UITextViews, not their duplicate SwiftUI accessibility containers.
+        let heading = app.textViews["markdown-preview-heading"]
         XCTAssertTrue(heading.waitForExistence(timeout: Timeout.standard))
         XCTAssertTrue(heading.label.contains("Header Title"))
 
-        let orderedRows = app.descendants(matching: .any)
-            .matching(identifier: "markdown-preview-ordered-list-item")
+        let orderedRows = app.textViews.matching(identifier: "markdown-preview-ordered-list-item")
         XCTAssertTrue(waitForElementCount(orderedRows, count: 2, timeout: Timeout.standard))
         let orderedLabels = orderedRows.allElementsBoundByIndex.map(\.label)
         XCTAssertTrue(orderedLabels.contains { $0.contains("1.") && $0.contains("First item") })
@@ -199,10 +199,8 @@ final class MarkdownPreviewUITests: XCTestCase {
         XCTAssertTrue(findElement("markdown-preview-body", in: app).waitForExistence(timeout: Timeout.standard))
         XCTAssertFalse(findElement("markdown-preview-fallback", in: app).exists)
 
-        let orderedRows = app.descendants(matching: .any)
-            .matching(identifier: "markdown-preview-ordered-list-item")
-        let unorderedRows = app.descendants(matching: .any)
-            .matching(identifier: "markdown-preview-unordered-list-item")
+        let orderedRows = app.textViews.matching(identifier: "markdown-preview-ordered-list-item")
+        let unorderedRows = app.textViews.matching(identifier: "markdown-preview-unordered-list-item")
         XCTAssertTrue(waitForElementCount(orderedRows, count: 1, timeout: Timeout.standard))
         XCTAssertTrue(waitForElementCount(unorderedRows, count: 1, timeout: Timeout.standard))
         XCTAssertTrue(orderedRows.element(boundBy: 0).label.contains("Ordered parent"))
@@ -231,6 +229,7 @@ final class MarkdownPreviewUITests: XCTestCase {
             editor.waitForExistence(timeout: Timeout.standard),
             "Creating or selecting a different note MUST reset mode to Edit"
         )
+        XCTAssertFalse(previewBody.exists, "The new note must not retain Preview mode")
     }
 
     // MARK: - Test 8: Markdown table rendering and source round trip
@@ -271,8 +270,11 @@ final class MarkdownPreviewUITests: XCTestCase {
             ("markdown-preview-table-cell-2-1", "Pending")
         ]
         for (identifier, label) in expectedCells {
-            let cell = findElement(identifier, in: app)
+            // SwiftUI exposes the container as well as its native selectable text view.
+            let cells = app.textViews.matching(identifier: identifier)
+            let cell = cells.element
             XCTAssertTrue(cell.waitForExistence(timeout: Timeout.standard))
+            XCTAssertEqual(cells.count, 1)
             XCTAssertEqual(cell.label, label)
         }
 
@@ -398,8 +400,9 @@ final class MarkdownPreviewUITests: XCTestCase {
 
     private func createAnotherNoteFromEditor(in app: XCUIApplication) {
         let visibleNewNote = app.buttons["topbar-new-note"]
-        if visibleNewNote.waitForExistence(timeout: Timeout.short) {
+        if visibleNewNote.waitForExistence(timeout: Timeout.short), visibleNewNote.isHittable {
             XCTAssertTrue(visibleNewNote.isEnabled)
+            XCTAssertTrue(app.frame.contains(visibleNewNote.frame), "New Note must fit inside the editor viewport")
             visibleNewNote.tap()
             return
         }
@@ -409,10 +412,13 @@ final class MarkdownPreviewUITests: XCTestCase {
             overflow.waitForExistence(timeout: Timeout.standard),
             "The editor MUST expose New Note directly or through its overflow"
         )
+        XCTAssertTrue(overflow.isHittable, "Editor overflow MUST be reachable when New Note is not hittable")
+        XCTAssertTrue(app.frame.contains(overflow.frame), "Editor overflow must fit inside the editor viewport")
         overflow.tap()
         let menuNewNote = app.buttons["New Note"]
         XCTAssertTrue(menuNewNote.waitForExistence(timeout: Timeout.standard))
         XCTAssertTrue(menuNewNote.isEnabled)
+        XCTAssertTrue(menuNewNote.isHittable)
         menuNewNote.tap()
     }
 

@@ -5,6 +5,11 @@ import XCTest
 
 @MainActor
 final class MacStartupCoordinatorTests: XCTestCase {
+    func testPrivacyPolicyUsesPublishedHTTPSDestination() {
+        XCTAssertEqual(MyRAMPublicLinks.privacyPolicy.absoluteString,
+                       "https://northsignalstudio.com/privacy.html")
+    }
+
     private func requireSandboxCandidate() throws {
         let candidate = try XCTUnwrap(MyRAMSyncRuntimeConfiguration.current().testHostCandidate())
         let expected = try XCTUnwrap(ProcessInfo.processInfo.environment["MYRAM_CANDIDATE_SHA"])
