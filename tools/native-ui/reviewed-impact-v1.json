@@ -3,7 +3,7 @@
   "reviews": [
     {
       "target": "175f8fc505b63f948bce64436d7caea7e8d1752a",
-      "source": "PR #185: release privacy links, native UI query and observed Preview viewport remediation; classified editor requirements remain outstanding until verified.",
+      "source": "PR #185: release privacy links, native UI and Preview viewport remediation, and isolated iOS installed-editor test/runner correction. No native acceptance is waived or certified by this record.",
       "changes": [
         {
           "path": "MyRAM.xcodeproj/project.pbxproj",
@@ -48,6 +48,12 @@
           "reason": "Add a focused shared URL destination regression; existing native test scenarios unchanged."
         },
         {
+          "path": "MyRAMTests/MarkdownPreviewUIKitHarnessTests.swift",
+          "before": "100644 blob 12e7580da1d82f8b75b35dfefd6cefe77c5fe782",
+          "after": "100644 blob 2a1491817f1b844513cb7f60fd5ee99e366ad9f3",
+          "reason": "iOS-hosted test only: title editing uses actual field input and completed presentation transitions; the dedicated keyboard test requires real keyboard layout-guide occlusion before and after Preview with an independent input preflight. iOS acceptance remains mandatory through the classified installed-session change; no separate Mac test or application impact."
+        },
+        {
           "path": "MyRAMUITests/MarkdownPreviewUITests.swift",
           "before": "100644 blob 345a5d8ddd81eb956625513e3007ce03471fbbb8",
           "after": "100644 blob 2328f545092490d762026c4dbf4fdf77c9ce3632",
@@ -58,6 +64,18 @@
           "before": "100644 blob 29d957767f871e2abb7b631b2f766dff79e7121b",
           "after": "100644 blob 1467c6f88359df9add9c1a171dfdf080a5ffc540",
           "reason": "Framework-native UI regressions: add privacy menu coverage; align diagnostics and folder tests with actual native text view/button roles. No installed-editor production change."
+        },
+        {
+          "path": "Scripts/run-installed-session.sh",
+          "before": "100644 blob 111c198195501768929c9788a14140cac6063067",
+          "after": "100644 blob 68dd4cd81f5c87e99042891419aaa33bb8b32522",
+          "reason": "Fail fast on incomplete or failed scenarios, report build and test progress, and expose a two-scenario diagnostic scope. Full iPhone/iPad acceptance remains classified and mandatory; focused diagnostics are not a substitute for full receipts."
+        },
+        {
+          "path": "Scripts/tests/test_installed_editor_fail_fast.py",
+          "before": null,
+          "after": "100644 blob fd190a58675cb432d9e5a54311d54ba94dec435a",
+          "reason": "Host-independent shell dispatch regression fixtures for timeout, invalid result and exact diagnostic scope; no application or installed Mac input."
         }
       ]
     }
